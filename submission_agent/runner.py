@@ -141,8 +141,16 @@ def run_scenarios(
             remaining,
             default_per_scenario_cny=cfg.per_scenario_budget_cny,
         )
+        scenario_time_limit = budget.allocate_scenario_time_seconds(remaining)
         try:
-            logger.info("[%d/%d] scenario=%s budget=%.4f CNY", idx + 1, total, name, scenario_budget)
+            logger.info(
+                "[%d/%d] scenario=%s budget=%.4f CNY time_slice=%.0fs",
+                idx + 1,
+                total,
+                name,
+                scenario_budget,
+                scenario_time_limit,
+            )
             ctx = ScenarioRunContext(
                 scenario_name=name,
                 index_path=index_path,
@@ -152,6 +160,7 @@ def run_scenarios(
                 budget=budget,
                 llm_client=llm_client,
                 scenario_budget_cny=scenario_budget,
+                scenario_time_limit_seconds=scenario_time_limit,
                 cache_dir=cache_dir,
                 trace_dir=trace_dir,
             )

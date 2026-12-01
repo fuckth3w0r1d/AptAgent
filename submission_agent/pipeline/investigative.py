@@ -82,10 +82,13 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         with TraceRecorder(trace_path, scenario_name=ctx.scenario_name) as trace:
             trace.record("scenario/start", {"profile": ctx.config.profile_name})
 
+            idx_stat = ctx.index_path.stat()
+            source_fp = f"{idx_stat.st_size}:{idx_stat.st_mtime_ns}"
             store, from_cache = ForensicStore.open_or_build(
                 scenario_name=ctx.scenario_name,
                 events_factory=lambda: iter_normalized_events(ctx.index_path, ctx.data_dir),
                 cache_path=cache_path,
+                source_fingerprint=source_fp,
                 on_event=_on_event,
             )
             try:
@@ -146,6 +149,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     budget=ctx.budget,
                     trace=trace,
                     scenario_budget_cny=ctx.scenario_budget_cny,
+                    scenario_time_limit_seconds=ctx.scenario_time_limit_seconds,
                 )
 
                 prediction: ScenarioPrediction | None = None
@@ -215,6 +219,8 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         )
         fast_effort = str(llm_cfg.get("fast_reasoning_effort", "low"))
         strong_effort = str(llm_cfg.get("strong_reasoning_effort", "low"))
+        model_efforts = dict(llm_cfg.get("model_reasoning_effort", {}))
+        max_output_tokens = int(llm_cfg.get("max_tokens", 2400))
 
         # Hydrate initial seed chains and build scenario overview
         dossier_ids: list[str] = []
@@ -260,7 +266,8 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     preferred_models=preferred_fast,
                     available_models=ctx.runtime_env.openai_models,
                     reasoning_effort=fast_effort,
-                    max_tokens=1100,
+                    model_reasoning_effort=model_efforts,
+                    max_tokens=max_output_tokens,
                     scenario_budget_remaining_cny=remaining_inv_budget,
                     step=step,
                 )
@@ -346,7 +353,8 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                         preferred_models=preferred_strong,
                         available_models=ctx.runtime_env.openai_models,
                         reasoning_effort=strong_effort,
-                        max_tokens=1400,
+                        model_reasoning_effort=model_efforts,
+                        max_tokens=max_output_tokens,
                         scenario_budget_remaining_cny=harness.scenario_budget_remaining_cny,
                         step=steps_run + 1,
                     )

@@ -3,7 +3,6 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 RAW_IMAGE_NAME=${IMAGE_NAME:-apt-agent}
-# Strip any :tag suffix if caller passed IMAGE_NAME=apt-agent:local
 BASE_NAME=${RAW_IMAGE_NAME%%:*}
 TAG=${TAG:-v1}
 TARGET_PLATFORM=${TARGET_PLATFORM:-}
@@ -26,29 +25,37 @@ case "$TAG" in
     ;;
 esac
 
+if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+  echo "[ERROR] 未检测到可用 Docker 服务，请先启动 Docker Engine / Docker Desktop" >&2
+  exit 1
+fi
+
 FULL_IMAGE="${BASE_NAME}:${TAG}"
 OUT_DIR="$ROOT/.local-output/submissions"
 mkdir -p "$OUT_DIR"
 TAR_FILE="${OUT_DIR}/${BASE_NAME}_${TAG}.tar"
 
-echo "[1/3] 运行单元测试..."
+echo "[1/4] 同步依赖并运行单元测试..."
 UV_BIN=$(command -v uv 2>/dev/null || (test -x "$HOME/.local/bin/uv" && echo "$HOME/.local/bin/uv") || true)
 if [ -n "$UV_BIN" ] && [ -f "$ROOT/uv.lock" ]; then
-  echo "[uv] 同步导出生产依赖 -> requirements.txt..."
   "$UV_BIN" export --frozen --no-dev --no-hashes --no-emit-project -o "$ROOT/requirements.txt"
   "$UV_BIN" run python -m unittest discover -s "$ROOT/tests" -v
 else
   python3 -m unittest discover -s "$ROOT/tests" -v
 fi
 
-echo "[2/3] 构建 Docker 镜像 ${FULL_IMAGE}..."
+echo "[2/4] 构建 Docker 镜像 ${FULL_IMAGE}..."
 if [ -n "$TARGET_PLATFORM" ]; then
   docker build --platform "$TARGET_PLATFORM" -t "$FULL_IMAGE" "$ROOT"
 else
   docker build -t "$FULL_IMAGE" "$ROOT"
 fi
 
-echo "[3/3] 导出提交 tar 包 -> ${TAR_FILE}..."
+echo "[3/4] 校验镜像架构与契约元数据..."
+docker image inspect "$FULL_IMAGE" \
+  --format 'OS={{.Os}} Arch={{.Architecture}} User={{.Config.User}} Entrypoint={{.Config.Entrypoint}}'
+
+echo "[4/4] 导出提交 tar 包 -> ${TAR_FILE}..."
 docker save -o "$TAR_FILE" "$FULL_IMAGE"
 ls -lh "$TAR_FILE"
 echo "打包完成，可将此文件上传至比赛平台：${TAR_FILE}"

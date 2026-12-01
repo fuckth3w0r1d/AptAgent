@@ -94,13 +94,14 @@ class ForensicStore:
         scenario_name: str,
         events_factory,
         cache_path: Path | None = None,
+        source_fingerprint: str = "",
         on_event=None,
     ) -> tuple[ForensicStore, bool]:
-        """Open a valid cached SQLite DB or build a fresh one from ``events_factory()``.
-
-        Returns ``(store, loaded_from_cache)``.
-        """
-        if cache_path is not None and cls._is_valid_cache(cache_path, scenario_name):
+        if cache_path is not None and cls._is_valid_cache(
+            cache_path,
+            scenario_name,
+            source_fingerprint=source_fingerprint,
+        ):
             store = cls(cache_path, temporary=False)
             if on_event is not None:
                 for event in store.iter_all_events():
@@ -114,7 +115,12 @@ class ForensicStore:
                 tmp_path.unlink()
             store = cls(tmp_path, temporary=False)
             try:
-                store._populate(scenario_name, events_factory(), on_event=on_event)
+                store._populate(
+                    scenario_name,
+                    events_factory(),
+                    source_fingerprint=source_fingerprint,
+                    on_event=on_event,
+                )
                 store.conn.close()
                 tmp_path.replace(cache_path)
             except Exception:
@@ -132,24 +138,33 @@ class ForensicStore:
             db_path = Path(fd.name)
         store = cls(db_path, temporary=True)
         try:
-            store._populate(scenario_name, events_factory(), on_event=on_event)
+            store._populate(
+                scenario_name,
+                events_factory(),
+                source_fingerprint=source_fingerprint,
+                on_event=on_event,
+            )
         except Exception:
             store.close()
             raise
         return store, False
 
     @staticmethod
-    def _is_valid_cache(path: Path, scenario_name: str) -> bool:
+    def _is_valid_cache(path: Path, scenario_name: str, *, source_fingerprint: str = "") -> bool:
         if not path.is_file() or path.stat().st_size == 0:
             return False
         try:
             conn = sqlite3.connect(str(path))
             try:
                 rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-                return (
-                    rows.get("schema_version") == str(SCHEMA_VERSION)
-                    and rows.get("scenario_name") == scenario_name
-                    and rows.get("ready") == "1"
+                if (
+                    rows.get("schema_version") != str(SCHEMA_VERSION)
+                    or rows.get("scenario_name") != scenario_name
+                    or rows.get("ready") != "1"
+                ):
+                    return False
+                return not (
+                    source_fingerprint and rows.get("source_fingerprint", "") != source_fingerprint
                 )
             finally:
                 conn.close()
@@ -161,6 +176,7 @@ class ForensicStore:
         scenario_name: str,
         events: Iterable[NormalizedEvent],
         *,
+        source_fingerprint: str = "",
         on_event=None,
     ) -> None:
         self.conn.execute("PRAGMA synchronous = OFF;")
@@ -216,6 +232,7 @@ class ForensicStore:
             [
                 ("schema_version", str(SCHEMA_VERSION)),
                 ("scenario_name", scenario_name),
+                ("source_fingerprint", source_fingerprint),
                 ("total_events", str(total)),
                 ("ready", "1"),
             ],

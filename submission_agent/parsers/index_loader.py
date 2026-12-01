@@ -146,8 +146,10 @@ def iter_raw_records_grouped(
                     max_line = ref.linenumber
 
             matched_lines = 0
+            actual_lines = 0
             with data_path.open("r", encoding="utf-8", errors="replace") as handle:
                 for idx, raw_line in enumerate(handle, start=1):
+                    actual_lines = idx
                     targets = by_line.get(idx)
                     if targets is None:
                         if idx >= max_line:
@@ -155,7 +157,13 @@ def iter_raw_records_grouped(
                         continue
                     matched_lines += 1
                     if suffix == ".json":
-                        parsed = json.loads(raw_line) if raw_line.strip() else {"raw_text": raw_line}
+                        if raw_line.strip():
+                            try:
+                                parsed = json.loads(raw_line)
+                            except json.JSONDecodeError:
+                                parsed = {"raw_text": raw_line.rstrip("\r\n")}
+                        else:
+                            parsed = {"raw_text": raw_line}
                         if not isinstance(parsed, dict):
                             parsed = {"raw_text": raw_line.rstrip("\r\n")}
                     else:
@@ -166,5 +174,7 @@ def iter_raw_records_grouped(
                         break
 
             if matched_lines < len(by_line):
-                missing = sorted(set(by_line) - set(range(1, max_line + 1)))
-                raise ValueError(f"{data_path} 存在越界行号（max_line={max_line}, missing={missing[:3]}）")
+                missing = sorted(ln for ln in by_line if ln > actual_lines)
+                raise ValueError(
+                    f"{data_path} 存在越界行号（file_lines={actual_lines}, missing={missing[:3]}）"
+                )

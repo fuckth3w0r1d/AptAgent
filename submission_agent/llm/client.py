@@ -16,6 +16,8 @@ from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.llm")
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
 
 
@@ -31,11 +33,7 @@ class LLMResponse:
 
 
 class OpenAICompatClient:
-    """Minimal stdlib OpenAI-compatible ``/chat/completions`` client.
-
-    Always passes ``reasoning_effort`` as a top-level request field (never
-    ``thinking``) and automatically tracks token spend in ``BudgetTracker``.
-    """
+    """Minimal stdlib OpenAI-compatible ``/chat/completions`` client."""
 
     def __init__(
         self,
@@ -63,16 +61,16 @@ class OpenAICompatClient:
         model: str,
         messages: list[dict[str, str]],
         reasoning_effort: str = "low",
-        max_tokens: int = 1200,
-        temperature: float = 0.0,
+        max_tokens: int = 2400,
+        temperature: float | None = 0.0,
         scenario_budget_remaining_cny: float | None = None,
+        max_wait_seconds: float | None = None,
     ) -> LLMResponse | None:
-        """Send one chat completion request if budget/time allows; returns None on skip/failure."""
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
 
-        # Conservative pre-flight cost estimate (~1 token per 3 chars + max_tokens output)
         approx_in_tokens = max(100, sum(len(m.get("content", "")) for m in messages) // 3)
-        est_cost = estimate_cost_cny(model, approx_in_tokens, max_tokens)
+        expected_out_tokens = min(max_tokens, 1200)
+        est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
         if not self.budget.can_spend(est_cost):
             logger.warning(
                 "Skipping LLM call: global budget/time exhausted (spent=%.4f CNY, rem_s=%.1f)",
@@ -88,24 +86,29 @@ class OpenAICompatClient:
             )
             return None
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "reasoning_effort": safe_effort,
-            "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if temperature is not None and safe_effort == "none":
+            payload["temperature"] = temperature
+
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
         }
 
-        last_err: str = ""
+        last_err = ""
         for attempt in range(self.max_retries + 1):
-            req_timeout = min(self.timeout_seconds, max(5.0, self.budget.remaining_seconds - 5.0))
+            remaining_cap = self.budget.remaining_seconds - 5.0
+            if max_wait_seconds is not None:
+                remaining_cap = min(remaining_cap, max_wait_seconds)
+            req_timeout = min(self.timeout_seconds, remaining_cap)
             if req_timeout <= 5.0:
-                logger.warning("Skipping LLM call: insufficient remaining container time.")
+                logger.warning("Skipping LLM call: insufficient remaining time (%.1fs).", req_timeout)
                 return None
 
             request = urllib.request.Request(
@@ -138,10 +141,19 @@ class OpenAICompatClient:
                 )
             except urllib.error.HTTPError as err:
                 status = err.code
-                last_err = f"HTTP {status}"
-                # Do not retry permanent 4xx errors other than 429
+                detail = ""
+                try:
+                    detail = err.read(240).decode("utf-8", errors="replace").replace("\n", " ").strip()
+                except Exception:
+                    detail = ""
+                last_err = f"HTTP {status}" + (f" ({detail})" if detail else "")
                 if 400 <= status < 500 and status != 429:
-                    logger.warning("LLM request failed with non-retryable %s (model=%s)", last_err, model)
+                    logger.warning(
+                        "LLM request failed with non-retryable %s (model=%s, effort=%s)",
+                        last_err,
+                        model,
+                        safe_effort,
+                    )
                     return None
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as err:
                 last_err = f"{type(err).__name__}: {err}"
@@ -155,11 +167,19 @@ class OpenAICompatClient:
         return None
 
 
+def strip_thinking_tags(text: str) -> str:
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    if "<think>" in cleaned.lower():
+        cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
-    """Best-effort extraction of a JSON object from raw LLM output."""
     if not text:
         return None
-    stripped = text.strip()
+    stripped = strip_thinking_tags(text)
+    if not stripped:
+        return None
     try:
         parsed = json.loads(stripped)
         if isinstance(parsed, dict):

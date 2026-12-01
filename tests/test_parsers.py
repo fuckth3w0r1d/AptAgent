@@ -152,6 +152,32 @@ class TestParsers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_data_path("data/../../etc/passwd", data_dir)
 
+    def test_malformed_jsonl_fallback_and_oob_line_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            host_dir = data_dir / "H1"
+            host_dir.mkdir(parents=True)
+            (host_dir / "ecar.json").write_text("{broken json\n", encoding="utf-8")
+
+            idx_ok = root / "Label_Index.json"
+            idx_ok.write_text(
+                json.dumps({"pr-bad-line": {"filepath": "data/H1/ecar.json", "linenumber": 1}}),
+                encoding="utf-8",
+            )
+            events = list(iter_normalized_events(idx_ok, data_dir))
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].physical_id, "pr-bad-line")
+
+            idx_oob = root / "Label_Index_oob.json"
+            idx_oob.write_text(
+                json.dumps({"pr-oob": {"filepath": "data/H1/ecar.json", "linenumber": 5}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                list(iter_normalized_events(idx_oob, data_dir))
+            self.assertIn("missing=[5]", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

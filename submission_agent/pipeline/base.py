@@ -24,6 +24,7 @@ class ScenarioRunContext:
     budget: BudgetTracker
     llm_client: OpenAICompatClient | None
     scenario_budget_cny: float
+    scenario_time_limit_seconds: float | None = None
     cache_dir: Path | None = None
     trace_dir: Path | None = None
 

@@ -59,6 +59,15 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
         assert parsed is not None
         self.assertEqual(parsed["confirmed_physical_ids"], ["pr-1"])
 
+        with_think = (
+            '<think>Consider {"draft": true} vs final output.</think>\n'
+            '{"confirmed_physical_ids": ["pr-2"], "ta_physical_ids": {"TA0002": ["pr-2"]}}'
+        )
+        parsed2 = extract_json_object(with_think)
+        self.assertIsNotNone(parsed2)
+        assert parsed2 is not None
+        self.assertEqual(parsed2["confirmed_physical_ids"], ["pr-2"])
+
 
 if __name__ == "__main__":
     unittest.main()

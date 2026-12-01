@@ -37,9 +37,10 @@ class _FakeLLMClient:
         model: str,
         messages: list[dict[str, str]],
         reasoning_effort: str = "low",
-        max_tokens: int = 1200,
-        temperature: float = 0.0,
+        max_tokens: int = 2400,
+        temperature: float | None = 0.0,
         scenario_budget_remaining_cny: float | None = None,
+        max_wait_seconds: float | None = None,
     ) -> LLMResponse | None:
         self.calls.append(
             {
@@ -237,28 +238,54 @@ class TestStoreAndHarness(unittest.TestCase):
                     budget=budget,
                     trace=trace,
                     scenario_budget_cny=0.20,
+                    scenario_time_limit_seconds=120.0,
                 )
                 resp = harness.call_llm(
                     LLMCallRequest(
                         role="fast",
                         messages=[{"role": "user", "content": "check"}],
-                        preferred_models=["hy4-flash", "glm-5.3-flash"],
-                        available_models=["hy4-flash", "glm-5.3-flash"],
+                        preferred_models=["glm-5.3-flash", "deepseek-v4.1-flash"],
+                        available_models=["glm-5.3-flash", "deepseek-v4.1-flash"],
                         reasoning_effort="none",
                         step=1,
                     )
                 )
                 self.assertIsNotNone(resp)
                 assert resp is not None
-                self.assertEqual(resp.model, "glm-5.3-flash")
-                # glm-5.3-flash rejects "none" -> safely coerced to "low"
-                self.assertEqual(resp.reasoning_effort, "low")
+                # First candidate (glm-5.3-flash) coerced "none" -> "low" and failed;
+                # second candidate (deepseek-v4.1-flash) still receives original "none"!
+                self.assertEqual(fake_llm.calls[0]["model"], "glm-5.3-flash")
+                self.assertEqual(fake_llm.calls[0]["reasoning_effort"], "low")
+                self.assertEqual(resp.model, "deepseek-v4.1-flash")
+                self.assertEqual(resp.reasoning_effort, "none")
                 self.assertEqual(len(fake_llm.calls), 2)
+
+                # Per-scenario deadline guard blocks calls cleanly when time slice exhausted
+                tight_harness = AgentHarness(
+                    llm_client=fake_llm,  # type: ignore[arg-type]
+                    tools=ForensicToolRegistry(store),
+                    budget=budget,
+                    trace=trace,
+                    scenario_budget_cny=0.20,
+                    scenario_time_limit_seconds=1.0,
+                )
+                self.assertIsNone(
+                    tight_harness.call_llm(
+                        LLMCallRequest(
+                            role="fast",
+                            messages=[{"role": "user", "content": "check"}],
+                            preferred_models=["deepseek-v4.1-flash"],
+                            available_models=["deepseek-v4.1-flash"],
+                            step=2,
+                        )
+                    )
+                )
 
             store.close()
             trace_lines = trace_path.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(trace_lines), 1)
+            self.assertEqual(len(trace_lines), 2)
             self.assertEqual(json.loads(trace_lines[0])["event"], "llm/call")
+            self.assertFalse(json.loads(trace_lines[1])["data"]["ok"])
 
     def test_config_patch_overlays(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -33,6 +33,15 @@
     "preferred_strong_models": ["deepseek-v4.1-flash", "hy4", "glm-5.3", "deepseek-v4-pro"],
     "fast_reasoning_effort": "low",
     "strong_reasoning_effort": "low",
+    "model_reasoning_effort": {
+      "hy4-flash": "low",
+      "glm-5.3-flash": "low",
+      "deepseek-v4.1-flash": "low",
+      "hy4": "low",
+      "glm-5.3": "low",
+      "deepseek-v4-pro": "low"
+    },
+    "max_tokens": 2400,
     "max_events_in_prompt": 50,
     "timeout_seconds": 60,
     "max_retries": 2

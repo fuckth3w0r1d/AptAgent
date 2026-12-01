@@ -69,6 +69,16 @@ class BudgetTracker:
         fair_share = self.remaining_cny / rem
         return max(0.0, min(default_per_scenario_cny * 1.5, fair_share))
 
+    def allocate_scenario_time_seconds(
+        self,
+        remaining_scenarios: int,
+        *,
+        max_per_scenario_seconds: float = 240.0,
+    ) -> float:
+        rem = max(1, remaining_scenarios)
+        fair_share = (self.remaining_seconds / rem) * 1.35
+        return max(15.0, min(max_per_scenario_seconds, fair_share, self.remaining_seconds))
+
     def record_usage(
         self,
         model_name: str,

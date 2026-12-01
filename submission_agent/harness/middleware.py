@@ -1,9 +1,4 @@
-"""Lean Waterfall middleware chain for LLM and Tool execution guardrails.
-
-Inspired by DeepSeek Harness's ``ctx.waterfall`` pattern, implemented in ~100
-lines of plain Python without heavy framework machinery. Decouples budget/time
-fuses, multi-model fallback routing, and trace recording from agent loops.
-"""
+"""Lean Waterfall middleware chain for LLM and Tool execution guardrails."""
 
 from __future__ import annotations
 
@@ -28,8 +23,6 @@ def run_waterfall[ReqT, ResT](
     middlewares: Sequence[Callable[[ReqT, Callable[[ReqT], ResT]], ResT]],
     terminal: Callable[[ReqT], ResT],
 ) -> ResT:
-    """Execute ``middlewares`` around ``terminal`` in order via ``next(req)``."""
-
     def dispatch(index: int, req: ReqT) -> ResT:
         if index >= len(middlewares):
             return terminal(req)
@@ -40,16 +33,19 @@ def run_waterfall[ReqT, ResT](
 
 @dataclass(slots=True)
 class LLMCallRequest:
-    role: str  # "fast" | "strong"
+    role: str
     messages: list[dict[str, str]]
     preferred_models: list[str]
     available_models: list[str]
     reasoning_effort: str = "low"
-    max_tokens: int = 1200
-    temperature: float = 0.0
+    model_reasoning_effort: dict[str, str] = field(default_factory=dict)
+    max_tokens: int = 2400
+    temperature: float | None = 0.0
     scenario_budget_remaining_cny: float = 0.14
     step: int = 0
     selected_model: str | None = None
+    selected_effort: str | None = None
+    max_wait_seconds: float | None = None
 
 
 @dataclass(slots=True)
@@ -70,6 +66,7 @@ class AgentHarness:
         budget: BudgetTracker,
         trace: TraceRecorder,
         scenario_budget_cny: float,
+        scenario_time_limit_seconds: float | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.tools = tools
@@ -77,6 +74,11 @@ class AgentHarness:
         self.trace = trace
         self.scenario_budget_cny = max(0.0, float(scenario_budget_cny))
         self.scenario_spent_cny = 0.0
+        self._scenario_deadline = (
+            time.monotonic() + float(scenario_time_limit_seconds)
+            if scenario_time_limit_seconds is not None
+            else None
+        )
         self.llm_middlewares: list[
             Callable[[LLMCallRequest, Callable[[LLMCallRequest], LLMResponse | None]], LLMResponse | None]
         ] = [
@@ -94,20 +96,23 @@ class AgentHarness:
     def scenario_budget_remaining_cny(self) -> float:
         return max(0.0, self.scenario_budget_cny - self.scenario_spent_cny)
 
+    @property
+    def scenario_time_remaining_seconds(self) -> float:
+        if self._scenario_deadline is None:
+            return self.budget.remaining_seconds
+        return max(0.0, min(self.budget.remaining_seconds, self._scenario_deadline - time.monotonic()))
+
     def call_llm(self, req: LLMCallRequest) -> LLMResponse | None:
         req.scenario_budget_remaining_cny = min(
             req.scenario_budget_remaining_cny,
             self.scenario_budget_remaining_cny,
         )
+        req.max_wait_seconds = self.scenario_time_remaining_seconds
         return run_waterfall(req, self.llm_middlewares, self._terminal_llm)
 
     def call_tool(self, name: str, args: dict[str, Any] | None = None, *, step: int = 0) -> PrunedToolResult:
         req = ToolCallRequest(name=name, args=args or {}, step=step)
         return run_waterfall(req, self.tool_middlewares, self._terminal_tool)
-
-    # ------------------------------------------------------------------
-    # LLM middlewares
-    # ------------------------------------------------------------------
 
     def _mw_trace_llm(
         self,
@@ -121,7 +126,7 @@ class AgentHarness:
             {
                 "role": req.role,
                 "model": resp.model if resp else req.selected_model,
-                "effort": resp.reasoning_effort if resp else req.reasoning_effort,
+                "effort": resp.reasoning_effort if resp else (req.selected_effort or req.reasoning_effort),
                 "ok": resp is not None,
                 "prompt_tokens": resp.prompt_tokens if resp else 0,
                 "completion_tokens": resp.completion_tokens if resp else 0,
@@ -141,7 +146,10 @@ class AgentHarness:
         if self.llm_client is None:
             return None
         if self.budget.remaining_seconds < 15.0 or self.budget.remaining_cny <= 0.0:
-            logger.warning("Harness budget/time guard blocked LLM call (role=%s)", req.role)
+            logger.warning("Global budget/time guard blocked LLM call (role=%s)", req.role)
+            return None
+        if self.scenario_time_remaining_seconds < 8.0:
+            logger.warning("Scenario time slice exhausted; skipping LLM call (role=%s)", req.role)
             return None
         if req.scenario_budget_remaining_cny <= 0.0:
             logger.warning("Scenario budget exhausted; skipping LLM call (role=%s)", req.role)
@@ -163,12 +171,20 @@ class AgentHarness:
                 ordered.append(m)
 
         approx_in = max(100, sum(len(msg.get("content", "")) for msg in req.messages) // 3)
+        expected_out = min(req.max_tokens, 1200)
+        base_effort = req.reasoning_effort
+        per_model_map = {k.strip().lower(): v for k, v in req.model_reasoning_effort.items()}
+
         for candidate in ordered:
-            est_cost = estimate_cost_cny(candidate, approx_in, req.max_tokens)
+            est_cost = estimate_cost_cny(candidate, approx_in, expected_out)
             if est_cost > req.scenario_budget_remaining_cny:
                 continue
+            desired = per_model_map.get(candidate, base_effort)
             req.selected_model = candidate
-            req.reasoning_effort = safe_reasoning_effort(candidate, req.reasoning_effort)
+            req.selected_effort = safe_reasoning_effort(candidate, desired)
+            req.max_wait_seconds = self.scenario_time_remaining_seconds
+            if req.max_wait_seconds < 8.0:
+                return None
             resp = nxt(req)
             if resp is not None:
                 self.scenario_spent_cny += resp.cost_cny
@@ -181,15 +197,12 @@ class AgentHarness:
         return self.llm_client.chat_completion(
             model=req.selected_model,
             messages=req.messages,
-            reasoning_effort=req.reasoning_effort,
+            reasoning_effort=req.selected_effort or req.reasoning_effort,
             max_tokens=req.max_tokens,
             temperature=req.temperature,
             scenario_budget_remaining_cny=req.scenario_budget_remaining_cny,
+            max_wait_seconds=req.max_wait_seconds,
         )
-
-    # ------------------------------------------------------------------
-    # Tool middlewares
-    # ------------------------------------------------------------------
 
     def _mw_trace_tool(
         self,

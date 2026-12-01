@@ -159,7 +159,12 @@ class HybridAnalyzer(BaseAnalyzer):
         if not model:
             return None, None
 
-        effort = str(llm_cfg.get("fast_reasoning_effort", "low"))
+        model_efforts = {
+            str(k).strip().lower(): str(v)
+            for k, v in dict(llm_cfg.get("model_reasoning_effort", {})).items()
+        }
+        effort = model_efforts.get(model, str(llm_cfg.get("fast_reasoning_effort", "low")))
+        max_output_tokens = int(llm_cfg.get("max_tokens", 2400))
         max_events = int(llm_cfg.get("max_events_in_prompt", 60))
         messages = build_chain_verification_messages(
             ctx.scenario_name,
@@ -171,8 +176,9 @@ class HybridAnalyzer(BaseAnalyzer):
             model=model,
             messages=messages,
             reasoning_effort=effort,
-            max_tokens=1400,
+            max_tokens=max_output_tokens,
             scenario_budget_remaining_cny=ctx.scenario_budget_cny,
+            max_wait_seconds=ctx.scenario_time_limit_seconds,
         )
         if resp is None or not isinstance(resp.raw_json, dict):
             return None, model
