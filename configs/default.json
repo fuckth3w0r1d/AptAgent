@@ -12,9 +12,10 @@
     "max_candidates_per_scenario": 400
   },
   "correlator": {
-    "time_window_seconds": 300.0,
+    "time_window_seconds": 2400.0,
     "cross_source_window_seconds": 5.0,
     "expand_process_tree": true,
+    "expand_file_consumers": true,
     "expand_preceding_login": true,
     "tree_expansion_min_score": 0.80,
     "max_tree_events_per_seed": 40
@@ -37,10 +38,12 @@
     "roles": {
       "investigator": {
         "reasoning_effort": "none",
+        "max_tokens": 2400,
         "max_events_in_prompt": 50
       },
       "verifier": {
         "reasoning_effort": "low",
+        "max_tokens": 4096,
         "max_events_in_prompt": 80
       }
     }

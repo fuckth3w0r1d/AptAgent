@@ -96,20 +96,18 @@ class ToolResultPruner:
             truncated=truncated,
         )
 
-    def prune_json(self, data: dict[str, Any]) -> PrunedToolResult:
-        """Bound a structured dictionary response (e.g. scenario overview)."""
-        rendered = json.dumps(data, ensure_ascii=False, indent=1)
-        if len(rendered) <= self.max_total_chars:
+    def prune_text(self, text: str) -> PrunedToolResult:
+        if len(text) <= self.max_total_chars:
             return PrunedToolResult(
-                text=rendered,
+                text=text,
                 total_items=1,
                 kept_items=1,
                 observed_ids=[],
                 truncated=False,
             )
         head = self.max_total_chars * 2 // 3
-        tail = self.max_total_chars - head - 60
-        trimmed = rendered[:head] + "\n... [truncated] ...\n" + rendered[-max(0, tail) :]
+        tail = self.max_total_chars - head - 40
+        trimmed = text[:head] + "\n... [truncated] ...\n" + text[-max(0, tail) :]
         return PrunedToolResult(
             text=trimmed,
             total_items=1,
@@ -117,3 +115,7 @@ class ToolResultPruner:
             observed_ids=[],
             truncated=True,
         )
+
+    def prune_json(self, data: dict[str, Any]) -> PrunedToolResult:
+        rendered = json.dumps(data, ensure_ascii=False, indent=1)
+        return self.prune_text(rendered)

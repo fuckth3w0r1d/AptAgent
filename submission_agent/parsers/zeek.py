@@ -22,7 +22,14 @@ def parse_zeek_record(
     dst_ip = clean_str(raw.get("id.resp_h") or (raw.get("rx_hosts", [""])[0] if isinstance(raw.get("rx_hosts"), list) and raw.get("rx_hosts") else ""))
     dst_port = clean_str(raw.get("id.resp_p"))
 
-    uid = clean_str(raw.get("uid") or (raw.get("conn_uids", [""])[0] if isinstance(raw.get("conn_uids"), list) and raw.get("conn_uids") else raw.get("fuid")))
+    uid = clean_str(
+        raw.get("uid")
+        or (
+            raw.get("conn_uids", [""])[0]
+            if isinstance(raw.get("conn_uids"), list) and raw.get("conn_uids")
+            else (raw.get("fuid") or raw.get("id"))
+        )
+    )
     domain = clean_str(raw.get("query") or raw.get("server_name") or raw.get("host"))
     uri = clean_str(raw.get("uri"))
     url = f"{domain}{uri}" if (domain and uri) else uri
@@ -49,6 +56,8 @@ def parse_zeek_record(
         "subject",
         "certificate.subject",
         "certificate.issuer",
+        "fuid",
+        "cert_chain_fuids",
         "ja3",
         "ja3s",
     ):

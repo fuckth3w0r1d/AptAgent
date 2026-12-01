@@ -1,13 +1,4 @@
-"""Scenario-wide statistical rarity and behavioral anomaly detector.
-
-Identifies universal DFIR high-signal anomalies that survive across stealthy
-enterprise APT campaigns without hardcoding any scenario-specific artifacts:
-  1. Rare executables launched from user download/temp/staging directories.
-  2. Rare DLL/module loads from user/download/staging paths or system-dir DLL drops.
-  3. Rare sensitive parent -> script/shell child spawns.
-  4. Rare outbound connections to non-RFC1918 external IPs from non-browser processes.
-  5. Rare custom/non-standard binaries spawned from interactive shells.
-"""
+"""Scenario-wide statistical rarity and behavioral anomaly detector."""
 
 from __future__ import annotations
 
@@ -22,7 +13,6 @@ from submission_agent.detectors.filters import BenignFilter
 from submission_agent.schema import CandidateHit, NormalizedEvent
 
 _NORM_USER_SEG_RE = re.compile(r"(\\users\\)[^\\]+(\\)", re.IGNORECASE)
-
 _USER_EXEC_PATH_RE = re.compile(
     r"(?:\\users\\[^\\]+\\(?:downloads|desktop|documents|appdata\\local\\temp|appdata\\roaming)\\"
     r"|\\programdata\\|\\windows\\temp\\|/tmp/|/dev/shm/|/var/tmp/)",
@@ -34,6 +24,7 @@ _WINDOWS_STANDARD_DLL_RE = re.compile(
     re.IGNORECASE,
 )
 _CUSTOM_BIN_PATH_RE = re.compile(r"^/(?:usr/local/bin|opt|tmp|var/tmp|dev/shm)/", re.IGNORECASE)
+_CN_IP_RE = re.compile(r"\bCN=([0-9a-fA-F:.]+)\b")
 
 _SUSPICIOUS_SCRIPT_CHILDREN = {
     "cmd.exe",
@@ -95,6 +86,41 @@ _COMMON_BROWSERS_OR_UPDATERS = {
     "chronyd",
 }
 
+_ROUTINE_UNIX_UTILS = {
+    "ls",
+    "cat",
+    "grep",
+    "egrep",
+    "fgrep",
+    "ps",
+    "id",
+    "uptime",
+    "free",
+    "df",
+    "du",
+    "top",
+    "tail",
+    "head",
+    "awk",
+    "sed",
+    "wc",
+    "date",
+    "env",
+    "pwd",
+    "echo",
+    "sleep",
+    "true",
+    "false",
+    "test",
+    "basename",
+    "dirname",
+    "hostname",
+    "uname",
+    "which",
+    "journalctl",
+    "systemctl",
+}
+
 
 def _basename_lower(path_str: str) -> str:
     if not path_str:
@@ -102,21 +128,35 @@ def _basename_lower(path_str: str) -> str:
     return Path(path_str.replace("\\", "/")).name.lower()
 
 
+_INTERNAL_V4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+)
+
+
 def _is_external_unicast_ip(ip_str: str) -> bool:
     if not ip_str:
         return False
     try:
         ip = ipaddress.ip_address(ip_str)
-        return not (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        )
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return not any(ip in net for net in _INTERNAL_V4_NETS)
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
 
 
 def _is_process_create(event: NormalizedEvent) -> bool:
@@ -136,7 +176,7 @@ def _is_file_create(event: NormalizedEvent) -> bool:
 
 @DetectorRegistry.register("anomaly")
 class RarityAnomalyDetector(BaseDetector):
-    """Two-pass statistical rarity + behavioral anomaly detector."""
+    """Two-pass statistical rarity + DNS/SNI-aware network & shell anomaly detector."""
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__(config=config)
@@ -148,14 +188,15 @@ class RarityAnomalyDetector(BaseDetector):
         self._target_hosts: dict[str, set[str]] = defaultdict(set)
         self._ext_ip_counts: Counter[str] = Counter()
         self._ext_ip_hosts: dict[str, set[str]] = defaultdict(set)
+        self._ips_with_domain: set[str] = set()
 
-        # Lightweight candidate tuples retained until finalize()
         self._user_path_execs: list[tuple[str, str, str]] = []
         self._rare_module_loads: list[tuple[str, str, str, str]] = []
         self._sys_dll_drops: list[tuple[str, str, str]] = []
         self._sensitive_spawns: list[tuple[str, str, str, str]] = []
         self._rare_ext_flows: list[tuple[str, str, str, str]] = []
-        self._shell_custom_bins: list[tuple[str, str, str]] = []
+        self._self_signed_ip_certs: list[tuple[str, str]] = []
+        self._shell_children: list[tuple[str, str, str, str]] = []
 
     def reset(self) -> None:
         self._image_counts.clear()
@@ -165,12 +206,14 @@ class RarityAnomalyDetector(BaseDetector):
         self._target_hosts.clear()
         self._ext_ip_counts.clear()
         self._ext_ip_hosts.clear()
+        self._ips_with_domain.clear()
         self._user_path_execs.clear()
         self._rare_module_loads.clear()
         self._sys_dll_drops.clear()
         self._sensitive_spawns.clear()
         self._rare_ext_flows.clear()
-        self._shell_custom_bins.clear()
+        self._self_signed_ip_certs.clear()
+        self._shell_children.clear()
 
     def process_event(
         self,
@@ -184,15 +227,31 @@ class RarityAnomalyDetector(BaseDetector):
         pimg_low = event.parent_image.lower()
         target_low = event.target_path.lower()
 
+        if event.source_type == "zeek_dns" and event.domain:
+            answers = event.extra.get("answers")
+            if isinstance(answers, list):
+                for ans in answers:
+                    if isinstance(ans, str) and ans:
+                        self._ips_with_domain.add(ans.strip())
+
+        if event.source_type in {"zeek_ssl", "zeek_http"} and event.domain and event.dst_ip:
+            self._ips_with_domain.add(event.dst_ip)
+
+        if event.source_type == "zeek_x509":
+            subj = str(event.extra.get("certificate.subject", "") or event.target_path)
+            issuer = str(event.extra.get("certificate.issuer", ""))
+            if subj and subj == issuer:
+                m = _CN_IP_RE.search(subj)
+                if m and _is_external_unicast_ip(m.group(1)):
+                    self._self_signed_ip_certs.append((event.physical_id, m.group(1)))
+
         if _is_process_create(event) and img_low:
             self._image_counts[(event.host, img_low)] += 1
             self._image_hosts[_NORM_USER_SEG_RE.sub(r"\1<user>\2", img_low)].add(event.host)
 
-            # 1. Process launched directly from Downloads/Temp/AppData/ProgramData/tmp
             if _USER_EXEC_PATH_RE.search(event.image_path):
                 self._user_path_execs.append((event.physical_id, event.host, img_low))
 
-            # 2. Sensitive parent -> script/shell child
             parent_base = _basename_lower(pimg_low)
             child_base = _basename_lower(img_low)
             if parent_base and child_base:
@@ -200,11 +259,13 @@ class RarityAnomalyDetector(BaseDetector):
                 if parent_base in _SENSITIVE_PARENTS and child_base in _SUSPICIOUS_SCRIPT_CHILDREN:
                     self._sensitive_spawns.append((event.physical_id, event.host, parent_base, child_base))
 
-            # 3. Interactive shell spawning rare custom binary under /usr/local/bin, /opt, /tmp
-            if parent_base in {"bash", "sh", "dash", "zsh"} and _CUSTOM_BIN_PATH_RE.search(event.image_path):
-                self._shell_custom_bins.append((event.physical_id, event.host, img_low))
+            if (
+                parent_base in {"bash", "sh", "dash", "zsh"}
+                and event.ppid
+                and child_base not in _ROUTINE_UNIX_UTILS
+            ):
+                self._shell_children.append((event.physical_id, event.host, event.ppid, img_low))
 
-        # 4. Module/DLL load from non-standard user/staging path or non-System32 Windows subdir
         if _is_module_load(event) and target_low.endswith(".dll"):
             self._target_counts[(event.host, target_low)] += 1
             self._target_hosts[_NORM_USER_SEG_RE.sub(r"\1<user>\2", target_low)].add(event.host)
@@ -214,7 +275,6 @@ class RarityAnomalyDetector(BaseDetector):
             ):
                 self._rare_module_loads.append((event.physical_id, event.host, img_low, target_low))
 
-        # 5. DLL / executable dropped into a Windows system or application service directory
         if _is_file_create(event) and target_low.endswith((".dll", ".exe", ".sys")):
             self._target_counts[(event.host, target_low)] += 1
             self._target_hosts[_NORM_USER_SEG_RE.sub(r"\1<user>\2", target_low)].add(event.host)
@@ -223,7 +283,6 @@ class RarityAnomalyDetector(BaseDetector):
             ):
                 self._sys_dll_drops.append((event.physical_id, event.host, target_low))
 
-        # 6. External outbound flows (host eCAR FLOW:CONNECT or Zeek conn/ssl)
         if event.dst_ip and _is_external_unicast_ip(event.dst_ip):
             self._ext_ip_counts[event.dst_ip] += 1
             if event.host and not event.source_type.startswith("zeek_"):
@@ -267,7 +326,7 @@ class RarityAnomalyDetector(BaseDetector):
                         rule_id="ANOMALY_RARE_DLL_SIDELOAD",
                         score=0.88 if freq <= 2 else 0.78,
                         tactics=("TA0005", "TA0002"),
-                        reason=f"Rare non-standard DLL load (possible hijacking/sideloading): {dll} by {img} (count={freq}, hosts={host_card})",
+                        reason=f"Rare non-standard DLL load: {dll} by {img} (count={freq}, hosts={host_card})",
                         tags=("anomaly", "defense_evasion", "dll_hijack"),
                     )
                 )
@@ -304,33 +363,60 @@ class RarityAnomalyDetector(BaseDetector):
                 )
 
         for pid, _host, proc_base, dst_ip in self._rare_ext_flows:
+            if dst_ip in self._ips_with_domain:
+                continue
             freq = self._ext_ip_counts[dst_ip]
             host_card = len(self._ext_ip_hosts[dst_ip])
-            if freq <= max_rare + 2 and host_card <= max_hosts:
+            if freq <= max_rare + 4 and host_card <= max_hosts:
                 hits.append(
                     CandidateHit(
                         physical_id=pid,
                         detector=self.name,
-                        rule_id="ANOMALY_RARE_EXTERNAL_FLOW",
-                        score=0.84 if freq <= 4 else 0.74,
+                        rule_id="ANOMALY_DIRECT_IP_EXTERNAL_FLOW",
+                        score=0.90 if freq <= 4 else 0.80,
                         tactics=("TA0011",),
-                        reason=f"Rare outbound flow from non-browser process {proc_base} to external IP {dst_ip} (total_ip_events={freq}, hosts={host_card})",
+                        reason=f"Direct-IP outbound flow (no DNS/SNI) from {proc_base} to {dst_ip} (events={freq}, hosts={host_card})",
                         tags=("anomaly", "c2", "network"),
                     )
                 )
 
-        for pid, host, img in self._shell_custom_bins:
-            freq = self._image_counts[(host, img)]
-            host_card = len(self._image_hosts[img])
-            if freq <= 2 and host_card <= max_hosts:
+        for pid, cert_ip in self._self_signed_ip_certs:
+            if self._ext_ip_counts[cert_ip] <= max_rare + 4:
                 hits.append(
                     CandidateHit(
                         physical_id=pid,
                         detector=self.name,
-                        rule_id="ANOMALY_RARE_SHELL_CUSTOM_BIN",
-                        score=0.72,
+                        rule_id="ANOMALY_SELF_SIGNED_IP_CERT",
+                        score=0.90,
+                        tactics=("TA0011",),
+                        reason=f"Self-signed IP X.509 certificate CN={cert_ip}",
+                        tags=("anomaly", "c2", "tls"),
+                    )
+                )
+
+        # Interactive Unix shell sessions executing multiple 1-off / custom rare binaries
+        shell_rare_bins: dict[tuple[str, str], set[str]] = defaultdict(set)
+        shell_rare_events: list[tuple[str, str, str, str, int]] = []
+        for pid, host, ppid, img in self._shell_children:
+            freq = self._image_counts[(host, img)]
+            host_card = len(self._image_hosts[img])
+            if freq <= 2 and host_card == 1:
+                shell_rare_bins[(host, ppid)].add(img)
+                shell_rare_events.append((pid, host, ppid, img, freq))
+
+        for pid, host, ppid, img, freq in shell_rare_events:
+            distinct_in_shell = len(shell_rare_bins[(host, ppid)])
+            is_custom = bool(_CUSTOM_BIN_PATH_RE.search(img))
+            if distinct_in_shell >= 2 or is_custom:
+                score = 0.86 if distinct_in_shell >= 2 else 0.78
+                hits.append(
+                    CandidateHit(
+                        physical_id=pid,
+                        detector=self.name,
+                        rule_id="ANOMALY_RARE_SHELL_SESSION",
+                        score=score,
                         tactics=("TA0002",),
-                        reason=f"Rare custom binary executed from interactive shell: {img} (count={freq}, hosts={host_card})",
+                        reason=f"Rare binary {img} in interactive shell ppid={ppid} (count={freq}, rare_bins_in_shell={distinct_in_shell})",
                         tags=("anomaly", "execution", "linux"),
                     )
                 )

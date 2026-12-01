@@ -10,7 +10,7 @@ from submission_agent.harness.pruner import PrunedToolResult, ToolResultPruner
 from submission_agent.schema import NormalizedEvent
 from submission_agent.store import ForensicStore
 
-ToolHandler = Callable[[dict[str, Any]], list[NormalizedEvent] | dict[str, Any]]
+ToolHandler = Callable[[dict[str, Any]], list[NormalizedEvent] | dict[str, Any] | str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +68,8 @@ class ForensicToolRegistry:
                 observed_ids=[],
                 truncated=False,
             )
+        if isinstance(raw_result, str):
+            return self.pruner.prune_text(raw_result)
         if isinstance(raw_result, dict):
             return self.pruner.prune_json(raw_result)
         return self.pruner.prune_events(raw_result)
@@ -77,8 +79,16 @@ class ForensicToolRegistry:
             ToolSpec(
                 name="get_scenario_overview",
                 signature="",
-                description="Return hosts, log source counts, time range, rare process images, and rare external IPs.",
-                handler=lambda _args: self.store.get_scenario_overview(),
+                description="Return compact summary of hosts, log source counts, rare process images, and rare external IPs.",
+                handler=lambda _args: self.store.get_scenario_overview_text(),
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="query_file_activity",
+                signature="host: str, path_substr: str, after_ts?: float",
+                description="Trace subsequent module loads, executions, or reads of a dropped binary/DLL/script across PIDs.",
+                handler=self._handle_file_activity,
             )
         )
         self.register(
@@ -121,6 +131,13 @@ class ForensicToolRegistry:
                 handler=self._handle_search_events,
             )
         )
+
+    def _handle_file_activity(self, args: dict[str, Any]) -> list[NormalizedEvent]:
+        host = str(args.get("host", "")).strip()
+        path_substr = str(args.get("path_substr", "")).strip()
+        after_ts = _opt_float(args.get("after_ts"))
+        limit = max(5, min(50, int(args.get("limit", 30))))
+        return self.store.query_file_activity(host, path_substr, after_ts=after_ts, limit=limit)
 
     def _handle_process_tree(self, args: dict[str, Any]) -> list[NormalizedEvent]:
         host = str(args.get("host", "")).strip()

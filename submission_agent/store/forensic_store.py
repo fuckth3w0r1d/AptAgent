@@ -18,7 +18,7 @@ from typing import Any
 
 from submission_agent.schema import NormalizedEvent
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -356,6 +356,45 @@ class ForensicStore:
             "rare_external_destinations": rare_ext_ips,
         }
 
+    def get_scenario_overview_text(self) -> str:
+        ov = self.get_scenario_overview()
+        lines = [f"total_events={ov['total_events']}"]
+        if ov["hosts"]:
+            lines.append("hosts: " + ", ".join(f"{h['host']}({h['count']})" for h in ov["hosts"][:12]))
+        if ov["sources"]:
+            lines.append("sources: " + ", ".join(f"{s['source_type']}({s['count']})" for s in ov["sources"][:12]))
+        if ov["rare_process_images"]:
+            lines.append("rare_images (<=3):")
+            for r in ov["rare_process_images"][:15]:
+                lines.append(f"  - {r['host']}: {r['image_path']} (x{r['count']})")
+        if ov["rare_external_destinations"]:
+            lines.append("rare_external_ips (<=4):")
+            for d in ov["rare_external_destinations"][:12]:
+                lines.append(f"  - {d['dst_ip']}:{d['dst_port']} (x{d['count']})")
+        return "\n".join(lines)
+
+    def query_file_activity(
+        self,
+        host: str,
+        path_substr: str,
+        *,
+        after_ts: float | None = None,
+        limit: int = 30,
+    ) -> list[NormalizedEvent]:
+        if not host or not path_substr or not path_substr.strip():
+            return []
+        like = f"%{path_substr.strip().lower()}%"
+        clauses = ["host = ?", "(LOWER(target_path) LIKE ? OR LOWER(image_path) LIKE ? OR LOWER(command_line) LIKE ?)"]
+        params: list[Any] = [host.lower(), like, like, like]
+        if after_ts is not None:
+            clauses.append("(ts IS NULL OR ts >= ?)")
+            params.append(after_ts)
+        params.append(limit)
+        rows = self.conn.execute(
+            f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
     def query_by_host_pid(
         self,
         host: str,
@@ -559,8 +598,9 @@ class ForensicStore:
                 f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
                 params,
             ).fetchall()
-            # Also expand any matched Zeek UID across zeek_conn/ssl/files/x509
+            # Also expand any matched Zeek UID / cert_chain_fuids / fuid across conn/ssl/files/x509
             zeek_uids: set[str] = set()
+            linked_fuids: set[str] = set()
             for r in rows:
                 evt = _row_to_event(r)
                 if evt.physical_id not in seen:
@@ -568,6 +608,7 @@ class ForensicStore:
                     results.append(evt)
                 if evt.uid and evt.source_type.startswith("zeek_"):
                     zeek_uids.add(evt.uid)
+                _collect_zeek_fuids(evt, linked_fuids)
             for zuid in zeek_uids:
                 zrows = self.conn.execute(
                     "SELECT * FROM events WHERE uid = ? ORDER BY ts ASC LIMIT ?",
@@ -578,6 +619,30 @@ class ForensicStore:
                     if zevt.physical_id not in seen:
                         seen.add(zevt.physical_id)
                         results.append(zevt)
+                    _collect_zeek_fuids(zevt, linked_fuids)
+            for fuid in linked_fuids:
+                frows = self.conn.execute(
+                    "SELECT * FROM events WHERE uid = ? ORDER BY ts ASC LIMIT ?",
+                    (fuid, limit),
+                ).fetchall()
+                for fr in frows:
+                    fevt = _row_to_event(fr)
+                    if fevt.physical_id not in seen:
+                        seen.add(fevt.physical_id)
+                        results.append(fevt)
+
+        # D. Expand cert_chain_fuids / fuid directly from a Zeek seed
+        direct_fuids: set[str] = set()
+        _collect_zeek_fuids(seed, direct_fuids)
+        for fuid in direct_fuids:
+            for fr in self.conn.execute(
+                "SELECT * FROM events WHERE uid = ? ORDER BY ts ASC LIMIT ?",
+                (fuid, limit),
+            ).fetchall():
+                fevt = _row_to_event(fr)
+                if fevt.physical_id not in seen:
+                    seen.add(fevt.physical_id)
+                    results.append(fevt)
 
         return results[:limit]
 
@@ -667,6 +732,19 @@ class ForensicStore:
             params,
         ).fetchall()
         return [_row_to_event(r) for r in rows]
+
+
+def _collect_zeek_fuids(evt: NormalizedEvent, out: set[str]) -> None:
+    if not evt.extra:
+        return
+    fuid = evt.extra.get("fuid")
+    if isinstance(fuid, str) and fuid:
+        out.add(fuid)
+    chain = evt.extra.get("cert_chain_fuids")
+    if isinstance(chain, list):
+        for item in chain:
+            if isinstance(item, str) and item:
+                out.add(item)
 
 
 def _is_generic_root_parent(parent_image: str) -> bool:

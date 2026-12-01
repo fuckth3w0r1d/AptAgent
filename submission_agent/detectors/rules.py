@@ -10,11 +10,25 @@ from __future__ import annotations
 
 import base64
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 
 from submission_agent.detectors.base import BaseDetector, DetectionContext, DetectorRegistry
 from submission_agent.detectors.filters import BenignFilter
 from submission_agent.schema import CandidateHit, NormalizedEvent
+
+_QUOTED_ARG_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+_NUMBER_RE = re.compile(r"\b(?:0x[0-9a-f]+|\d+)\b", re.IGNORECASE)
+_SPACE_RE = re.compile(r"\s+")
+
+
+def _normalize_cmd_template(cmd: str) -> str:
+    low = cmd.strip().lower()
+    if not low:
+        return ""
+    norm = _QUOTED_ARG_RE.sub("<str>", low)
+    norm = _NUMBER_RE.sub("<num>", norm)
+    return _SPACE_RE.sub(" ", norm)[:180]
 
 _PS_ENCODED_RE = re.compile(
     r"powershell(?:\.exe)?\b.*?-e(?:nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{16,})",
@@ -209,7 +223,7 @@ DEFAULT_RULES: tuple[DetectionRule, ...] = (
 
 @DetectorRegistry.register("rules")
 class RuleBasedDetector(BaseDetector):
-    """Evaluates declarative behavioral rules against each normalized event."""
+    """Evaluates declarative behavioral rules with scenario-wide template frequency suppression."""
 
     def __init__(
         self,
@@ -219,9 +233,12 @@ class RuleBasedDetector(BaseDetector):
         super().__init__(config=config)
         self.rules = rules
         self.benign_filter = BenignFilter()
+        self._template_pids: dict[tuple[str, str], set[str]] = defaultdict(set)
+        self._pending_hits: list[tuple[str, str, CandidateHit]] = []
 
     def reset(self) -> None:
-        return None
+        self._template_pids.clear()
+        self._pending_hits.clear()
 
     def process_event(
         self,
@@ -231,9 +248,13 @@ class RuleBasedDetector(BaseDetector):
         if self.benign_filter.is_obviously_benign(event):
             return []
 
+        cmd_tpl = _normalize_cmd_template(event.command_line)
+        if cmd_tpl and event.host:
+            pid_marker = event.pid or event.physical_id
+            self._template_pids[(event.host, cmd_tpl)].add(pid_marker)
+
         hits: list[CandidateHit] = []
 
-        # Inspect PowerShell -EncodedCommand by decoding UTF-16LE/UTF-8 payload before alerting
         cmd_text = event.command_line or event.summary
         if cmd_text and "powershell" in cmd_text.lower():
             m = _PS_ENCODED_RE.search(cmd_text)
@@ -288,4 +309,18 @@ class RuleBasedDetector(BaseDetector):
                         tags=rule.tags,
                     )
                 )
-        return hits
+
+        for hit in hits:
+            self._pending_hits.append((event.host, cmd_tpl, hit))
+        return []
+
+    def finalize(self, context: DetectionContext) -> list[CandidateHit]:
+        max_routine = int(self.config.get("max_routine_cmd_repeats", 5))
+        kept: list[CandidateHit] = []
+        for host, cmd_tpl, hit in self._pending_hits:
+            if cmd_tpl and host:
+                repeat_pids = len(self._template_pids.get((host, cmd_tpl), ()))
+                if repeat_pids >= max_routine:
+                    continue
+            kept.append(hit)
+        return kept

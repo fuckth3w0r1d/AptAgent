@@ -1,11 +1,4 @@
-"""Provenance-aware attack chain correlator backed by ``ForensicStore``.
-
-Expands high-confidence detector seeds along real forensic edges:
-  - Process tree (``pid <-> ppid``) and process lifecycle (create -> load/file/flow -> terminate)
-  - Cross-source sibling records (eCAR <-> Sysmon <-> WinSec <-> Syslog)
-  - Host-to-network flow correlation (``eCAR:FLOW:CONNECT`` <-> Zeek ``conn/ssl/files/x509``)
-  - Immediately preceding interactive user login on the same host & user
-"""
+"""Provenance-aware attack chain correlator backed by ``ForensicStore``."""
 
 from __future__ import annotations
 
@@ -14,6 +7,9 @@ from typing import Any
 
 from submission_agent.schema import AttackChain, CandidateHit, NormalizedEvent
 from submission_agent.store import ForensicStore
+
+_DROPPED_EXEC_EXTS = (".dll", ".exe", ".sys", ".ps1", ".sh", ".py", ".jar", ".bat", ".vbs")
+_UNIX_SHELL_NAMES = {"bash", "sh", "dash", "zsh"}
 
 
 class ProvenanceCorrelator:
@@ -28,9 +24,10 @@ class ProvenanceCorrelator:
         if not hits:
             return []
 
-        time_window = float(config.get("time_window_seconds", 300.0))
+        time_window = float(config.get("time_window_seconds", 2400.0))
         cross_window = float(config.get("cross_source_window_seconds", 5.0))
         expand_tree = bool(config.get("expand_process_tree", True))
+        expand_file_consumers = bool(config.get("expand_file_consumers", True))
         expand_login = bool(config.get("expand_preceding_login", True))
         tree_min_score = float(config.get("tree_expansion_min_score", 0.80))
         max_tree_events = int(config.get("max_tree_events_per_seed", 40))
@@ -41,7 +38,6 @@ class ProvenanceCorrelator:
 
         seed_events = store.get_events_by_ids(hits_by_id.keys())
 
-        # Group seeds by host and temporal cluster
         by_host: dict[str, list[tuple[float, str]]] = defaultdict(list)
         for pid in hits_by_id:
             evt = seed_events.get(pid)
@@ -77,7 +73,22 @@ class ProvenanceCorrelator:
                 max_seed_score = 0.0
                 timestamps: list[float] = []
                 expanded_pids: set[str] = set()
-                first_user_seed: tuple[float, str] | None = None
+                dropped_files: list[tuple[str, float, list[CandidateHit]]] = []
+                first_user_anchor: tuple[float, str] | None = None
+
+                def _track_user(
+                    evt: NormalizedEvent,
+                    _anchor: list[tuple[float, str] | None],
+                ) -> None:
+                    if (
+                        evt.user
+                        and evt.user.lower() not in {"system", "root", "local service", "network service"}
+                        and evt.timestamp is not None
+                        and (_anchor[0] is None or evt.timestamp < _anchor[0][0])
+                    ):
+                        _anchor[0] = (evt.timestamp, evt.user)
+
+                user_anchor_box: list[tuple[float, str] | None] = [first_user_anchor]
 
                 def _add_member(
                     eid: str,
@@ -111,26 +122,16 @@ class ProvenanceCorrelator:
                     evt = seed_events.get(pid)
                     if evt is None:
                         continue
+                    _track_user(evt, user_anchor_box)
 
-                    if (
-                        evt.user
-                        and evt.user.lower() not in {"system", "root", "local service", "network service"}
-                        and evt.timestamp is not None
-                        and (first_user_seed is None or evt.timestamp < first_user_seed[0])
-                    ):
-                        first_user_seed = (evt.timestamp, evt.user)
-
-                    # 1. Cross-source sibling expansion (eCAR <-> Sysmon <-> WinSec <-> Zeek)
                     if best_score >= 0.75:
-                        siblings = store.query_cross_source_siblings(
+                        for sib in store.query_cross_source_siblings(
                             evt,
                             window_seconds=cross_window,
-                            limit=8,
-                        )
-                        for sib in siblings:
+                            limit=10,
+                        ):
                             _add_member(sib.physical_id, pid_hits, decay=0.94)
 
-                    # 2. Process-tree expansion for high-confidence seeds
                     if (
                         expand_tree
                         and best_score >= tree_min_score
@@ -148,23 +149,78 @@ class ProvenanceCorrelator:
                         )
                         for tevt in tree_events:
                             _add_member(tevt.physical_id, pid_hits, decay=0.88)
-                            # Also attach cross-source network/Zeek records for any FLOW event in the tree
+                            _track_user(tevt, user_anchor_box)
                             if tevt.dst_ip:
                                 for nsib in store.query_cross_source_siblings(
                                     tevt,
                                     window_seconds=cross_window,
-                                    limit=6,
+                                    limit=8,
                                 ):
                                     _add_member(nsib.physical_id, pid_hits, decay=0.85)
+                            if (
+                                expand_file_consumers
+                                and tevt.target_path
+                                and tevt.timestamp is not None
+                                and _is_file_drop_event(tevt)
+                                and tevt.target_path.lower().endswith(_DROPPED_EXEC_EXTS)
+                            ):
+                                dropped_files.append((tevt.target_path, tevt.timestamp, pid_hits))
 
-                # 3. Attach immediately preceding user login if high-confidence user chain
-                if expand_login and max_seed_score >= tree_min_score and first_user_seed is not None:
-                    first_ts, user_name = first_user_seed
+                        # Climb interactive Unix shell session ancestors (bash -> login/sshd -> systemd)
+                        if _is_unix_shell(evt.parent_image) and evt.ppid:
+                            self._expand_shell_ancestors(
+                                store=store,
+                                host=evt.host,
+                                start_pid=evt.ppid,
+                                expanded_pids=expanded_pids,
+                                add_member=lambda eid, _h=pid_hits: _add_member(eid, _h, decay=0.84),
+                                track_user=lambda e, _b=user_anchor_box: _track_user(e, _b),
+                            )
+
+                # File-drop -> consumer process causal stitching (e.g. DLL hijacking / staged payloads)
+                if expand_file_consumers and dropped_files:
+                    seen_paths: set[str] = set()
+                    for path_str, drop_ts, drop_hits in dropped_files:
+                        key = path_str.lower()
+                        if key in seen_paths:
+                            continue
+                        seen_paths.add(key)
+                        consumers = store.query_file_activity(
+                            host,
+                            path_str,
+                            after_ts=drop_ts,
+                            limit=25,
+                        )
+                        for cevt in consumers:
+                            if (
+                                cevt.timestamp is not None
+                                and (cevt.timestamp - drop_ts) > 3600.0
+                            ):
+                                continue
+                            _add_member(cevt.physical_id, drop_hits, decay=0.88)
+                            if (
+                                cevt.pid
+                                and cevt.pid not in expanded_pids
+                                and _is_file_consumer_event(cevt)
+                            ):
+                                expanded_pids.add(cevt.pid)
+                                for tevt in store.query_process_tree(
+                                    host,
+                                    cevt.pid,
+                                    anchor_ts=cevt.timestamp,
+                                    max_depth=2,
+                                    max_events=30,
+                                ):
+                                    _add_member(tevt.physical_id, drop_hits, decay=0.86)
+
+                # Attach immediately preceding user login relative to earliest session/chain event
+                if expand_login and max_seed_score >= tree_min_score and user_anchor_box[0] is not None:
+                    first_ts, user_name = user_anchor_box[0]
                     short_user = user_name.split("\\")[-1]
                     nearby = store.query_host_timeline(
                         host,
                         first_ts - 60.0,
-                        window_seconds=65.0,
+                        window_seconds=70.0,
                         user=short_user,
                         limit=30,
                     )
@@ -173,11 +229,11 @@ class ProvenanceCorrelator:
                         for e in nearby
                         if (
                             e.timestamp is not None
-                            and e.timestamp <= first_ts
+                            and e.timestamp <= first_ts + 2.0
                             and _is_login_event(e)
                         )
                     ]
-                    for levt in login_events[-2:]:
+                    for levt in login_events[-3:]:
                         if levt.physical_id not in seen_members:
                             seen_members.add(levt.physical_id)
                             member_ids.insert(0, levt.physical_id)
@@ -206,9 +262,54 @@ class ProvenanceCorrelator:
         chains.sort(key=lambda c: (-c.score, -len(c.seed_ids), c.chain_id))
         return chains
 
+    @staticmethod
+    def _expand_shell_ancestors(
+        *,
+        store: ForensicStore,
+        host: str,
+        start_pid: str,
+        expanded_pids: set[str],
+        add_member,
+        track_user,
+    ) -> None:
+        cur_pid = start_pid
+        for _ in range(3):
+            if not cur_pid or cur_pid in {"0", "1", "4"} or cur_pid in expanded_pids:
+                break
+            if store.count_host_pid(host, cur_pid) > 30:
+                break
+            expanded_pids.add(cur_pid)
+            evts = store.query_by_host_pid(host, cur_pid, limit=15)
+            next_pid = ""
+            for e in evts:
+                add_member(e.physical_id)
+                track_user(e)
+                if not next_pid and e.ppid and e.ppid not in {"0", "1", "4"}:
+                    next_pid = e.ppid
+            cur_pid = next_pid
+
 
 def _is_login_event(event: NormalizedEvent) -> bool:
     et = event.event_type.lower()
     if "user_session:login" in et or et == "winsec:4624":
         return True
-    return event.source_type == "syslog" and "session opened" in event.summary.lower()
+    return event.source_type == "syslog" and (
+        "session opened" in event.summary.lower() or "accepted " in event.summary.lower()
+    )
+
+
+def _is_file_drop_event(event: NormalizedEvent) -> bool:
+    et = event.event_type.lower()
+    return "file:create" in et or "file:write" in et or et == "sysmon:11"
+
+
+def _is_file_consumer_event(event: NormalizedEvent) -> bool:
+    et = event.event_type.lower()
+    return "module:load" in et or "process:create" in et or et in {"sysmon:7", "sysmon:1", "winsec:4688"}
+
+
+def _is_unix_shell(image_path: str) -> bool:
+    if not image_path:
+        return False
+    base = image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base in _UNIX_SHELL_NAMES

@@ -210,9 +210,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         inv_role = ctx.config.resolve_llm_role("investigator")
         ver_role = ctx.config.resolve_llm_role("verifier")
 
+        selected_chains = _select_diverse_chains(chains, limit=6)
         dossier_ids: list[str] = []
         seen_dossier: set[str] = set()
-        for chain in chains[:6]:
+        for chain in selected_chains:
             for pid in chain.member_ids:
                 if pid not in seen_dossier:
                     seen_dossier.add(pid)
@@ -224,7 +225,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         messages = build_investigator_initial_messages(
             scenario_name=ctx.scenario_name,
             overview_text=overview_pruned.text,
-            chains=chains,
+            chains=selected_chains,
             events_by_id=seed_events,
             tools_doc=harness.tools.describe_for_prompt(),
             max_steps=max_steps,
@@ -417,6 +418,33 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             ta_physical_ids=ta_physical_ids,
             physical_id_set=selected_ids,
         )
+
+
+def _select_diverse_chains(chains: list[AttackChain], *, limit: int = 6) -> list[AttackChain]:
+    if len(chains) <= limit:
+        return chains
+    by_host: dict[str, list[AttackChain]] = defaultdict(list)
+    host_order: list[str] = []
+    for chain in chains:
+        if chain.host not in by_host:
+            host_order.append(chain.host)
+        by_host[chain.host].append(chain)
+
+    selected: list[AttackChain] = []
+    depth = 0
+    while len(selected) < limit:
+        added = False
+        for host in host_order:
+            bucket = by_host[host]
+            if depth < len(bucket):
+                selected.append(bucket[depth])
+                added = True
+                if len(selected) >= limit:
+                    break
+        if not added:
+            break
+        depth += 1
+    return selected
 
 
 def _parse_prediction_fields(

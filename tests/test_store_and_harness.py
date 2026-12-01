@@ -10,6 +10,8 @@ from typing import Any
 
 from scoring.score_predictions_v2 import evaluate_files
 from submission_agent.config import PipelineConfig, RuntimeEnv
+from submission_agent.correlator import ProvenanceCorrelator
+from submission_agent.detectors import DetectionContext, RarityAnomalyDetector, RuleBasedDetector
 from submission_agent.harness import (
     AgentHarness,
     ForensicToolRegistry,
@@ -472,6 +474,161 @@ class TestStoreAndHarness(unittest.TestCase):
             report = evaluate_files(gold_path, answer_root / "s_tier" / "predict.json")
             self.assertEqual(report["status"], "ok")
             self.assertAlmostEqual(report["score"], 100.0, places=4)
+
+    def test_file_causal_edge_and_noise_suppression(self) -> None:
+        events = [
+            # Routine repeated admin command on dc-01 (6 distinct PIDs -> must be suppressed)
+            *[
+                NormalizedEvent(
+                    physical_id=f"pr-admin-{i}",
+                    filepath="data/DC-01/ecar.json",
+                    linenumber=i + 1,
+                    source_type="ecar",
+                    timestamp=float(1000 + i * 60),
+                    host="dc-01",
+                    event_type="eCAR:PROCESS:CREATE",
+                    pid=str(2000 + i),
+                    image_path="C:\\Windows\\System32\\powershell.exe",
+                    command_line=f"powershell.exe Invoke-Command -ComputerName 'SRV-{i}'",
+                )
+                for i in range(6)
+            ],
+            # Benign CDN flow with DNS answer -> must NOT fire direct-IP C2
+            NormalizedEvent(
+                physical_id="pr-dns-cdn",
+                filepath="data/SENSOR/dns.json",
+                linenumber=1,
+                source_type="zeek_dns",
+                timestamp=2000.0,
+                host="sensor",
+                event_type="zeek:dns",
+                domain="cdn.example.net",
+                extra={"answers": ["198.51.100.10"]},
+            ),
+            NormalizedEvent(
+                physical_id="pr-flow-cdn",
+                filepath="data/APP-01/ecar.json",
+                linenumber=1,
+                source_type="ecar",
+                timestamp=2001.0,
+                host="app-01",
+                event_type="eCAR:FLOW:CONNECT",
+                pid="3001",
+                image_path="/usr/bin/java",
+                dst_ip="198.51.100.10",
+                dst_port="443",
+            ),
+            # Direct-IP C2 flow without DNS/SNI + self-signed IP cert
+            NormalizedEvent(
+                physical_id="pr-flow-c2",
+                filepath="data/APP-01/ecar.json",
+                linenumber=2,
+                source_type="ecar",
+                timestamp=2010.0,
+                host="app-01",
+                event_type="eCAR:FLOW:CONNECT",
+                pid="3002",
+                image_path="/usr/bin/java",
+                dst_ip="203.0.113.55",
+                dst_port="443",
+            ),
+            NormalizedEvent(
+                physical_id="pr-ssl-c2",
+                filepath="data/SENSOR/ssl.json",
+                linenumber=1,
+                source_type="zeek_ssl",
+                timestamp=2010.2,
+                host="sensor",
+                event_type="zeek:ssl",
+                dst_ip="203.0.113.55",
+                dst_port="443",
+                uid="CuidC2",
+                extra={"cert_chain_fuids": ["FcertC2"]},
+            ),
+            NormalizedEvent(
+                physical_id="pr-x509-c2",
+                filepath="data/SENSOR/x509.json",
+                linenumber=1,
+                source_type="zeek_x509",
+                timestamp=2010.3,
+                host="sensor",
+                event_type="zeek:x509",
+                uid="FcertC2",
+                target_path="CN=203.0.113.55",
+                extra={
+                    "certificate.subject": "CN=203.0.113.55",
+                    "certificate.issuer": "CN=203.0.113.55",
+                },
+            ),
+            # File drop -> unrelated service PID loads dropped DLL 5 minutes later
+            NormalizedEvent(
+                physical_id="pr-drop",
+                filepath="data/WEB-01/ecar.json",
+                linenumber=1,
+                source_type="ecar",
+                timestamp=3000.0,
+                host="web-01",
+                event_type="eCAR:FILE:CREATE",
+                pid="4001",
+                image_path="C:\\Windows\\System32\\cmd.exe",
+                target_path="C:\\Windows\\CustomSvc\\hijack.dll",
+                command_line='cmd.exe /c copy /y "C:\\Temp\\bad.dll" "C:\\Windows\\CustomSvc\\hijack.dll"',
+            ),
+            NormalizedEvent(
+                physical_id="pr-svc-load",
+                filepath="data/WEB-01/sysmon.xml",
+                linenumber=1,
+                source_type="sysmon",
+                timestamp=3300.0,
+                host="web-01",
+                event_type="Sysmon:7",
+                pid="4999",
+                image_path="C:\\Windows\\CustomSvc\\svc.exe",
+                target_path="C:\\Windows\\CustomSvc\\hijack.dll",
+            ),
+            NormalizedEvent(
+                physical_id="pr-svc-term",
+                filepath="data/WEB-01/ecar.json",
+                linenumber=2,
+                source_type="ecar",
+                timestamp=3400.0,
+                host="web-01",
+                event_type="eCAR:PROCESS:TERMINATE",
+                pid="4999",
+                image_path="C:\\Windows\\CustomSvc\\svc.exe",
+            ),
+        ]
+
+        det_ctx = DetectionContext(scenario_name="s_gen")
+        rule_det = RuleBasedDetector()
+        anom_det = RarityAnomalyDetector()
+        rule_det.reset()
+        anom_det.reset()
+
+        store, _ = ForensicStore.open_or_build(
+            scenario_name="s_gen",
+            events_factory=lambda: iter(events),
+            on_event=lambda e: (rule_det.process_event(e, det_ctx), anom_det.process_event(e, det_ctx)),
+        )
+        try:
+            hits = rule_det.finalize(det_ctx) + anom_det.finalize(det_ctx)
+            hit_ids = {h.physical_id for h in hits}
+            self.assertNotIn("pr-admin-0", hit_ids)
+            self.assertNotIn("pr-flow-cdn", hit_ids)
+            self.assertIn("pr-flow-c2", hit_ids)
+            self.assertIn("pr-x509-c2", hit_ids)
+            self.assertIn("pr-drop", hit_ids)
+
+            chains = ProvenanceCorrelator().correlate(hits, store, {"expand_file_consumers": True})
+            web_chain = next(c for c in chains if c.host == "web-01")
+            self.assertIn("pr-svc-load", web_chain.member_ids)
+            self.assertIn("pr-svc-term", web_chain.member_ids)
+
+            app_chain = next(c for c in chains if c.host == "app-01")
+            self.assertIn("pr-ssl-c2", app_chain.member_ids)
+            self.assertIn("pr-x509-c2", app_chain.member_ids)
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":
