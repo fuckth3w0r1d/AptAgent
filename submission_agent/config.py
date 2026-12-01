@@ -167,7 +167,11 @@ class PipelineConfig:
         }
         merged_efforts = {**global_efforts, **role_efforts}
 
-        models = _resolve_model_list(role_cfg) or _resolve_model_list(llm_cfg) or ["deepseek-v4.1-flash"]
+        models = (
+            _resolve_model_list(role_cfg)
+            or _resolve_model_list(llm_cfg)
+            or ["deepseek-v4.1-flash", "deepseek-flash"]
+        )
 
         raw_temp = role_cfg.get("temperature", llm_cfg.get("temperature", 0.0))
         temperature = float(raw_temp) if raw_temp is not None else None

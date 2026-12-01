@@ -44,7 +44,14 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         name="deepseek-v4.1-flash",
         input_cny_per_million=2.0,
         output_cny_per_million=8.0,
-        # Starter README notes deepseek-v4.1-flash does not accept "medium"
+        safe_efforts=("none", "low", "high", "max"),
+        supports_none_off=True,
+        default_effort="low",
+    ),
+    "deepseek-flash": ModelSpec(
+        name="deepseek-flash",
+        input_cny_per_million=2.0,
+        output_cny_per_million=8.0,
         safe_efforts=("none", "low", "high", "max"),
         supports_none_off=True,
         default_effort="low",

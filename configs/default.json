@@ -28,7 +28,7 @@
     "enable_strong_verifier": true
   },
   "llm": {
-    "model": "deepseek-v4.1-flash",
+    "models": ["deepseek-v4.1-flash", "deepseek-flash"],
     "reasoning_effort": "low",
     "timeout_seconds": 60,
     "max_retries": 2,
