@@ -5,7 +5,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 RAW_IMAGE_NAME=${IMAGE_NAME:-apt-agent}
 BASE_NAME=${RAW_IMAGE_NAME%%:*}
 TAG=${TAG:-v1}
-TARGET_PLATFORM=${TARGET_PLATFORM:-}
+TARGET_PLATFORM=${TARGET_PLATFORM:-linux/amd64}
 
 case "$BASE_NAME" in
   *[!a-z0-9._-]*|'')
@@ -44,11 +44,11 @@ else
   python3 -m unittest discover -s "$ROOT/tests" -v
 fi
 
-echo "[2/4] 构建 Docker 镜像 ${FULL_IMAGE}..."
-if [ -n "$TARGET_PLATFORM" ]; then
-  docker build --platform "$TARGET_PLATFORM" -t "$FULL_IMAGE" "$ROOT"
+echo "[2/4] 构建 Docker 镜像 ${FULL_IMAGE} (${TARGET_PLATFORM})..."
+if docker buildx version >/dev/null 2>&1; then
+  docker buildx build --provenance=false --sbom=false --platform "$TARGET_PLATFORM" --load -t "$FULL_IMAGE" "$ROOT"
 else
-  docker build -t "$FULL_IMAGE" "$ROOT"
+  docker build --platform "$TARGET_PLATFORM" -t "$FULL_IMAGE" "$ROOT"
 fi
 
 echo "[3/4] 校验镜像架构与契约元数据..."
@@ -56,6 +56,11 @@ docker image inspect "$FULL_IMAGE" \
   --format 'OS={{.Os}} Arch={{.Architecture}} User={{.Config.User}} Entrypoint={{.Config.Entrypoint}}'
 
 echo "[4/4] 导出提交 tar 包 -> ${TAR_FILE}..."
-docker save -o "$TAR_FILE" "$FULL_IMAGE"
+if docker buildx version >/dev/null 2>&1; then
+  docker buildx build --provenance=false --sbom=false --platform "$TARGET_PLATFORM" -t "$FULL_IMAGE" --output "type=docker,dest=${TAR_FILE}" "$ROOT"
+else
+  docker save -o "$TAR_FILE" "$FULL_IMAGE"
+fi
+chmod 644 "$TAR_FILE"
 ls -lh "$TAR_FILE"
 echo "打包完成，可将此文件上传至比赛平台：${TAR_FILE}"
