@@ -11,7 +11,7 @@ from submission_agent.harness.pruner import PrunedToolResult
 from submission_agent.harness.tools import ForensicToolRegistry
 from submission_agent.harness.trace import TraceRecorder
 from submission_agent.llm.budget import BudgetTracker
-from submission_agent.llm.catalog import estimate_cost_cny, safe_reasoning_effort
+from submission_agent.llm.catalog import estimate_cost_cny, get_model_spec, safe_reasoning_effort
 from submission_agent.llm.client import LLMResponse, OpenAICompatClient
 from submission_agent.utils.logging_utils import get_logger
 
@@ -166,9 +166,13 @@ class AgentHarness:
             return None
         avail_set = set(avail)
         ordered = [m.strip().lower() for m in req.preferred_models if m.strip().lower() in avail_set]
-        for m in avail:
-            if m not in ordered:
-                ordered.append(m)
+        fallback_models = sorted(
+            (m for m in dict.fromkeys(avail) if m not in ordered),
+            key=lambda m: (
+                get_model_spec(m).input_cny_per_million + get_model_spec(m).output_cny_per_million
+            ),
+        )
+        ordered.extend(fallback_models)
 
         approx_in = max(100, sum(len(msg.get("content", "")) for msg in req.messages) // 3)
         expected_out = min(req.max_tokens, 1200)
