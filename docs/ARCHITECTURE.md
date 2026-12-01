@@ -40,5 +40,5 @@ flowchart LR
 - **`AgentHarness` (`middleware.py`)**：约 100 行纯 Python `Waterfall` 中间件链，统一托管全局费用/时限熔断、多模型自动降级、`reasoning_effort` 安全校正与轨迹录制。
 
 ### 2.5 分层调查流水线 (`pipeline/investigative.py`) 与精简配置
-- 默认配置采用单一 `deepseek-v4.1-flash`（`configs/default.json` 中 `llm.model`），按任务角色通过 `llm.roles.<角色>` 差异化控制思考强度：`investigator`（`none`，快速多步取证）与 `verifier`（`low`，终审剪枝与 TA Top-3 排序）；如需切换或组合多模型，可在全局或角色内按需填写 `model` / `models` 及 `model_reasoning_effort`。
+- 默认配置采用单一 `deepseek-v4.1-flash`（兼容 `deepseek-flash`），按任务角色通过 `llm.roles.<角色>` 分档控制思考强度：`investigator`（`low`，`max_tokens=3072`，快速多步取证）与 `verifier`（`high`，`max_tokens=6144`，深度终审剪枝与 TA Top-3 排序）；如需切换或组合多模型，可在全局或角色内按需填写 `model` / `models` 及 `model_reasoning_effort`。
 - 预算/时间片耗尽或无 API Key 时自动无报错降级到确定性 P0 溯源输出；支持 `default.json → profile → --config → --patch → 环境变量` 分层覆盖。

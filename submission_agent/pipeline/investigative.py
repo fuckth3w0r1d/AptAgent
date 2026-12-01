@@ -233,7 +233,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         )
 
         inv_budget_cap = (
-            ctx.scenario_budget_cny * 0.65 if enable_verifier else ctx.scenario_budget_cny
+            ctx.scenario_budget_cny * 0.55 if enable_verifier else ctx.scenario_budget_cny
         )
 
         draft_ids: list[str] | None = None

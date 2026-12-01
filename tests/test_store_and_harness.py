@@ -319,7 +319,7 @@ class TestStoreAndHarness(unittest.TestCase):
             ver_role = cfg.resolve_llm_role("verifier")
             custom_role = cfg.resolve_llm_role("custom_ta_mapper")
             self.assertEqual(inv_role.models, ["deepseek-v4.1-flash", "deepseek-flash"])
-            self.assertEqual(inv_role.reasoning_effort, "none")
+            self.assertEqual(inv_role.reasoning_effort, "low")
             self.assertEqual(ver_role.models, ["deepseek-v4.1-flash", "hy4"])
             self.assertEqual(ver_role.reasoning_effort, "high")
             self.assertEqual(custom_role.models, ["deepseek-v4.1-flash", "deepseek-flash"])
@@ -462,9 +462,9 @@ class TestStoreAndHarness(unittest.TestCase):
             self.assertEqual(meta["s_tier"]["llm_steps"], 2)
             self.assertTrue(meta["s_tier"]["verifier_used"])
             self.assertEqual(fake_client.calls[0]["model"], "deepseek-v4.1-flash")
-            self.assertEqual(fake_client.calls[0]["reasoning_effort"], "none")
+            self.assertEqual(fake_client.calls[0]["reasoning_effort"], "low")
             self.assertEqual(fake_client.calls[2]["model"], "deepseek-v4.1-flash")
-            self.assertEqual(fake_client.calls[2]["reasoning_effort"], "low")
+            self.assertEqual(fake_client.calls[2]["reasoning_effort"], "high")
 
             # Strict ANSWER_PATH purity check
             self.assertEqual(sorted(p.name for p in answer_root.iterdir()), ["done.txt", "s_tier"])

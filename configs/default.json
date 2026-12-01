@@ -31,19 +31,19 @@
   "llm": {
     "models": ["deepseek-v4.1-flash", "deepseek-flash"],
     "reasoning_effort": "low",
-    "timeout_seconds": 60,
+    "timeout_seconds": 90,
     "max_retries": 2,
-    "max_tokens": 2400,
+    "max_tokens": 3072,
     "temperature": 0.0,
     "roles": {
       "investigator": {
-        "reasoning_effort": "none",
-        "max_tokens": 2400,
+        "reasoning_effort": "low",
+        "max_tokens": 3072,
         "max_events_in_prompt": 50
       },
       "verifier": {
-        "reasoning_effort": "low",
-        "max_tokens": 4096,
+        "reasoning_effort": "high",
+        "max_tokens": 6144,
         "max_events_in_prompt": 80
       }
     }
