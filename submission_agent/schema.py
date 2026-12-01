@@ -103,10 +103,9 @@ class NormalizedEvent:
         ]
         return " ".join(p for p in parts if p).lower()
 
-    def to_prompt_line(self, max_len: int = 360) -> str:
-        """Single-line compact representation optimized for LLM token efficiency."""
+    def to_prompt_line(self, max_len: int = 360, *, alias: str | None = None) -> str:
         fields = [
-            f"id={self.physical_id}",
+            alias if alias is not None else f"id={self.physical_id}",
             f"ts={self.ts_iso()}",
             f"host={self.host or '-'}",
             f"src={self.source_type}",

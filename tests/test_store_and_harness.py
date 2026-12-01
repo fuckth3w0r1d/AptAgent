@@ -444,11 +444,11 @@ class TestStoreAndHarness(unittest.TestCase):
                         "ta_physical_ids": {"TA0002": ["pr-dropper", "pr-cmd"]},
                     },
                     {
-                        "confirmed_physical_ids": ["pr-login", "pr-dropper", "pr-cmd"],
+                        "keep_blocks": ["B1", "B2", "B3"],
                         "storyline_summary": "Verified multi-step Downloads execution chain.",
                     },
                     {
-                        "ta_physical_ids": {"TA0002": ["pr-dropper", "pr-cmd"]},
+                        "ta_physical_ids": {"TA0002": ["E2", "E3"]},
                     },
                 ]
             )
@@ -819,7 +819,7 @@ class TestStoreAndHarness(unittest.TestCase):
                 target_path="CN=198.51.100.77",
             ),
         ]
-        msgs = build_strong_verifier_messages(
+        msgs, block_id_map = build_strong_verifier_messages(
             scenario_name="s_comp",
             dossier_events=events,
             draft_ids=["pr-ecar-create", "pr-z-conn", "pr-z-ssl", "pr-z-x509"],
@@ -829,12 +829,14 @@ class TestStoreAndHarness(unittest.TestCase):
         )
         user_text = msgs[1]["content"]
         self.assertIn("### host=w1 | pid=9001", user_text)
-        self.assertIn("[PARTIAL]", user_text)
-        self.assertIn("ids=[pr-ecar-create, pr-sysmon-create]", user_text)
-        self.assertIn("[CTX]", user_text)
-        self.assertIn("ids=[pr-ecar-term]", user_text)
+        self.assertIn("B1 [PARTIAL]", user_text)
+        self.assertIn("B2 [CTX]", user_text)
         self.assertIn("### network/zeek", user_text)
-        self.assertIn("ids=[pr-z-conn, pr-z-ssl, pr-z-x509]", user_text)
+        self.assertIn("B3 [DRAFT]", user_text)
+        self.assertNotIn("pr-ecar-create", user_text)
+        self.assertEqual(block_id_map["B1"], ["pr-ecar-create", "pr-sysmon-create"])
+        self.assertEqual(block_id_map["B2"], ["pr-ecar-term"])
+        self.assertEqual(block_id_map["B3"], ["pr-z-conn", "pr-z-ssl", "pr-z-x509"])
 
     def test_verifier_truncation_retry_mirror_completion_and_ta_mapper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -948,13 +950,13 @@ class TestStoreAndHarness(unittest.TestCase):
                     },
                     "<think>long reasoning truncated before closing json",
                     {
-                        "confirmed_physical_ids": ["pr-ecar-1", "pr-flow-1"],
+                        "keep_blocks": ["B1", "B2"],
                         "storyline_summary": "payload executed from Downloads and contacted raw-IP C2",
                     },
                     {
                         "ta_physical_ids": {
-                            "TA0002": ["pr-ecar-1", "pr-nonexistent"],
-                            "TA0011": ["pr-flow-1", "pr-ssl-1", "pr-x509-1"],
+                            "TA0002": ["E1", "E99"],
+                            "TA0011": ["E3", "E4", "E5"],
                         }
                     },
                 ]
@@ -983,8 +985,11 @@ class TestStoreAndHarness(unittest.TestCase):
             self.assertTrue(meta["s_retry"]["verifier_used"])
             self.assertTrue(meta["s_retry"]["ta_mapper_used"])
             self.assertEqual(fake_client.calls[1]["reasoning_effort"], "high")
+            self.assertEqual(fake_client.calls[1]["max_tokens"], 12288)
             self.assertEqual(fake_client.calls[2]["reasoning_effort"], "low")
+            self.assertEqual(fake_client.calls[2]["max_tokens"], 6144)
             self.assertEqual(fake_client.calls[3]["reasoning_effort"], "low")
+            self.assertEqual(fake_client.calls[3]["max_tokens"], 4096)
 
             pred = json.loads((answer_root / "s_retry" / "predict.json").read_text(encoding="utf-8"))
             self.assertEqual(

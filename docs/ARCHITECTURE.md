@@ -41,8 +41,8 @@ flowchart LR
 - **`AgentHarness` (`middleware.py`)**：纯 Python `Waterfall` 中间件链，统一托管全局与单场景费用/时限熔断、不可用模型会话级跳过、成本排序自动降级、`reasoning_effort` 安全校正与轨迹录制。
 
 ### 2.5 分层调查与职责解耦流水线 (`pipeline/investigative.py`)
-- **Stage 1 · `investigator`（`low`，`max_tokens=3072`）**：基于场景稀有度概览与按主机多样的 Top-6 溯源链，执行受控 `<= 4` 步只读工具取证，补全消费者进程树、前置登录与外部网络流。
-- **Stage 2 · 压缩终审 `verifier`（`high`，`max_tokens=8192`）**：将候选档案按 `Host+PID` 与 `Zeek` 流聚类，并把同秒跨源镜像折叠为单行语义动作块（附完整 `ids=[...]`），使验证器专注真假链判别与全生命周期覆盖；若高思考档位输出被截断（无有效 JSON），自动在剩余预算与时间允许时以 `low` 档位重试一次，保证终审可靠落地。
+- **Stage 1 · `investigator`（`low`，`max_tokens=4096`）**：基于场景稀有度概览与按主机多样的 Top-6 溯源链，执行受控 `<= 4` 步只读工具取证，补全消费者进程树、前置登录与外部网络流；内置预算感知交卷保护，避免多步取证后在最终总结步被预算上限截断。
+- **Stage 2 · 短编号压缩终审 `verifier`（`high`，`max_tokens=12288`）**：将候选档案按 `Host+PID` 与 `Zeek` 流聚类，把同秒跨源镜像折叠为单行语义动作块并映射为 1-token 短编号 `B1..Bk`（消除长随机哈希 ID 对输入与思考链的膨胀），使验证器专注真假链判别、排除常规系统 DLL 与无关用户登录，本地确定性展开全部跨源镜像 ID；若高思考档位输出被截断，自动在剩余预算与时间允许时以 `low` 档位（`max_tokens=6144`）重试一次。
 - **Stage 2.5 · 确定性精确跨源补全**：仅针对已确认的恶意事件，补充同 `uid`/`fuid` 的 Zeek 关联流记录以及低频 PID（`<= 30`）在 `±2.5s` 内同动作桶的不同日志源精确镜像。
-- **Stage 3 · 独立战术映射 `ta_mapper`（`low`，`max_tokens=2400`）**：仅审阅已确认的恶意事件与攻击叙事，结合标准 MITRE ATT&CK 战术参考表完成高精度 `ta_physical_ids` Top-3 映射（严格限定在已确认 ID 集合内，不污染 `P_ID`）。
+- **Stage 3 · 短编号独立战术映射 `ta_mapper`（`low`，`max_tokens=4096`）**：为已确认的恶意事件分配短编号 `E1..Ek`，结合标准 MITRE ATT&CK 战术参考表完成高精度 `ta_physical_ids` Top-3 映射，本地确定性还原并严格限定在已确认 ID 集合内，不污染 `P_ID`。
 - 默认模型偏好 `["deepseek-v4.1-flash", "deepseek-flash"]`，预算/时间片耗尽或无 API Key 时自动无报错降级到确定性 P0 溯源输出；支持 `default.json → profile → --config → --patch → 环境变量` 分层覆盖。

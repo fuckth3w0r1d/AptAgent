@@ -121,9 +121,9 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 )
 
                 pruner = ToolResultPruner(
-                    max_rows=int(harness_cfg.get("pruner_max_rows", 28)),
+                    max_rows=int(harness_cfg.get("pruner_max_rows", 26)),
                     max_line_chars=int(harness_cfg.get("pruner_max_line_chars", 280)),
-                    max_total_chars=int(harness_cfg.get("pruner_max_total_chars", 7000)),
+                    max_total_chars=int(harness_cfg.get("pruner_max_total_chars", 4800)),
                 )
                 tools = ForensicToolRegistry(store, pruner=pruner)
                 harness = AgentHarness(
@@ -221,7 +221,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         )
 
         inv_budget_cap = (
-            ctx.scenario_budget_cny * 0.45
+            ctx.scenario_budget_cny * 0.50
             if (enable_verifier or enable_ta_mapper)
             else ctx.scenario_budget_cny
         )
@@ -230,10 +230,18 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         draft_tactics: dict[str, list[str]] | None = None
         storyline_summary = ""
         steps_run = 0
+        conclude_requested = False
 
         for step in range(1, max_steps + 1):
             remaining_inv_budget = max(0.0, inv_budget_cap - harness.scenario_spent_cny)
-            if remaining_inv_budget <= 0.0:
+            if step == max_steps or conclude_requested:
+                call_budget = min(
+                    harness.scenario_budget_remaining_cny,
+                    max(remaining_inv_budget, harness.scenario_budget_remaining_cny * 0.65),
+                )
+            else:
+                call_budget = remaining_inv_budget
+            if call_budget <= 0.0:
                 break
 
             resp = harness.call_llm(
@@ -246,7 +254,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     model_reasoning_effort=inv_role.model_reasoning_effort,
                     max_tokens=inv_role.max_tokens,
                     temperature=inv_role.temperature,
-                    scenario_budget_remaining_cny=remaining_inv_budget,
+                    scenario_budget_remaining_cny=call_budget,
                     step=step,
                 )
             )
@@ -288,7 +296,9 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                             dossier_ids.append(obs_id)
                     tool_outputs.append(f"### Tool Result: {tname}({targs})\n{tres.text}")
 
-                if step == max_steps - 1:
+                rem_after = inv_budget_cap - harness.scenario_spent_cny
+                if step == max_steps - 1 or rem_after < 0.030:
+                    conclude_requested = True
                     tool_outputs.append(
                         "\nFINAL STEP NEXT: Respond with action='conclude' and your confirmed_physical_ids + ta_physical_ids JSON."
                     )
@@ -308,7 +318,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         final_ids = list(draft_ids)
         final_tactics = dict(draft_tactics)
         next_step = steps_run + 1
-        ta_reserve = min(0.025, ctx.scenario_budget_cny * 0.18) if enable_ta_mapper else 0.0
+        ta_reserve = min(0.020, ctx.scenario_budget_cny * 0.15) if enable_ta_mapper else 0.0
 
         if enable_verifier and seen_dossier and harness.scenario_budget_remaining_cny > 0.0:
             max_verifier_events = ver_role.max_events_in_prompt
@@ -316,7 +326,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             dossier_map = store.get_events_by_ids(prioritized_ids)
             dossier_events = [dossier_map[pid] for pid in prioritized_ids if pid in dossier_map]
             if dossier_events:
-                v_messages = build_strong_verifier_messages(
+                v_messages, block_id_map = build_strong_verifier_messages(
                     scenario_name=ctx.scenario_name,
                     dossier_events=dossier_events,
                     draft_ids=draft_ids,
@@ -350,6 +360,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 if v_resp is not None and isinstance(v_resp.raw_json, dict):
                     parsed_ids, parsed_tas, parsed_summary = _parse_verifier_payload(
                         v_resp.raw_json,
+                        block_id_map=block_id_map,
                         allowed_ids=set(dossier_map.keys()),
                         out_cfg=out_cfg,
                     )
@@ -373,7 +384,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                             available_models=ctx.runtime_env.openai_models,
                             reasoning_effort="low",
                             model_reasoning_effort={},
-                            max_tokens=min(ver_role.max_tokens, 3072),
+                            max_tokens=min(ver_role.max_tokens, 6144),
                             temperature=ver_role.temperature,
                             scenario_budget_remaining_cny=retry_budget,
                             step=next_step,
@@ -383,6 +394,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     if v_retry is not None and isinstance(v_retry.raw_json, dict):
                         parsed_ids, parsed_tas, parsed_summary = _parse_verifier_payload(
                             v_retry.raw_json,
+                            block_id_map=block_id_map,
                             allowed_ids=set(dossier_map.keys()),
                             out_cfg=out_cfg,
                         )
@@ -411,7 +423,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             confirmed_map = store.get_events_by_ids(final_ids)
             confirmed_events = [confirmed_map[pid] for pid in final_ids if pid in confirmed_map]
             if confirmed_events:
-                ta_messages = build_ta_mapper_messages(
+                ta_messages, event_alias_map = build_ta_mapper_messages(
                     scenario_name=ctx.scenario_name,
                     confirmed_events=confirmed_events,
                     storyline_summary=storyline_summary,
@@ -436,6 +448,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                         ta_resp.raw_json,
                         allowed_ids=final_id_set,
                         out_cfg=out_cfg,
+                        alias_map=event_alias_map,
                     )
                     if mapped_tas is not None:
                         final_tactics = mapped_tas
@@ -665,16 +678,34 @@ def _parse_prediction_fields(
 def _parse_verifier_payload(
     payload: dict[str, Any],
     *,
+    block_id_map: dict[str, list[str]],
     allowed_ids: set[str],
     out_cfg: dict[str, Any],
 ) -> tuple[list[str] | None, dict[str, list[str]] | None, str]:
+    max_ids = int(out_cfg.get("max_physical_ids", 80))
+    raw_blocks = payload.get("keep_blocks")
     raw_confirmed = payload.get("confirmed_physical_ids")
-    if not isinstance(raw_confirmed, list):
+
+    confirmed: list[str]
+    if isinstance(raw_blocks, list):
+        norm_blocks = {k.upper(): v for k, v in block_id_map.items()}
+        expanded: list[str] = []
+        for item in raw_blocks:
+            if not isinstance(item, str):
+                continue
+            token = item.strip()
+            mapped = norm_blocks.get(token.upper())
+            if mapped is not None:
+                expanded.extend(pid for pid in mapped if pid in allowed_ids)
+            elif token in allowed_ids:
+                expanded.append(token)
+        confirmed = list(dict.fromkeys(expanded))[:max_ids]
+    elif isinstance(raw_confirmed, list):
+        confirmed = [pid for pid in raw_confirmed if isinstance(pid, str) and pid in allowed_ids]
+        confirmed = list(dict.fromkeys(confirmed))[:max_ids]
+    else:
         return None, None, ""
 
-    max_ids = int(out_cfg.get("max_physical_ids", 80))
-    confirmed = [pid for pid in raw_confirmed if isinstance(pid, str) and pid in allowed_ids]
-    confirmed = list(dict.fromkeys(confirmed))[:max_ids]
     summary = str(payload.get("storyline_summary") or payload.get("brief_reasoning") or "")
     ta_map = _parse_ta_map(payload, allowed_ids=set(confirmed), out_cfg=out_cfg)
     return confirmed, ta_map, summary
@@ -685,17 +716,26 @@ def _parse_ta_map(
     *,
     allowed_ids: set[str],
     out_cfg: dict[str, Any],
+    alias_map: dict[str, str] | None = None,
 ) -> dict[str, list[str]] | None:
     raw_tactics = payload.get("ta_physical_ids")
     if not isinstance(raw_tactics, dict):
         return None
+    norm_alias = {k.upper(): v for k, v in (alias_map or {}).items()}
     ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
     ta_map: dict[str, list[str]] = {}
     for ta, ids in raw_tactics.items():
         if not isinstance(ta, str) or not TACTIC_RE.fullmatch(ta):
             continue
         items = ids if isinstance(ids, list) else [ids]
-        valid = [pid for pid in items if isinstance(pid, str) and pid in allowed_ids]
+        valid: list[str] = []
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            token = item.strip()
+            resolved = norm_alias.get(token.upper(), token)
+            if resolved in allowed_ids:
+                valid.append(resolved)
         deduped = list(dict.fromkeys(valid))[:ta_limit]
         if deduped:
             ta_map[ta] = deduped

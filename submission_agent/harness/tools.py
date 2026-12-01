@@ -143,8 +143,9 @@ class ForensicToolRegistry:
                 signature="query: str, limit?: int",
                 description=(
                     "Execute a read-only SELECT/WITH SQL query on table 'events' "
-                    "(cols: physical_id, source_type, ts, host, event_type, action, user, pid, ppid, "
-                    "image_path, parent_image, command_line, target_path, src_ip, src_port, dst_ip, dst_port, domain, url, uid, summary)."
+                    "(cols: physical_id, source_type, ts [Unix epoch float; use unixepoch('ISO') for time filters], "
+                    "host, event_type, action, user, pid, ppid, image_path, parent_image, command_line, "
+                    "target_path, src_ip, src_port, dst_ip, dst_port, domain, url, uid, summary)."
                 ),
                 handler=self._handle_run_sql,
             )
