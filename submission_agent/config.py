@@ -167,8 +167,7 @@ class PipelineConfig:
         }
         merged_efforts = {**global_efforts, **role_efforts}
 
-        raw_models = role_cfg.get("models", llm_cfg.get("default_models", []))
-        models = [str(m).strip().lower() for m in raw_models if str(m).strip()] if isinstance(raw_models, list) else []
+        models = _resolve_model_list(role_cfg) or _resolve_model_list(llm_cfg) or ["deepseek-v4.1-flash"]
 
         raw_temp = role_cfg.get("temperature", llm_cfg.get("temperature", 0.0))
         temperature = float(raw_temp) if raw_temp is not None else None
@@ -177,7 +176,7 @@ class PipelineConfig:
             role=role,
             models=models,
             reasoning_effort=str(
-                role_cfg.get("reasoning_effort", llm_cfg.get("default_reasoning_effort", "low"))
+                role_cfg.get("reasoning_effort", llm_cfg.get("reasoning_effort", "low"))
             ).strip().lower(),
             model_reasoning_effort=merged_efforts,
             max_tokens=int(role_cfg.get("max_tokens", llm_cfg.get("max_tokens", 2400))),
@@ -194,6 +193,15 @@ class PipelineConfig:
             return Path(configured)
         # Fallback: repository root configs/ relative to this file
         return Path(__file__).resolve().parent.parent / "configs"
+
+
+def _resolve_model_list(cfg: dict[str, Any]) -> list[str]:
+    if isinstance(cfg.get("models"), list):
+        models = [str(m).strip().lower() for m in cfg["models"] if str(m).strip()]
+        if models:
+            return models
+    single = str(cfg.get("model", "")).strip().lower()
+    return [single] if single else []
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

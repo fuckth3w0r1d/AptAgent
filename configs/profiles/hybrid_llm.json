@@ -15,7 +15,6 @@
   "llm": {
     "roles": {
       "verifier": {
-        "models": ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"],
         "max_events_in_prompt": 60
       }
     }

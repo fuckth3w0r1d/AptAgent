@@ -39,7 +39,6 @@ flowchart LR
 - **`ForensicToolRegistry` (`tools.py`)**：暴露 6 个只读取证工具（`get_scenario_overview`、`query_process_tree`、`query_cross_source_siblings`、`query_host_timeline`、`query_network_flow`、`search_events`）。
 - **`AgentHarness` (`middleware.py`)**：约 100 行纯 Python `Waterfall` 中间件链，统一托管全局费用/时限熔断、多模型自动降级、`reasoning_effort` 安全校正与轨迹录制。
 
-### 2.5 分层多模型调查流水线 (`pipeline/investigative.py`) 与按角色配置
-- 通过 `configs/default.json` 中的 `llm.roles.<角色>`（内置 `investigator`、`verifier`，新增模块直接调用 `config.resolve_llm_role("<角色>")`）为每个任务阶段独立配置模型优先级列表、默认与逐模型 `reasoning_effort`、`max_tokens` 及提示词事件上限，全局 `llm.*` 自动作为公共基线继承。
-- **快模型受控调查**（`investigator`，最多 4 步，预留 35% 预算给终审）→ **强模型精度审校与 TA Top-3 排序**（`verifier`）→ 无 API Key / 预算或时间片耗尽时自动无报错降级到确定性 P0 溯源输出。
-- 支持 `default.json → profile → --config → --patch (可叠加多个) → 环境变量` 分层覆盖配置。
+### 2.5 分层调查流水线 (`pipeline/investigative.py`) 与精简配置
+- 默认配置采用单一 `deepseek-v4.1-flash`（`configs/default.json` 中 `llm.model`），按任务角色通过 `llm.roles.<角色>` 差异化控制思考强度：`investigator`（`none`，快速多步取证）与 `verifier`（`low`，终审剪枝与 TA Top-3 排序）；如需切换或组合多模型，可在全局或角色内按需填写 `model` / `models` 及 `model_reasoning_effort`。
+- 预算/时间片耗尽或无 API Key 时自动无报错降级到确定性 P0 溯源输出；支持 `default.json → profile → --config → --patch → 环境变量` 分层覆盖。

@@ -298,7 +298,8 @@ class TestStoreAndHarness(unittest.TestCase):
                         "llm": {
                             "roles": {
                                 "verifier": {
-                                    "model_reasoning_effort": {"deepseek-v4.1-flash": "high"}
+                                    "reasoning_effort": "high",
+                                    "models": ["deepseek-v4.1-flash", "hy4"],
                                 }
                             }
                         },
@@ -315,11 +316,12 @@ class TestStoreAndHarness(unittest.TestCase):
             inv_role = cfg.resolve_llm_role("investigator")
             ver_role = cfg.resolve_llm_role("verifier")
             custom_role = cfg.resolve_llm_role("custom_ta_mapper")
-            self.assertEqual(inv_role.model_reasoning_effort["deepseek-v4.1-flash"], "none")
-            self.assertEqual(ver_role.model_reasoning_effort["deepseek-v4.1-flash"], "high")
-            self.assertEqual(ver_role.model_reasoning_effort["hy4"], "medium")
-            self.assertEqual(custom_role.model_reasoning_effort["deepseek-v4.1-flash"], "low")
-            self.assertEqual(custom_role.models, ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"])
+            self.assertEqual(inv_role.models, ["deepseek-v4.1-flash"])
+            self.assertEqual(inv_role.reasoning_effort, "none")
+            self.assertEqual(ver_role.models, ["deepseek-v4.1-flash", "hy4"])
+            self.assertEqual(ver_role.reasoning_effort, "high")
+            self.assertEqual(custom_role.models, ["deepseek-v4.1-flash"])
+            self.assertEqual(custom_role.reasoning_effort, "low")
 
     def test_tiered_investigative_pipeline_with_mock_llm_and_scorer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -457,9 +459,10 @@ class TestStoreAndHarness(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(meta["s_tier"]["llm_steps"], 2)
             self.assertTrue(meta["s_tier"]["verifier_used"])
-            # Fast investigator used hy4-flash, strong verifier used deepseek-v4.1-flash
-            self.assertEqual(fake_client.calls[0]["model"], "hy4-flash")
+            self.assertEqual(fake_client.calls[0]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(fake_client.calls[0]["reasoning_effort"], "none")
             self.assertEqual(fake_client.calls[2]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(fake_client.calls[2]["reasoning_effort"], "low")
 
             # Strict ANSWER_PATH purity check
             self.assertEqual(sorted(p.name for p in answer_root.iterdir()), ["done.txt", "s_tier"])

@@ -28,41 +28,19 @@
     "enable_strong_verifier": true
   },
   "llm": {
+    "model": "deepseek-v4.1-flash",
+    "reasoning_effort": "low",
     "timeout_seconds": 60,
     "max_retries": 2,
     "max_tokens": 2400,
     "temperature": 0.0,
-    "default_reasoning_effort": "low",
-    "default_models": ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"],
-    "model_reasoning_effort": {
-      "hy4-flash": "low",
-      "glm-5.3-flash": "low",
-      "deepseek-v4.1-flash": "low",
-      "hy4": "low",
-      "glm-5.3": "low",
-      "deepseek-v4-pro": "low"
-    },
     "roles": {
       "investigator": {
-        "models": ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"],
-        "reasoning_effort": "low",
-        "model_reasoning_effort": {
-          "deepseek-v4.1-flash": "none",
-          "hy4": "none"
-        },
-        "max_tokens": 2400,
+        "reasoning_effort": "none",
         "max_events_in_prompt": 50
       },
       "verifier": {
-        "models": ["deepseek-v4.1-flash", "hy4", "glm-5.3", "deepseek-v4-pro"],
         "reasoning_effort": "low",
-        "model_reasoning_effort": {
-          "deepseek-v4.1-flash": "low",
-          "hy4": "medium",
-          "glm-5.3": "low",
-          "deepseek-v4-pro": "low"
-        },
-        "max_tokens": 2400,
         "max_events_in_prompt": 80
       }
     }
