@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import unittest
+import urllib.error
+from unittest import mock
 
 from submission_agent.config import parse_openai_models
 from submission_agent.llm import (
     BudgetTracker,
+    OpenAICompatClient,
     estimate_cost_cny,
     extract_json_object,
     safe_reasoning_effort,
@@ -69,6 +73,38 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
         self.assertIsNotNone(parsed2)
         assert parsed2 is not None
         self.assertEqual(parsed2["confirmed_physical_ids"], ["pr-2"])
+
+    def test_marks_unsupported_model_unavailable_once(self) -> None:
+        budget = BudgetTracker(max_budget_cny=3.0, total_time_limit_seconds=600.0)
+        client = OpenAICompatClient(
+            base_url="http://localhost:9999/v1",
+            api_key="dummy",
+            budget=budget,
+            max_retries=1,
+        )
+        err_body = b'{"error":{"message":"The supported API model names are deepseek-flash, but you passed deepseek-v4.1-flash."}}'
+        http_err = urllib.error.HTTPError(
+            url="http://localhost:9999/v1/chat/completions",
+            code=400,
+            msg="Bad Request",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(err_body),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=http_err) as mocked:
+            r1 = client.chat_completion(
+                model="deepseek-v4.1-flash",
+                messages=[{"role": "user", "content": "hi"}],
+                reasoning_effort="none",
+            )
+            r2 = client.chat_completion(
+                model="deepseek-v4.1-flash",
+                messages=[{"role": "user", "content": "hi again"}],
+                reasoning_effort="low",
+            )
+            self.assertIsNone(r1)
+            self.assertIsNone(r2)
+            self.assertIn("deepseek-v4.1-flash", client.unavailable_models)
+            self.assertEqual(mocked.call_count, 1)
 
 
 if __name__ == "__main__":

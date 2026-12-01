@@ -179,7 +179,10 @@ class AgentHarness:
         base_effort = req.reasoning_effort
         per_model_map = {k.strip().lower(): v for k, v in req.model_reasoning_effort.items()}
 
+        unavailable = getattr(self.llm_client, "unavailable_models", ())
         for candidate in ordered:
+            if candidate in unavailable:
+                continue
             est_cost = estimate_cost_cny(candidate, approx_in, expected_out)
             if est_cost > req.scenario_budget_remaining_cny:
                 continue

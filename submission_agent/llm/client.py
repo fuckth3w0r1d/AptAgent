@@ -21,6 +21,19 @@ _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
 
 
+_UNSUPPORTED_MODEL_RE = re.compile(
+    r"model.*(?:not\s+found|does\s+not\s+exist|unsupported|not\s+supported|unavailable|invalid)"
+    r"|(?:supported\s+api\s+model\s+names|unknown\s+model|model_not_found)",
+    re.IGNORECASE,
+)
+
+
+def _is_unsupported_model_error(status: int, detail: str) -> bool:
+    if status == 404 and "model" in detail.lower():
+        return True
+    return status in (400, 404) and bool(_UNSUPPORTED_MODEL_RE.search(detail))
+
+
 @dataclass(slots=True)
 class LLMResponse:
     content: str
@@ -49,6 +62,7 @@ class OpenAICompatClient:
         self.budget = budget
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
+        self.unavailable_models: set[str] = set()
 
     def _endpoint(self) -> str:
         if self.base_url.endswith("/chat/completions"):
@@ -66,6 +80,9 @@ class OpenAICompatClient:
         scenario_budget_remaining_cny: float | None = None,
         max_wait_seconds: float | None = None,
     ) -> LLMResponse | None:
+        model_key = model.strip().lower()
+        if model_key in self.unavailable_models:
+            return None
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
 
         approx_in_tokens = max(100, sum(len(m.get("content", "")) for m in messages) // 3)
@@ -148,12 +165,20 @@ class OpenAICompatClient:
                     detail = ""
                 last_err = f"HTTP {status}" + (f" ({detail})" if detail else "")
                 if 400 <= status < 500 and status != 429:
-                    logger.warning(
-                        "LLM request failed with non-retryable %s (model=%s, effort=%s)",
-                        last_err,
-                        model,
-                        safe_effort,
-                    )
+                    if _is_unsupported_model_error(status, detail):
+                        self.unavailable_models.add(model_key)
+                        logger.warning(
+                            "Marking model=%s unavailable for remainder of run (%s)",
+                            model,
+                            last_err,
+                        )
+                    else:
+                        logger.warning(
+                            "LLM request failed with non-retryable %s (model=%s, effort=%s)",
+                            last_err,
+                            model,
+                            safe_effort,
+                        )
                     return None
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as err:
                 last_err = f"{type(err).__name__}: {err}"
