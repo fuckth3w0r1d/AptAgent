@@ -33,7 +33,6 @@ class HybridAnalyzer(BaseAnalyzer):
         t0 = time.monotonic()
         det_cfg = ctx.config.detectors
         corr_cfg = ctx.config.correlator
-        llm_cfg = ctx.config.llm
         out_cfg = ctx.config.output
 
         enabled_names = list(det_cfg.get("enabled", ["rules", "anomaly"]))
@@ -113,7 +112,7 @@ class HybridAnalyzer(BaseAnalyzer):
                     load_events_by_ids(ctx.index_path, ctx.data_dir, needed_member_ids)
                 )
 
-            llm_prediction, llm_model = self._verify_with_llm(ctx, chains, events_by_id, llm_cfg)
+            llm_prediction, llm_model = self._verify_with_llm(ctx, chains, events_by_id)
             if llm_prediction is not None:
                 llm_used = True
                 llm_prediction.metadata.update(
@@ -149,34 +148,26 @@ class HybridAnalyzer(BaseAnalyzer):
         ctx: ScenarioRunContext,
         chains: list[AttackChain],
         events_by_id: dict[str, NormalizedEvent],
-        llm_cfg: dict,
     ) -> tuple[ScenarioPrediction | None, str | None]:
         assert ctx.llm_client is not None
-        preferred_fast = list(
-            llm_cfg.get("preferred_fast_models", ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"])
-        )
-        model = select_available_model(ctx.runtime_env.openai_models, preferred_fast)
+        role_cfg = ctx.config.resolve_llm_role("verifier")
+        model = select_available_model(ctx.runtime_env.openai_models, role_cfg.models)
         if not model:
             return None, None
 
-        model_efforts = {
-            str(k).strip().lower(): str(v)
-            for k, v in dict(llm_cfg.get("model_reasoning_effort", {})).items()
-        }
-        effort = model_efforts.get(model, str(llm_cfg.get("fast_reasoning_effort", "low")))
-        max_output_tokens = int(llm_cfg.get("max_tokens", 2400))
-        max_events = int(llm_cfg.get("max_events_in_prompt", 60))
+        effort = role_cfg.model_reasoning_effort.get(model, role_cfg.reasoning_effort)
         messages = build_chain_verification_messages(
             ctx.scenario_name,
             chains,
             events_by_id,
-            max_events=max_events,
+            max_events=role_cfg.max_events_in_prompt,
         )
         resp = ctx.llm_client.chat_completion(
             model=model,
             messages=messages,
             reasoning_effort=effort,
-            max_tokens=max_output_tokens,
+            max_tokens=role_cfg.max_tokens,
+            temperature=role_cfg.temperature,
             scenario_budget_remaining_cny=ctx.scenario_budget_cny,
             max_wait_seconds=ctx.scenario_time_limit_seconds,
         )

@@ -291,12 +291,35 @@ class TestStoreAndHarness(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p1 = Path(tmp) / "patch1.json"
             p2 = Path(tmp) / "patch2.json"
-            p1.write_text(json.dumps({"harness": {"max_investigation_steps": 6}}), encoding="utf-8")
+            p1.write_text(
+                json.dumps(
+                    {
+                        "harness": {"max_investigation_steps": 6},
+                        "llm": {
+                            "roles": {
+                                "verifier": {
+                                    "model_reasoning_effort": {"deepseek-v4.1-flash": "high"}
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
             p2.write_text(json.dumps({"output": {"max_physical_ids": 55}}), encoding="utf-8")
             cfg = PipelineConfig.load(profile="rule_only", patch_paths=[p1, p2])
             self.assertFalse(cfg.enable_llm)
             self.assertEqual(cfg.harness["max_investigation_steps"], 6)
             self.assertEqual(cfg.output["max_physical_ids"], 55)
+
+            inv_role = cfg.resolve_llm_role("investigator")
+            ver_role = cfg.resolve_llm_role("verifier")
+            custom_role = cfg.resolve_llm_role("custom_ta_mapper")
+            self.assertEqual(inv_role.model_reasoning_effort["deepseek-v4.1-flash"], "none")
+            self.assertEqual(ver_role.model_reasoning_effort["deepseek-v4.1-flash"], "high")
+            self.assertEqual(ver_role.model_reasoning_effort["hy4"], "medium")
+            self.assertEqual(custom_role.model_reasoning_effort["deepseek-v4.1-flash"], "low")
+            self.assertEqual(custom_role.models, ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"])
 
     def test_tiered_investigative_pipeline_with_mock_llm_and_scorer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

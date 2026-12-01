@@ -51,6 +51,17 @@ class RuntimeEnv:
         return bool(self.openai_base_url and self.openai_api_key and self.openai_models)
 
 
+@dataclass(frozen=True, slots=True)
+class LLMRoleConfig:
+    role: str
+    models: list[str]
+    reasoning_effort: str
+    model_reasoning_effort: dict[str, str]
+    max_tokens: int
+    temperature: float | None
+    max_events_in_prompt: int
+
+
 @dataclass(slots=True)
 class PipelineConfig:
     """Declarative experiment/runtime configuration loaded from ``configs/``."""
@@ -135,6 +146,45 @@ class PipelineConfig:
             harness=dict(merged.get("harness", {})),
             llm=dict(merged.get("llm", {})),
             output=dict(merged.get("output", {})),
+        )
+
+    def resolve_llm_role(self, role: str) -> LLMRoleConfig:
+        llm_cfg = self.llm
+        roles = llm_cfg.get("roles")
+        role_cfg = roles.get(role, {}) if isinstance(roles, dict) else {}
+        if not isinstance(role_cfg, dict):
+            role_cfg = {}
+
+        global_efforts = {
+            str(k).strip().lower(): str(v).strip().lower()
+            for k, v in dict(llm_cfg.get("model_reasoning_effort", {})).items()
+            if str(k).strip() and str(v).strip()
+        }
+        role_efforts = {
+            str(k).strip().lower(): str(v).strip().lower()
+            for k, v in dict(role_cfg.get("model_reasoning_effort", {})).items()
+            if str(k).strip() and str(v).strip()
+        }
+        merged_efforts = {**global_efforts, **role_efforts}
+
+        raw_models = role_cfg.get("models", llm_cfg.get("default_models", []))
+        models = [str(m).strip().lower() for m in raw_models if str(m).strip()] if isinstance(raw_models, list) else []
+
+        raw_temp = role_cfg.get("temperature", llm_cfg.get("temperature", 0.0))
+        temperature = float(raw_temp) if raw_temp is not None else None
+
+        return LLMRoleConfig(
+            role=role,
+            models=models,
+            reasoning_effort=str(
+                role_cfg.get("reasoning_effort", llm_cfg.get("default_reasoning_effort", "low"))
+            ).strip().lower(),
+            model_reasoning_effort=merged_efforts,
+            max_tokens=int(role_cfg.get("max_tokens", llm_cfg.get("max_tokens", 2400))),
+            temperature=temperature,
+            max_events_in_prompt=int(
+                role_cfg.get("max_events_in_prompt", llm_cfg.get("max_events_in_prompt", 60))
+            ),
         )
 
     @staticmethod

@@ -12,6 +12,14 @@
     "expand_cross_source_exact_pid": true,
     "max_expanded_records_per_seed": 8
   },
+  "llm": {
+    "roles": {
+      "verifier": {
+        "models": ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"],
+        "max_events_in_prompt": 60
+      }
+    }
+  },
   "output": {
     "min_physical_id_confidence": 0.72,
     "min_ta_confidence": 0.72,

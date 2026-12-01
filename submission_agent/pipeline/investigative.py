@@ -50,7 +50,6 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         det_cfg = ctx.config.detectors
         corr_cfg = ctx.config.correlator
         harness_cfg = ctx.config.harness
-        llm_cfg = ctx.config.llm
         out_cfg = ctx.config.output
 
         trace_path = (
@@ -163,7 +162,6 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                         chains=chains,
                         harness=harness,
                         harness_cfg=harness_cfg,
-                        llm_cfg=llm_cfg,
                         out_cfg=out_cfg,
                     )
 
@@ -203,26 +201,15 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         chains: list[AttackChain],
         harness: AgentHarness,
         harness_cfg: dict[str, Any],
-        llm_cfg: dict[str, Any],
         out_cfg: dict[str, Any],
     ) -> tuple[ScenarioPrediction | None, int, bool]:
         max_steps = max(1, int(harness_cfg.get("max_investigation_steps", 4)))
         max_calls_per_step = max(1, int(harness_cfg.get("max_tool_calls_per_step", 3)))
         enable_verifier = bool(harness_cfg.get("enable_strong_verifier", True))
-        max_verifier_events = int(harness_cfg.get("max_verifier_events", 80))
 
-        preferred_fast = list(
-            llm_cfg.get("preferred_fast_models", ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"])
-        )
-        preferred_strong = list(
-            llm_cfg.get("preferred_strong_models", ["deepseek-v4.1-flash", "hy4", "glm-5.3", "deepseek-v4-pro"])
-        )
-        fast_effort = str(llm_cfg.get("fast_reasoning_effort", "low"))
-        strong_effort = str(llm_cfg.get("strong_reasoning_effort", "low"))
-        model_efforts = dict(llm_cfg.get("model_reasoning_effort", {}))
-        max_output_tokens = int(llm_cfg.get("max_tokens", 2400))
+        inv_role = ctx.config.resolve_llm_role("investigator")
+        ver_role = ctx.config.resolve_llm_role("verifier")
 
-        # Hydrate initial seed chains and build scenario overview
         dossier_ids: list[str] = []
         seen_dossier: set[str] = set()
         for chain in chains[:6]:
@@ -241,10 +228,9 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             events_by_id=seed_events,
             tools_doc=harness.tools.describe_for_prompt(),
             max_steps=max_steps,
-            max_events=int(llm_cfg.get("max_events_in_prompt", 50)),
+            max_events=inv_role.max_events_in_prompt,
         )
 
-        # Reserve ~35% of scenario budget for strong verifier if enabled
         inv_budget_cap = (
             ctx.scenario_budget_cny * 0.65 if enable_verifier else ctx.scenario_budget_cny
         )
@@ -261,13 +247,14 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
 
             resp = harness.call_llm(
                 LLMCallRequest(
-                    role="fast",
+                    role=inv_role.role,
                     messages=messages,
-                    preferred_models=preferred_fast,
+                    preferred_models=inv_role.models,
                     available_models=ctx.runtime_env.openai_models,
-                    reasoning_effort=fast_effort,
-                    model_reasoning_effort=model_efforts,
-                    max_tokens=max_output_tokens,
+                    reasoning_effort=inv_role.reasoning_effort,
+                    model_reasoning_effort=inv_role.model_reasoning_effort,
+                    max_tokens=inv_role.max_tokens,
+                    temperature=inv_role.temperature,
                     scenario_budget_remaining_cny=remaining_inv_budget,
                     step=step,
                 )
@@ -333,7 +320,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         final_tactics = draft_tactics
 
         if enable_verifier and seen_dossier and harness.scenario_budget_remaining_cny > 0.0:
-            # Hydrate full dossier prioritizing draft_ids first, then surrounding context
+            max_verifier_events = ver_role.max_events_in_prompt
             prioritized_ids = list(dict.fromkeys(list(draft_ids) + dossier_ids))[:max_verifier_events]
             dossier_map = store.get_events_by_ids(prioritized_ids)
             dossier_events = [dossier_map[pid] for pid in prioritized_ids if pid in dossier_map]
@@ -348,13 +335,14 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 )
                 v_resp = harness.call_llm(
                     LLMCallRequest(
-                        role="strong",
+                        role=ver_role.role,
                         messages=v_messages,
-                        preferred_models=preferred_strong,
+                        preferred_models=ver_role.models,
                         available_models=ctx.runtime_env.openai_models,
-                        reasoning_effort=strong_effort,
-                        model_reasoning_effort=model_efforts,
-                        max_tokens=max_output_tokens,
+                        reasoning_effort=ver_role.reasoning_effort,
+                        model_reasoning_effort=ver_role.model_reasoning_effort,
+                        max_tokens=ver_role.max_tokens,
+                        temperature=ver_role.temperature,
                         scenario_budget_remaining_cny=harness.scenario_budget_remaining_cny,
                         step=steps_run + 1,
                     )
