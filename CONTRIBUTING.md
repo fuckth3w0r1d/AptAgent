@@ -22,13 +22,13 @@
 
 ### 新增检测器（Detector）
 1. 在 `submission_agent/detectors/` 新建文件（如 `sigma_windows.py`），继承 `BaseDetector`。
-2. 实现 `name` 与 `detect(events, context) -> list[CandidateHit]`。
+2. 实现 `reset()`，并按需实现流式 `process_event(event, context) -> list[CandidateHit]` 与/或统计汇总 `finalize(context) -> list[CandidateHit]`。
 3. 使用 `@DetectorRegistry.register("sigma_windows")` 注册，并在 `submission_agent/detectors/__init__.py` 导入。
 4. 在 `configs/profiles/<your_exp>.json` 的 `detectors.enabled` 中启用并通过 `make eval PROFILE=<your_exp>` 对比分数。
 
 ### 新增或替换整套 Pipeline 策略
-1. 在 `submission_agent/pipeline/` 继承 `BaseAnalyzer` 实现 `analyze(scenario_name, index_path, data_dir, ...) -> ScenarioPrediction`。
-2. 使用 `@AnalyzerRegistry.register("my_pipeline")` 注册。
+1. 在 `submission_agent/pipeline/` 继承 `BaseAnalyzer` 实现 `analyze(ctx: ScenarioRunContext) -> ScenarioPrediction`。
+2. 使用 `@AnalyzerRegistry.register("my_pipeline")` 注册，并在 `submission_agent/pipeline/__init__.py` 导入。
 3. 在 `configs/profiles/` 新建 profile 指定 `"analyzer": "my_pipeline"` 即可进行无侵入 A/B 评测。
 
 ### 新增实验配置（A/B 对比）

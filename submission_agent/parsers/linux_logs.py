@@ -14,15 +14,12 @@ from submission_agent.parsers.common import (
 )
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
-# RFC5424: <78>1 2023-12-29T15:00:00.092000Z APP-LNX-02 CRON 133249 - - (sysstat) CMD (...)
 _RFC5424_RE = re.compile(
     r"^(?:<\d+>\d*\s+)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+\S+\s+(.*)$"
 )
-# Classic syslog: Dec 29 15:00:00 host proc[1234]: msg
 _RFC3164_RE = re.compile(
     r"^(?:<\d+>)?([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^\s\[:]+)(?:\[(\d+)\])?:\s*(.*)$"
 )
-# Combined/Common web access log
 _WEB_LOG_RE = re.compile(
     r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(\S+)\s+[^"]*"\s+(\d{3})\s+(\S+)(?:\s+"([^"]*)"\s+"([^"]*)")?'
 )

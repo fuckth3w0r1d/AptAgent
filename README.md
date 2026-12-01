@@ -25,7 +25,7 @@ AptAgent/
 │   ├── store/                 # [模块 P0] 轻量 SQLite 取证索引与本地缓存回放
 │   ├── detectors/             # [模块 B] 插件化检测器（高置信规则 + 场景稀有度异常 + 过滤）
 │   ├── correlator/            # [模块 C] 进程树/跨源/网络流/登录溯源关联
-│   ├── harness/               # [模块 P1/P2] 追加式 Trace、确定性 ToolResultPruner、6 个取证工具、Waterfall 护栏
+│   ├── harness/               # [模块 P1/P2] 追加式 Trace、确定性 ToolResultPruner、8 个只读取证工具、Waterfall 护栏
 │   ├── llm/                   # [模块 D] 官方模型目录、费用/时间预算守卫、OpenAI 兼容客户端、Prompt 管理
 │   ├── pipeline/              # [模块 E] 分层调查 Agent (investigative) / 单轮 Hybrid / Legacy 可插拔策略
 │   └── utils/                 # 日志与通用工具
@@ -98,7 +98,8 @@ uv add --dev <package>
 cp .env.example .env
 # 编辑 .env 填入 OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL
 set -a && . ./.env && set +a
-make eval PROFILE=hybrid_llm
+make eval
+# 也可用 PROFILE=hybrid_llm 或 --patch 做配置对比
 ```
 
 ### 4. Docker 验证与导出提交包
