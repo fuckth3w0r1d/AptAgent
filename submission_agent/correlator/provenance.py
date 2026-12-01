@@ -1,20 +1,23 @@
-"""Provenance-aware attack chain correlator backed by ``ForensicStore``."""
-
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from typing import Any
 
+from submission_agent.parsers.common import normalize_host
 from submission_agent.schema import AttackChain, CandidateHit, NormalizedEvent
 from submission_agent.store import ForensicStore
 
 _DROPPED_EXEC_EXTS = (".dll", ".exe", ".sys", ".ps1", ".sh", ".py", ".jar", ".bat", ".vbs")
 _UNIX_SHELL_NAMES = {"bash", "sh", "dash", "zsh"}
+_LATERAL_PORTS = {"22", "80", "135", "443", "445", "3389", "5985", "5986", "8080", "8443"}
+_EXEC_PATH_EXTRACT_RE = re.compile(
+    r"([A-Za-z]:\\[^\s\"'<>|]+?\.(?:exe|dll|ps1|bat|vbs|sys|jar)|/(?:tmp|var/tmp|dev/shm|opt|usr/local/bin|home|root)/[^\s\"'<>|]+)",
+    re.IGNORECASE,
+)
 
 
 class ProvenanceCorrelator:
-    """Builds cohesive, high-precision ``AttackChain`` objects using ``ForensicStore``."""
-
     def correlate(
         self,
         hits: list[CandidateHit],
@@ -29,8 +32,14 @@ class ProvenanceCorrelator:
         expand_tree = bool(config.get("expand_process_tree", True))
         expand_file_consumers = bool(config.get("expand_file_consumers", True))
         expand_login = bool(config.get("expand_preceding_login", True))
+        expand_cross_host = bool(config.get("expand_cross_host", True))
+        expand_implicit = bool(config.get("expand_implicit_bridges", True))
         tree_min_score = float(config.get("tree_expansion_min_score", 0.80))
         max_tree_events = int(config.get("max_tree_events_per_seed", 40))
+
+        host_ip_map = store.get_host_ip_map() if expand_cross_host else {"host_to_ips": {}, "ip_to_host": {}}
+        ip_to_host: dict[str, str] = host_ip_map.get("ip_to_host", {})
+        known_hosts = set(host_ip_map.get("host_to_ips", {}).keys())
 
         hits_by_id: dict[str, list[CandidateHit]] = defaultdict(list)
         for hit in hits:
@@ -45,7 +54,7 @@ class ProvenanceCorrelator:
             ts = evt.timestamp if (evt and evt.timestamp is not None) else -1.0
             by_host[host].append((ts, pid))
 
-        chains: list[AttackChain] = []
+        raw_chains: list[AttackChain] = []
         chain_idx = 0
 
         for host in sorted(by_host):
@@ -72,14 +81,26 @@ class ProvenanceCorrelator:
                 reasons: list[str] = []
                 max_seed_score = 0.0
                 timestamps: list[float] = []
-                expanded_pids: set[str] = set()
-                dropped_files: list[tuple[str, float, list[CandidateHit]]] = []
-                consumer_read_files: list[tuple[str, float, str, list[CandidateHit]]] = []
-                first_user_anchor: tuple[float, str] | None = None
+                chain_hosts: list[str] = [host] if host else []
+                expanded_host_pids: set[tuple[str, str]] = set()
+                dropped_files: list[tuple[str, str, float, list[CandidateHit]]] = []
+                consumer_read_files: list[tuple[str, str, float, str, list[CandidateHit]]] = []
+                lateral_hops: list[tuple[str, str, float, list[CandidateHit]]] = []
+                seen_hops: set[tuple[str, str, int]] = set()
+                logon_anchors: list[tuple[str, float]] = []
+                user_anchor_box: list[tuple[float, str] | None] = [None]
+
+                def _register_host(
+                    h: str,
+                    _hosts: list[str] = chain_hosts,
+                ) -> None:
+                    if h and h not in _hosts:
+                        _hosts.append(h)
 
                 def _track_user(
                     evt: NormalizedEvent,
-                    _anchor: list[tuple[float, str] | None],
+                    _anchor: list[tuple[float, str] | None] = user_anchor_box,
+                    _logons: list[tuple[str, float]] = logon_anchors,
                 ) -> None:
                     if (
                         evt.user
@@ -88,8 +109,14 @@ class ProvenanceCorrelator:
                         and (_anchor[0] is None or evt.timestamp < _anchor[0][0])
                     ):
                         _anchor[0] = (evt.timestamp, evt.user)
-
-                user_anchor_box: list[tuple[float, str] | None] = [first_user_anchor]
+                    lid = str(
+                        evt.extra.get("SubjectLogonId")
+                        or evt.extra.get("TargetLogonId")
+                        or evt.extra.get("logon_id")
+                        or ""
+                    )
+                    if lid and lid not in {"0x0", "0x3e7"} and evt.timestamp is not None:
+                        _logons.append((lid, evt.timestamp))
 
                 def _add_member(
                     eid: str,
@@ -108,6 +135,49 @@ class ProvenanceCorrelator:
                             if s > _tactics[ta].get(eid, 0.0):
                                 _tactics[ta][eid] = s
 
+                def _inspect_event_bridges(
+                    evt: NormalizedEvent,
+                    evt_hits: list[CandidateHit],
+                    *,
+                    is_high_conf: bool,
+                    _dropped: list[tuple[str, str, float, list[CandidateHit]]] = dropped_files,
+                    _reads: list[tuple[str, str, float, str, list[CandidateHit]]] = consumer_read_files,
+                    _hops: list[tuple[str, str, float, list[CandidateHit]]] = lateral_hops,
+                    _seen_hops: set[tuple[str, str, int]] = seen_hops,
+                    _expanded: set[tuple[str, str]] = expanded_host_pids,
+                ) -> None:
+                    if expand_implicit and is_high_conf and evt.host:
+                        if evt.event_type in {"Sysmon:8", "Sysmon:10", "eCAR:PROCESS:OPEN"}:
+                            tpid = str(evt.extra.get("target_pid", "")).strip()
+                            if (
+                                tpid
+                                and tpid not in {"0", "1", "4"}
+                                and (evt.host, tpid) not in _expanded
+                                and store.count_host_pid(evt.host, tpid) <= 60
+                            ):
+                                _expanded.add((evt.host, tpid))
+                                for tevt in store.query_process_tree(
+                                    evt.host,
+                                    tpid,
+                                    anchor_ts=evt.timestamp,
+                                    max_depth=2,
+                                    max_events=20,
+                                ):
+                                    _add_member(tevt.physical_id, evt_hits, decay=0.86)
+
+                        if _is_persistence_config_event(evt) and evt.timestamp is not None:
+                            for ppath in _extract_referenced_exec_paths(evt):
+                                _dropped.append((evt.host, ppath, evt.timestamp, evt_hits))
+
+                    if expand_cross_host and is_high_conf and evt.host and evt.timestamp is not None:
+                        dst_host = _resolve_lateral_target_host(evt, ip_to_host, known_hosts)
+                        if dst_host and dst_host != evt.host:
+                            bucket_ts = int(evt.timestamp // 15)
+                            hop_key = (evt.host, dst_host, bucket_ts)
+                            if hop_key not in _seen_hops and len(_hops) < 4:
+                                _seen_hops.add(hop_key)
+                                _hops.append((evt.host, dst_host, evt.timestamp, evt_hits))
+
                 for ts, pid in cluster:
                     if ts >= 0:
                         timestamps.append(ts)
@@ -123,7 +193,9 @@ class ProvenanceCorrelator:
                     evt = seed_events.get(pid)
                     if evt is None:
                         continue
-                    _track_user(evt, user_anchor_box)
+                    _track_user(evt)
+                    is_high_conf = best_score >= tree_min_score
+                    _inspect_event_bridges(evt, pid_hits, is_high_conf=is_high_conf)
 
                     if best_score >= 0.75:
                         for sib in store.query_cross_source_siblings(
@@ -135,12 +207,12 @@ class ProvenanceCorrelator:
 
                     if (
                         expand_tree
-                        and best_score >= tree_min_score
+                        and is_high_conf
                         and evt.host
                         and evt.pid
-                        and evt.pid not in expanded_pids
+                        and (evt.host, evt.pid) not in expanded_host_pids
                     ):
-                        expanded_pids.add(evt.pid)
+                        expanded_host_pids.add((evt.host, evt.pid))
                         tree_events = store.query_process_tree(
                             evt.host,
                             evt.pid,
@@ -150,7 +222,8 @@ class ProvenanceCorrelator:
                         )
                         for tevt in tree_events:
                             _add_member(tevt.physical_id, pid_hits, decay=0.88)
-                            _track_user(tevt, user_anchor_box)
+                            _track_user(tevt)
+                            _inspect_event_bridges(tevt, pid_hits, is_high_conf=True)
                             if tevt.dst_ip:
                                 for nsib in store.query_cross_source_siblings(
                                     tevt,
@@ -165,7 +238,7 @@ class ProvenanceCorrelator:
                                 and _is_file_drop_event(tevt)
                                 and tevt.target_path.lower().endswith(_DROPPED_EXEC_EXTS)
                             ):
-                                dropped_files.append((tevt.target_path, tevt.timestamp, pid_hits))
+                                dropped_files.append((tevt.host, tevt.target_path, tevt.timestamp, pid_hits))
                             if (
                                 expand_file_consumers
                                 and tevt.target_path
@@ -175,54 +248,51 @@ class ProvenanceCorrelator:
                                 and abs(tevt.timestamp - evt.timestamp) <= 600.0
                             ):
                                 consumer_read_files.append(
-                                    (tevt.target_path, tevt.timestamp, tevt.pid or evt.pid, pid_hits)
+                                    (tevt.host, tevt.target_path, tevt.timestamp, tevt.pid or evt.pid, pid_hits)
                                 )
 
-                        # Climb interactive Unix shell session ancestors (bash -> login/sshd -> systemd)
                         if _is_unix_shell(evt.parent_image) and evt.ppid:
                             self._expand_shell_ancestors(
                                 store=store,
                                 host=evt.host,
                                 start_pid=evt.ppid,
-                                expanded_pids=expanded_pids,
+                                expanded_host_pids=expanded_host_pids,
                                 add_member=lambda eid, _h=pid_hits: _add_member(eid, _h, decay=0.84),
-                                track_user=lambda e, _b=user_anchor_box: _track_user(e, _b),
+                                track_user=_track_user,
                             )
 
-                seen_paths: set[str] = set()
+                seen_paths: set[tuple[str, str]] = set()
                 if expand_file_consumers and dropped_files:
-                    for path_str, drop_ts, drop_hits in dropped_files:
-                        key = path_str.lower()
+                    for drop_host, path_str, drop_ts, drop_hits in dropped_files:
+                        key = (drop_host, path_str.lower())
                         if key in seen_paths:
                             continue
                         seen_paths.add(key)
                         consumers = store.query_file_activity(
-                            host,
+                            drop_host,
                             path_str,
                             after_ts=drop_ts,
                             limit=25,
                         )
                         for cevt in consumers:
-                            if (
-                                cevt.timestamp is not None
-                                and (cevt.timestamp - drop_ts) > 3600.0
-                            ):
+                            if cevt.timestamp is not None and (cevt.timestamp - drop_ts) > 3600.0:
                                 continue
                             _add_member(cevt.physical_id, drop_hits, decay=0.88)
                             if (
                                 cevt.pid
-                                and cevt.pid not in expanded_pids
+                                and (drop_host, cevt.pid) not in expanded_host_pids
                                 and _is_file_consumer_event(cevt)
                             ):
-                                expanded_pids.add(cevt.pid)
+                                expanded_host_pids.add((drop_host, cevt.pid))
                                 for tevt in store.query_process_tree(
-                                    host,
+                                    drop_host,
                                     cevt.pid,
                                     anchor_ts=cevt.timestamp,
                                     max_depth=2,
                                     max_events=30,
                                 ):
                                     _add_member(tevt.physical_id, drop_hits, decay=0.86)
+                                    _inspect_event_bridges(tevt, drop_hits, is_high_conf=True)
                                     if (
                                         tevt.target_path
                                         and tevt.timestamp is not None
@@ -231,17 +301,17 @@ class ProvenanceCorrelator:
                                         and abs(tevt.timestamp - cevt.timestamp) <= 600.0
                                     ):
                                         consumer_read_files.append(
-                                            (tevt.target_path, tevt.timestamp, cevt.pid, drop_hits)
+                                            (drop_host, tevt.target_path, tevt.timestamp, cevt.pid, drop_hits)
                                         )
 
                 if expand_file_consumers and consumer_read_files:
-                    for read_path, read_ts, consumer_pid, drop_hits in consumer_read_files:
-                        rkey = read_path.lower()
+                    for read_host, read_path, read_ts, consumer_pid, drop_hits in consumer_read_files:
+                        rkey = (read_host, read_path.lower())
                         if rkey in seen_paths:
                             continue
                         seen_paths.add(rkey)
                         producers = store.query_file_activity(
-                            host,
+                            read_host,
                             read_path,
                             after_ts=read_ts - 3600.0,
                             limit=15,
@@ -256,10 +326,10 @@ class ProvenanceCorrelator:
                             ):
                                 continue
                             _add_member(pevt.physical_id, drop_hits, decay=0.88)
-                            if pevt.pid not in expanded_pids:
-                                expanded_pids.add(pevt.pid)
+                            if (read_host, pevt.pid) not in expanded_host_pids:
+                                expanded_host_pids.add((read_host, pevt.pid))
                                 for ptevt in store.query_process_tree(
-                                    host,
+                                    read_host,
                                     pevt.pid,
                                     anchor_ts=pevt.timestamp,
                                     max_depth=1,
@@ -267,9 +337,69 @@ class ProvenanceCorrelator:
                                 ):
                                     _add_member(ptevt.physical_id, drop_hits, decay=0.86)
 
-                # Attach immediately preceding user login relative to earliest session/chain event
+                if expand_cross_host and lateral_hops:
+                    for src_h, dst_h, hop_ts, hop_hits in lateral_hops:
+                        pivot_evts = store.query_inbound_pivot_target(
+                            src_h,
+                            dst_h,
+                            hop_ts,
+                            window_seconds=15.0,
+                        )
+                        if not pivot_evts:
+                            continue
+                        _register_host(dst_h)
+                        lateral_reason = f"Cross-host lateral pivot: {src_h} -> {dst_h}"
+                        if lateral_reason not in reasons:
+                            reasons.append(lateral_reason)
+                        for pevt in pivot_evts:
+                            _add_member(pevt.physical_id, hop_hits, decay=0.86)
+                            if pevt.timestamp is not None:
+                                timestamps.append(pevt.timestamp)
+                            for psib in store.query_cross_source_siblings(
+                                pevt,
+                                window_seconds=cross_window,
+                                limit=6,
+                            ):
+                                _add_member(psib.physical_id, hop_hits, decay=0.84)
+                            if (
+                                pevt.pid
+                                and pevt.pid not in {"0", "1", "4"}
+                                and (dst_h, pevt.pid) not in expanded_host_pids
+                                and _is_process_create_event(pevt)
+                            ):
+                                expanded_host_pids.add((dst_h, pevt.pid))
+                                for ptevt in store.query_process_tree(
+                                    dst_h,
+                                    pevt.pid,
+                                    anchor_ts=pevt.timestamp,
+                                    max_depth=2,
+                                    max_events=25,
+                                ):
+                                    _add_member(ptevt.physical_id, hop_hits, decay=0.84)
+                                    if ptevt.timestamp is not None:
+                                        timestamps.append(ptevt.timestamp)
+
                 if expand_login and max_seed_score >= tree_min_score and user_anchor_box[0] is not None:
                     first_ts, user_name = user_anchor_box[0]
+                    matched_logins: list[NormalizedEvent] = []
+                    seen_login_ids: set[str] = set()
+                    if expand_implicit and logon_anchors:
+                        logon_anchors.sort(key=lambda pair: pair[1])
+                        seen_lids: set[str] = set()
+                        for lid, lts in logon_anchors:
+                            if lid in seen_lids:
+                                continue
+                            seen_lids.add(lid)
+                            for levt in store.query_by_host_logon_id(host, lid, before_ts=lts):
+                                if (
+                                    levt.timestamp is not None
+                                    and 0.0 <= (first_ts - levt.timestamp) <= 180.0
+                                    and levt.physical_id not in seen_login_ids
+                                ):
+                                    seen_login_ids.add(levt.physical_id)
+                                    matched_logins.append(levt)
+                            if matched_logins:
+                                break
                     short_user = user_name.split("\\")[-1]
                     nearby = store.query_host_timeline(
                         host,
@@ -278,16 +408,19 @@ class ProvenanceCorrelator:
                         user=short_user,
                         limit=30,
                     )
-                    login_events = [
-                        e
-                        for e in nearby
+                    for e in nearby:
                         if (
                             e.timestamp is not None
                             and e.timestamp <= first_ts + 3.0
                             and _is_login_event(e)
-                        )
-                    ]
-                    for levt in login_events[-6:]:
+                            and e.physical_id not in seen_login_ids
+                        ):
+                            seen_login_ids.add(e.physical_id)
+                            matched_logins.append(e)
+                    matched_logins.sort(
+                        key=lambda e: (e.timestamp if e.timestamp is not None else -1.0, e.physical_id)
+                    )
+                    for levt in matched_logins[-6:]:
                         if levt.physical_id not in seen_members:
                             seen_members.add(levt.physical_id)
                             member_ids.insert(0, levt.physical_id)
@@ -299,7 +432,7 @@ class ProvenanceCorrelator:
                     ta: sorted(score_map.items(), key=lambda kv: (-kv[1], kv[0]))
                     for ta, score_map in tactic_scores.items()
                 }
-                chains.append(
+                raw_chains.append(
                     AttackChain(
                         chain_id=f"chain-{chain_idx:03d}",
                         host=host,
@@ -310,10 +443,12 @@ class ProvenanceCorrelator:
                         member_ids=member_ids,
                         tactic_candidates=ranked_tactics,
                         reasons=reasons[:10],
+                        hosts=chain_hosts,
                     )
                 )
 
-        chains.sort(key=lambda c: (-c.score, -len(c.seed_ids), c.chain_id))
+        chains = _merge_overlapping_chains(raw_chains) if expand_cross_host else raw_chains
+        chains.sort(key=lambda c: (-c.score, -len(c.hosts), -len(c.seed_ids), c.chain_id))
         return chains
 
     @staticmethod
@@ -322,17 +457,17 @@ class ProvenanceCorrelator:
         store: ForensicStore,
         host: str,
         start_pid: str,
-        expanded_pids: set[str],
+        expanded_host_pids: set[tuple[str, str]],
         add_member,
         track_user,
     ) -> None:
         cur_pid = start_pid
         for _ in range(3):
-            if not cur_pid or cur_pid in {"0", "1", "4"} or cur_pid in expanded_pids:
+            if not cur_pid or cur_pid in {"0", "1", "4"} or (host, cur_pid) in expanded_host_pids:
                 break
             if store.count_host_pid(host, cur_pid) > 30:
                 break
-            expanded_pids.add(cur_pid)
+            expanded_host_pids.add((host, cur_pid))
             evts = store.query_by_host_pid(host, cur_pid, limit=15)
             next_pid = ""
             for e in evts:
@@ -341,6 +476,142 @@ class ProvenanceCorrelator:
                 if not next_pid and e.ppid and e.ppid not in {"0", "1", "4"}:
                     next_pid = e.ppid
             cur_pid = next_pid
+
+
+def _merge_overlapping_chains(chains: list[AttackChain]) -> list[AttackChain]:
+    if len(chains) <= 1:
+        return chains
+
+    parent = {i: i for i in range(len(chains))}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    member_sets = [set(c.member_ids) for c in chains]
+    seed_sets = [set(c.seed_ids) for c in chains]
+    for i in range(len(chains)):
+        for j in range(i + 1, len(chains)):
+            ci, cj = chains[i], chains[j]
+            if seed_sets[i].intersection(member_sets[j]) or seed_sets[j].intersection(member_sets[i]):
+                union(i, j)
+                continue
+            if (len(ci.hosts) > 1 or len(cj.hosts) > 1) and member_sets[i].intersection(member_sets[j]):
+                union(i, j)
+
+    groups: dict[int, list[AttackChain]] = defaultdict(list)
+    for idx, chain in enumerate(chains):
+        groups[find(idx)].append(chain)
+
+    merged: list[AttackChain] = []
+    for idx, group in enumerate(groups.values(), start=1):
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        group.sort(key=lambda c: (-c.score, c.start_ts if c.start_ts is not None else float("inf")))
+        primary = group[0]
+        all_hosts: list[str] = []
+        all_seeds: list[str] = []
+        all_members: list[str] = []
+        all_reasons: list[str] = []
+        tactic_scores: dict[str, dict[str, float]] = defaultdict(dict)
+        starts: list[float] = []
+        ends: list[float] = []
+        best_score = 0.0
+
+        for c in group:
+            best_score = max(best_score, c.score)
+            if c.start_ts is not None:
+                starts.append(c.start_ts)
+            if c.end_ts is not None:
+                ends.append(c.end_ts)
+            for h in c.hosts or [c.host]:
+                if h and h not in all_hosts:
+                    all_hosts.append(h)
+            for sid in c.seed_ids:
+                if sid not in all_seeds:
+                    all_seeds.append(sid)
+            for mid in c.member_ids:
+                if mid not in all_members:
+                    all_members.append(mid)
+            for r in c.reasons:
+                if r not in all_reasons:
+                    all_reasons.append(r)
+            for ta, pairs in c.tactic_candidates.items():
+                for eid, sc in pairs:
+                    if sc > tactic_scores[ta].get(eid, 0.0):
+                        tactic_scores[ta][eid] = sc
+
+        ranked_tactics = {
+            ta: sorted(score_map.items(), key=lambda kv: (-kv[1], kv[0]))
+            for ta, score_map in tactic_scores.items()
+        }
+        merged.append(
+            AttackChain(
+                chain_id=f"chain-m{idx:03d}",
+                host=primary.host,
+                start_ts=min(starts) if starts else None,
+                end_ts=max(ends) if ends else None,
+                score=round(best_score, 4),
+                seed_ids=all_seeds,
+                member_ids=all_members,
+                tactic_candidates=ranked_tactics,
+                reasons=all_reasons[:12],
+                hosts=all_hosts,
+            )
+        )
+    return merged
+
+
+def _resolve_lateral_target_host(
+    evt: NormalizedEvent,
+    ip_to_host: dict[str, str],
+    known_hosts: set[str],
+) -> str:
+    if (
+        evt.event_type in {"eCAR:FLOW:CONNECT", "Sysmon:3"}
+        and evt.dst_port in _LATERAL_PORTS
+        and evt.dst_ip in ip_to_host
+    ):
+        return ip_to_host[evt.dst_ip]
+    if evt.event_type == "WinSec:4648" and evt.domain:
+        cand = normalize_host(evt.domain)
+        if cand in known_hosts:
+            return cand
+    return ""
+
+
+def _is_persistence_config_event(event: NormalizedEvent) -> bool:
+    et = event.event_type.lower()
+    if "registry:" in et or et in {"sysmon:12", "sysmon:13", "sysmon:14", "winsec:4697", "winsec:4698", "winsec:7045"}:
+        return True
+    cmd = event.command_line.lower()
+    return ("schtasks" in cmd and "/create" in cmd) or ("sc " in cmd and ("create" in cmd or "config" in cmd))
+
+
+def _extract_referenced_exec_paths(event: NormalizedEvent) -> list[str]:
+    texts = [
+        event.command_line,
+        str(event.extra.get("Details") or ""),
+        str(event.extra.get("registry_value") or ""),
+        str(event.extra.get("ServiceFileName") or ""),
+    ]
+    found: list[str] = []
+    for txt in texts:
+        if not txt:
+            continue
+        for match in _EXEC_PATH_EXTRACT_RE.findall(txt):
+            cleaned = match.strip().strip("\"'")
+            if cleaned and cleaned not in found:
+                found.append(cleaned)
+    return found[:3]
 
 
 def _is_login_event(event: NormalizedEvent) -> bool:
@@ -365,6 +636,11 @@ def _is_file_read_event(event: NormalizedEvent) -> bool:
 def _is_file_consumer_event(event: NormalizedEvent) -> bool:
     et = event.event_type.lower()
     return "module:load" in et or "process:create" in et or et in {"sysmon:7", "sysmon:1", "winsec:4688"}
+
+
+def _is_process_create_event(event: NormalizedEvent) -> bool:
+    et = event.event_type.lower()
+    return "process:create" in et or et in {"sysmon:1", "winsec:4688"}
 
 
 def _is_unix_shell(image_path: str) -> bool:

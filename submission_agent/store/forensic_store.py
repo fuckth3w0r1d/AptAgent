@@ -37,6 +37,77 @@ def _sqlite_regexp(pattern: str | None, value: Any) -> int:
         return 0
 
 
+_LATERAL_PORTS = ("22", "135", "445", "3389", "5985", "5986")
+_REMOTE_EXEC_IMAGES = (
+    "wsmprovhost.exe",
+    "wmiprvse.exe",
+    "psexesvc.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "bash",
+    "sh",
+    "dash",
+    "sshd",
+)
+_UBIQUITOUS_BASELINE_IMAGES = frozenset(
+    {
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "login",
+        "sshd",
+        "systemd",
+        "init",
+        "cron",
+        "crond",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "svchost.exe",
+        "explorer.exe",
+        "services.exe",
+        "lsass.exe",
+        "conhost.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "java",
+        "java.exe",
+        "python",
+        "python3",
+        "python.exe",
+        "perl",
+        "ruby",
+        "node",
+        "node.exe",
+        "wmiprvse.exe",
+        "wsmprovhost.exe",
+        "taskhostw.exe",
+        "dllhost.exe",
+    }
+)
+
+
+def _estimate_periodicity(timestamps: list[float]) -> float | None:
+    if len(timestamps) < 4:
+        return None
+    ordered = sorted(timestamps)
+    gaps = [ordered[i] - ordered[i - 1] for i in range(1, len(ordered)) if (ordered[i] - ordered[i - 1]) >= 10.0]
+    if len(gaps) < 3:
+        return None
+    mean_gap = sum(gaps) / len(gaps)
+    if mean_gap <= 0:
+        return None
+    variance = sum((g - mean_gap) ** 2 for g in gaps) / len(gaps)
+    if (variance**0.5) / mean_gap <= 0.25:
+        return round(mean_gap, 1)
+    return None
+
+
 def _is_private_ipv4(ip_str: str) -> bool:
     if not ip_str:
         return False
@@ -480,6 +551,338 @@ class ForensicStore:
             for d in ov["rare_external_destinations"][:12]:
                 lines.append(f"  - {d['dst_ip']}:{d['dst_port']} (x{d['count']})")
         return "\n".join(lines)
+
+    def query_host_time_range(self, host: str) -> tuple[int, float | None, float | None]:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM events WHERE host = ?",
+            (normalize_host(host),),
+        ).fetchone()
+        if row is None:
+            return 0, None, None
+        return int(row["cnt"]), row["min_ts"], row["max_ts"]
+
+    def query_entity_baseline(
+        self,
+        *,
+        host: str = "",
+        image_path: str = "",
+        target_path: str = "",
+        dst_ip: str = "",
+        domain: str = "",
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if image_path:
+            clauses.append("LOWER(image_path) = ?")
+            params.append(image_path.strip().lower())
+            clauses.append("(event_type LIKE '%PROCESS:CREATE%' OR event_type IN ('Sysmon:1', 'WinSec:4688'))")
+        elif target_path:
+            clauses.append("LOWER(target_path) = ?")
+            params.append(target_path.strip().lower())
+        elif dst_ip:
+            clauses.append("dst_ip = ?")
+            params.append(dst_ip.strip())
+        elif domain:
+            clauses.append("LOWER(domain) = ?")
+            params.append(domain.strip().lower())
+        else:
+            return {"error": "provide at least one of image_path, target_path, dst_ip, or domain"}
+
+        if host:
+            clauses.append("host = ?")
+            params.append(normalize_host(host))
+
+        where_sql = " AND ".join(clauses)
+        agg = self.conn.execute(
+            f"SELECT COUNT(*) AS cnt, COUNT(DISTINCT host) AS host_cnt, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM events WHERE {where_sql}",
+            params,
+        ).fetchone()
+        sample_hosts = [
+            str(r[0])
+            for r in self.conn.execute(
+                f"SELECT DISTINCT host FROM events WHERE {where_sql} AND host != '' LIMIT 10",
+                params,
+            ).fetchall()
+        ]
+        ts_rows = [
+            float(r[0])
+            for r in self.conn.execute(
+                f"SELECT ts FROM events WHERE {where_sql} AND ts IS NOT NULL ORDER BY ts ASC LIMIT 60",
+                params,
+            ).fetchall()
+        ]
+        periodic_sec = _estimate_periodicity(ts_rows)
+        result: dict[str, Any] = {
+            "count": int(agg["cnt"]) if agg else 0,
+            "distinct_hosts": int(agg["host_cnt"]) if agg else 0,
+            "hosts": sample_hosts,
+            "min_ts": agg["min_ts"] if agg else None,
+            "max_ts": agg["max_ts"] if agg else None,
+            "periodic_interval_seconds": periodic_sec,
+        }
+        if dst_ip:
+            dns_cnt = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE (source_type IN ('zeek_ssl', 'zeek_http') AND dst_ip = ? AND domain != '') OR (source_type = 'zeek_dns' AND extra_json LIKE ?)",
+                    (dst_ip.strip(), f"%{dst_ip.strip()}%"),
+                ).fetchone()[0]
+            )
+            result["has_dns_or_sni"] = dns_cnt > 0
+        return result
+
+    def compute_events_baseline(self, events: Iterable[NormalizedEvent]) -> dict[str, str]:
+        evt_list = list(events)
+        if not evt_list:
+            return {}
+
+        images = sorted(
+            {
+                e.image_path
+                for e in evt_list
+                if e.image_path
+                and ("process:create" in e.event_type.lower() or e.event_type in {"Sysmon:1", "WinSec:4688"})
+            }
+        )
+        targets = sorted(
+            {
+                e.target_path
+                for e in evt_list
+                if e.target_path and e.target_path.lower().endswith((".dll", ".exe", ".sys", ".ps1", ".sh"))
+            }
+        )
+        ext_ips = sorted(
+            {
+                e.dst_ip
+                for e in evt_list
+                if e.dst_ip and not _is_private_ipv4(e.dst_ip) and not e.dst_ip.startswith(("127.", "::", "fe80:"))
+            }
+        )
+
+        img_stats: dict[str, tuple[int, int]] = {}
+        if images:
+            ph = ",".join("?" * len(images))
+            for r in self.conn.execute(
+                f"SELECT image_path, COUNT(*) AS cnt, COUNT(DISTINCT host) AS hcnt FROM events WHERE image_path IN ({ph}) AND (event_type LIKE '%PROCESS:CREATE%' OR event_type IN ('Sysmon:1', 'WinSec:4688')) GROUP BY image_path",
+                images,
+            ).fetchall():
+                img_stats[str(r["image_path"])] = (int(r["cnt"]), int(r["hcnt"]))
+
+        tgt_stats: dict[str, tuple[int, int]] = {}
+        if targets:
+            ph = ",".join("?" * len(targets))
+            for r in self.conn.execute(
+                f"SELECT target_path, COUNT(*) AS cnt, COUNT(DISTINCT host) AS hcnt FROM events WHERE target_path IN ({ph}) GROUP BY target_path",
+                targets,
+            ).fetchall():
+                tgt_stats[str(r["target_path"])] = (int(r["cnt"]), int(r["hcnt"]))
+
+        ip_stats: dict[str, tuple[int, int]] = {}
+        if ext_ips:
+            ph = ",".join("?" * len(ext_ips))
+            for r in self.conn.execute(
+                f"SELECT dst_ip, COUNT(*) AS cnt, COUNT(DISTINCT host) AS hcnt FROM events WHERE dst_ip IN ({ph}) GROUP BY dst_ip",
+                ext_ips,
+            ).fetchall():
+                ip_stats[str(r["dst_ip"])] = (int(r["cnt"]), int(r["hcnt"]))
+
+        notes: dict[str, str] = {}
+        for evt in evt_list:
+            et_low = evt.event_type.lower()
+            if "terminate" in et_low or et_low in {"sysmon:5", "winsec:4689"}:
+                continue
+            parts: list[str] = []
+            img_base = evt.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower() if evt.image_path else ""
+            if (
+                evt.image_path in img_stats
+                and img_base not in _UBIQUITOUS_BASELINE_IMAGES
+                and ("process:create" in et_low or et_low in {"sysmon:1", "winsec:4688"})
+            ):
+                cnt, hcnt = img_stats[evt.image_path]
+                parts.append(f"img={cnt}_total({hcnt}{'host' if hcnt == 1 else 'hosts'})")
+            if evt.target_path in tgt_stats:
+                cnt, hcnt = tgt_stats[evt.target_path]
+                parts.append(f"tgt={cnt}_total({hcnt}{'host' if hcnt == 1 else 'hosts'})")
+            if evt.dst_ip in ip_stats:
+                cnt, hcnt = ip_stats[evt.dst_ip]
+                parts.append(f"dst={cnt}_total({hcnt}{'host' if hcnt == 1 else 'hosts'})")
+            if parts:
+                notes[evt.physical_id] = ",".join(parts[:2])
+        return notes
+
+    def query_lateral_links(
+        self,
+        host: str,
+        *,
+        after_ts: float | None = None,
+        before_ts: float | None = None,
+        user: str = "",
+        limit: int = 16,
+    ) -> list[NormalizedEvent]:
+        host_norm = normalize_host(host)
+        if not host_norm:
+            return []
+        ip_map = self.get_host_ip_map()
+        host_to_ips: dict[str, list[str]] = ip_map.get("host_to_ips", {})
+        ip_to_host: dict[str, str] = ip_map.get("ip_to_host", {})
+        host_ips = set(host_to_ips.get(host_norm, []))
+        peer_ips = sorted(ip for ip, owner in ip_to_host.items() if owner != host_norm)
+
+        results: list[NormalizedEvent] = []
+        seen: set[str] = set()
+
+        def _append_rows(rows: list[sqlite3.Row]) -> None:
+            for r in rows:
+                evt = _row_to_event(r)
+                if evt.physical_id not in seen:
+                    seen.add(evt.physical_id)
+                    results.append(evt)
+
+        extra_clauses: list[str] = []
+        extra_params: list[Any] = []
+        if after_ts is not None:
+            extra_clauses.append("(ts IS NULL OR ts >= ?)")
+            extra_params.append(after_ts)
+        if before_ts is not None:
+            extra_clauses.append("(ts IS NULL OR ts <= ?)")
+            extra_params.append(before_ts)
+        if user:
+            extra_clauses.append("LOWER(user) LIKE ?")
+            extra_params.append(f"%{user.replace(chr(92), '/').rsplit('/', 1)[-1].lower()}%")
+        extra_sql = (" AND " + " AND ".join(extra_clauses)) if extra_clauses else ""
+
+        non_machine_sql = " AND user != '' AND UPPER(user) NOT IN ('SYSTEM', 'ANONYMOUS LOGON', 'LOCAL SERVICE', 'NETWORK SERVICE') AND user NOT LIKE '%$'"
+        port_ph = ",".join("?" * len(_LATERAL_PORTS))
+        if peer_ips:
+            peer_ph = ",".join("?" * len(peer_ips))
+            _append_rows(
+                self.conn.execute(
+                    f"SELECT * FROM events WHERE host = ? AND event_type IN ('eCAR:FLOW:CONNECT', 'Sysmon:3') AND dst_ip IN ({peer_ph}) AND dst_port IN ({port_ph}){extra_sql} ORDER BY ts ASC LIMIT ?",
+                    [host_norm, *peer_ips, *_LATERAL_PORTS, *extra_params, limit],
+                ).fetchall()
+            )
+            _append_rows(
+                self.conn.execute(
+                    f"SELECT * FROM events WHERE host = ? AND ((event_type = 'WinSec:4624' AND logon_type IN ('3', '10')) OR event_type = 'syslog:sshd') AND src_ip IN ({peer_ph}){non_machine_sql}{extra_sql} ORDER BY ts ASC LIMIT ?",
+                    [host_norm, *peer_ips, *extra_params, limit],
+                ).fetchall()
+            )
+
+        _append_rows(
+            self.conn.execute(
+                f"SELECT * FROM events WHERE host = ? AND event_type = 'WinSec:4648'{non_machine_sql}{extra_sql} ORDER BY ts ASC LIMIT ?",
+                [host_norm, *extra_params, limit],
+            ).fetchall()
+        )
+
+        if host_ips:
+            src_ph = ",".join("?" * len(host_ips))
+            _append_rows(
+                self.conn.execute(
+                    f"SELECT * FROM events WHERE host != ? AND ((event_type = 'WinSec:4624' AND logon_type IN ('3', '10')) OR event_type = 'syslog:sshd') AND src_ip IN ({src_ph}){non_machine_sql}{extra_sql} ORDER BY ts ASC LIMIT ?",
+                    [host_norm, *sorted(host_ips), *extra_params, limit],
+                ).fetchall()
+            )
+
+        results.sort(key=lambda e: (e.timestamp if e.timestamp is not None else -1.0, e.physical_id))
+        return results[:limit]
+
+    def query_inbound_pivot_target(
+        self,
+        src_host: str,
+        dst_host: str,
+        connect_ts: float,
+        *,
+        window_seconds: float = 15.0,
+    ) -> list[NormalizedEvent]:
+        src_norm = normalize_host(src_host)
+        dst_norm = normalize_host(dst_host)
+        if not src_norm or not dst_norm or src_norm == dst_norm:
+            return []
+
+        ip_map = self.get_host_ip_map()
+        src_ips = list(ip_map.get("host_to_ips", {}).get(src_norm, []))
+        min_ts = connect_ts - 2.0
+        max_ts = connect_ts + max(5.0, window_seconds)
+
+        login_rows: list[sqlite3.Row] = []
+        if src_ips:
+            ph = ",".join("?" * len(src_ips))
+            login_rows = self.conn.execute(
+                f"SELECT * FROM events WHERE host = ? AND ts BETWEEN ? AND ? AND src_ip IN ({ph}) AND ((event_type = 'WinSec:4624' AND logon_type IN ('3', '10')) OR event_type = 'eCAR:USER_SESSION:LOGIN' OR event_type = 'syslog:sshd') ORDER BY ts ASC LIMIT 10",
+                [dst_norm, min_ts, max_ts, *src_ips],
+            ).fetchall()
+
+        results: list[NormalizedEvent] = []
+        seen: set[str] = set()
+        users: set[str] = set()
+        logon_ids: set[str] = set()
+        earliest_login_ts: float | None = None
+
+        for r in login_rows:
+            evt = _row_to_event(r)
+            if evt.physical_id not in seen:
+                seen.add(evt.physical_id)
+                results.append(evt)
+            if evt.timestamp is not None and (earliest_login_ts is None or evt.timestamp < earliest_login_ts):
+                earliest_login_ts = evt.timestamp
+            if evt.user and evt.user.lower() not in {"system", "anonymous logon", "-"}:
+                users.add(evt.user.replace("\\", "/").rsplit("/", 1)[-1].lower())
+            lid = str(evt.extra.get("TargetLogonId") or evt.extra.get("logon_id") or "")
+            if lid and lid not in {"0x0", "0x3e7"}:
+                logon_ids.add(lid)
+
+        if not results:
+            return []
+
+        anchor = earliest_login_ts if earliest_login_ts is not None else connect_ts
+        proc_rows = self.conn.execute(
+            "SELECT * FROM events WHERE host = ? AND ts BETWEEN ? AND ? AND (event_type LIKE '%PROCESS:CREATE%' OR event_type IN ('Sysmon:1', 'WinSec:4688')) ORDER BY ts ASC LIMIT 40",
+            (dst_norm, anchor - 1.0, anchor + 30.0),
+        ).fetchall()
+        for r in proc_rows:
+            evt = _row_to_event(r)
+            if evt.physical_id in seen:
+                continue
+            img_base = evt.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            pimg_base = evt.parent_image.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            short_user = evt.user.replace("\\", "/").rsplit("/", 1)[-1].lower() if evt.user else ""
+            evt_lid = str(evt.extra.get("SubjectLogonId") or evt.extra.get("logon_id") or evt.uid or "")
+            matched_session = bool(evt_lid and evt_lid in logon_ids) or bool(short_user and short_user in users)
+            matched_remote_host = (
+                img_base in _REMOTE_EXEC_IMAGES
+                or pimg_base in {"wsmprovhost.exe", "wmiprvse.exe", "services.exe", "sshd", "psexesvc.exe"}
+            )
+            if matched_session and matched_remote_host:
+                seen.add(evt.physical_id)
+                results.append(evt)
+
+        return results
+
+    def query_by_host_logon_id(
+        self,
+        host: str,
+        logon_id: str,
+        *,
+        before_ts: float | None = None,
+        limit: int = 8,
+    ) -> list[NormalizedEvent]:
+        if not host or not logon_id or logon_id in {"0x0", "0x3e7"}:
+            return []
+        clauses = [
+            "host = ?",
+            "uid = ?",
+            "(event_type = 'WinSec:4624' OR event_type LIKE '%USER_SESSION:LOGIN%')",
+        ]
+        params: list[Any] = [normalize_host(host), logon_id]
+        if before_ts is not None:
+            clauses.append("(ts IS NULL OR ts <= ?)")
+            params.append(before_ts + 3.0)
+        params.append(limit)
+        rows = self.conn.execute(
+            f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
 
     def query_file_activity(
         self,

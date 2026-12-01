@@ -1,13 +1,12 @@
-"""Read-only DFIR tool registry backed by ``ForensicStore``."""
-
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from submission_agent.harness.pruner import PrunedToolResult, ToolResultPruner
-from submission_agent.parsers.common import parse_iso_timestamp
+from submission_agent.parsers.common import normalize_host, parse_iso_timestamp
 from submission_agent.schema import NormalizedEvent
 from submission_agent.store import ForensicStore
 
@@ -26,8 +25,6 @@ class ToolSpec:
 
 
 class ForensicToolRegistry:
-    """Compact registry of read-only forensic tools for bounded agent investigation."""
-
     def __init__(
         self,
         store: ForensicStore,
@@ -85,8 +82,24 @@ class ForensicToolRegistry:
             ToolSpec(
                 name="get_scenario_overview",
                 signature="",
-                description="Return compact summary of hosts, log source counts, rare process images, and rare external IPs.",
+                description="Return compact summary of hosts (with private IPs), log source counts, rare process images, and rare external IPs.",
                 handler=lambda _args: self.store.get_scenario_overview_text(),
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="get_entity_baseline",
+                signature="image_path?: str, target_path?: str, dst_ip?: str, domain?: str, host?: str",
+                description="Check scenario-wide frequency, host spread, time span, and periodicity of a binary, DLL/file, IP, or domain to separate rare attacks from routine admin noise.",
+                handler=self._handle_entity_baseline,
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="query_lateral_links",
+                signature="host: str, after_ts?: str|float, before_ts?: str|float, user?: str",
+                description="Inspect outbound/inbound internal lateral connections (SMB/WinRM/WMI/RDP/SSH) and non-machine remote authentications involving a host.",
+                handler=self._handle_lateral_links,
             )
         )
         self.register(
@@ -152,19 +165,67 @@ class ForensicToolRegistry:
             )
         )
 
-    def _handle_file_activity(self, args: dict[str, Any]) -> list[NormalizedEvent]:
-        host = str(args.get("host", "")).strip()
+    def _handle_entity_baseline(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self.store.query_entity_baseline(
+            host=normalize_host(str(args.get("host", ""))),
+            image_path=str(args.get("image_path", "")).strip(),
+            target_path=str(args.get("target_path", "")).strip(),
+            dst_ip=str(args.get("dst_ip", "")).strip(),
+            domain=str(args.get("domain", "")).strip(),
+        )
+
+    def _handle_lateral_links(self, args: dict[str, Any]) -> list[NormalizedEvent] | PrunedToolResult:
+        host = normalize_host(str(args.get("host", "")))
+        after_ts = _opt_timestamp(args.get("after_ts"))
+        before_ts = _opt_timestamp(args.get("before_ts"))
+        user = str(args.get("user", "")).strip()
+        limit = max(5, min(20, int(args.get("limit", 16))))
+        events = self.store.query_lateral_links(
+            host, after_ts=after_ts, before_ts=before_ts, user=user, limit=limit
+        )
+        if not events and (after_ts is not None or before_ts is not None):
+            events = self.store.query_lateral_links(host, user=user, limit=limit)
+        if not events:
+            return PrunedToolResult(
+                text=f"(no lateral links matched for host={host}; empty result does not rule out single-host compromise or non-standard ports)",
+                total_items=0,
+                kept_items=0,
+                observed_ids=[],
+                truncated=False,
+            )
+        return events
+
+    def _handle_file_activity(self, args: dict[str, Any]) -> list[NormalizedEvent] | PrunedToolResult:
+        host = normalize_host(str(args.get("host", "")))
         path_substr = str(args.get("path_substr", "")).strip()
         after_ts = _opt_timestamp(args.get("after_ts"))
         limit = max(5, min(50, int(args.get("limit", 30))))
-        return self.store.query_file_activity(host, path_substr, after_ts=after_ts, limit=limit)
+        events = self.store.query_file_activity(host, path_substr, after_ts=after_ts, limit=limit)
+        if not events and ("\\" in path_substr or "/" in path_substr):
+            basename = path_substr.replace("\\", "/").rsplit("/", 1)[-1]
+            if len(basename) >= 4:
+                events = self.store.query_file_activity(host, basename, after_ts=after_ts, limit=limit)
+        if not events and after_ts is not None:
+            events = self.store.query_file_activity(host, path_substr, after_ts=None, limit=limit)
+        if not events:
+            return PrunedToolResult(
+                text=f"(no file activity matched path_substr={path_substr!r} on host={host}; try a shorter filename stem or omit after_ts before assuming absent)",
+                total_items=0,
+                kept_items=0,
+                observed_ids=[],
+                truncated=False,
+            )
+        return events
 
     def _handle_process_tree(self, args: dict[str, Any]) -> list[NormalizedEvent]:
-        host = str(args.get("host", "")).strip()
+        host = normalize_host(str(args.get("host", "")))
         pid = str(args.get("pid", "")).strip()
         anchor = _opt_timestamp(args.get("anchor_ts"))
         depth = max(1, min(4, int(args.get("max_depth", 3))))
-        return self.store.query_process_tree(host, pid, anchor_ts=anchor, max_depth=depth)
+        events = self.store.query_process_tree(host, pid, anchor_ts=anchor, max_depth=depth)
+        if not events and anchor is not None:
+            events = self.store.query_process_tree(host, pid, anchor_ts=None, max_depth=depth)
+        return events
 
     def _handle_cross_source(self, args: dict[str, Any]) -> list[NormalizedEvent]:
         raw_ids = args.get("physical_ids", [])
@@ -183,15 +244,15 @@ class ForensicToolRegistry:
                 )
         return combined
 
-    def _handle_host_timeline(self, args: dict[str, Any]) -> list[NormalizedEvent]:
-        host = str(args.get("host", "")).strip()
+    def _handle_host_timeline(self, args: dict[str, Any]) -> list[NormalizedEvent] | PrunedToolResult:
+        host = normalize_host(str(args.get("host", "")))
         center_ts = _opt_timestamp(args.get("center_ts"))
         if not host or center_ts is None:
             return []
         window = max(5.0, min(1800.0, float(args.get("window_seconds", 120.0))))
         user = str(args.get("user", "")).strip()
         et_prefix = str(args.get("event_type_prefix", "")).strip()
-        return self.store.query_host_timeline(
+        events = self.store.query_host_timeline(
             host,
             center_ts,
             window_seconds=window,
@@ -199,6 +260,34 @@ class ForensicToolRegistry:
             event_type_prefix=et_prefix,
             limit=50,
         )
+        if not events and user and ("\\" in user or "/" in user):
+            short_user = user.replace("\\", "/").rsplit("/", 1)[-1]
+            events = self.store.query_host_timeline(
+                host,
+                center_ts,
+                window_seconds=window,
+                user=short_user,
+                event_type_prefix=et_prefix,
+                limit=50,
+            )
+        if not events:
+            cnt, min_ts, max_ts = self.store.query_host_time_range(host)
+            span = (
+                f"{_fmt_ts(min_ts)}..{_fmt_ts(max_ts)}"
+                if (min_ts is not None and max_ts is not None)
+                else "none"
+            )
+            return PrunedToolResult(
+                text=(
+                    f"(no events in window on host={host} [total_host_events={cnt}, range={span}]; "
+                    "broaden window_seconds or omit user/event_type_prefix before treating absence as benign)"
+                ),
+                total_items=0,
+                kept_items=0,
+                observed_ids=[],
+                truncated=False,
+            )
+        return events
 
     def _handle_network_flow(self, args: dict[str, Any]) -> list[NormalizedEvent]:
         ip = str(args.get("ip", "")).strip()
@@ -215,12 +304,24 @@ class ForensicToolRegistry:
             limit=40,
         )
 
-    def _handle_search_events(self, args: dict[str, Any]) -> list[NormalizedEvent]:
+    def _handle_search_events(self, args: dict[str, Any]) -> list[NormalizedEvent] | PrunedToolResult:
         query = str(args.get("query", "")).strip()
-        host = str(args.get("host", "")).strip()
+        host = normalize_host(str(args.get("host", ""))) if args.get("host") else ""
         source_type = str(args.get("source_type", "")).strip()
         limit = max(5, min(60, int(args.get("limit", 30))))
-        return self.store.search_events(query, host=host, source_type=source_type, limit=limit)
+        events = self.store.search_events(query, host=host, source_type=source_type, limit=limit)
+        if not events and (host or source_type):
+            return PrunedToolResult(
+                text=(
+                    f"(no events matched query={query!r} with host={host!r} source_type={source_type!r}; "
+                    "retry with fewer filters or shorter token before assuming absent)"
+                ),
+                total_items=0,
+                kept_items=0,
+                observed_ids=[],
+                truncated=False,
+            )
+        return events
 
     def _handle_run_sql(self, args: dict[str, Any]) -> PrunedToolResult:
         query = str(args.get("query", "")).strip()
@@ -228,7 +329,7 @@ class ForensicToolRegistry:
         cols, rows, sql_truncated = self.store.run_readonly_sql(query, limit=limit)
         if not rows:
             return PrunedToolResult(
-                text="(no matching rows)",
+                text="(no matching rows; verify column names/time bounds before assuming absence)",
                 total_items=0,
                 kept_items=0,
                 observed_ids=[],
@@ -275,6 +376,13 @@ class ForensicToolRegistry:
             observed_ids=observed_ids,
             truncated=truncated,
         )
+
+
+def _fmt_ts(ts: float) -> str:
+    try:
+        return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return str(ts)
 
 
 def _opt_timestamp(val: Any) -> float | None:

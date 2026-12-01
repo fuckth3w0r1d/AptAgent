@@ -332,21 +332,62 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         ta_reserve = min(0.020, ctx.scenario_budget_cny * 0.15) if enable_ta_mapper else 0.0
 
         if enable_verifier and seen_dossier and harness.scenario_budget_remaining_cny > 0.0:
-            max_verifier_events = ver_role.max_events_in_prompt
-            prioritized_ids = list(
-                dict.fromkeys(list(draft_ids) + seed_chain_ids + dossier_ids)
-            )[:max_verifier_events]
+            top_chain_score = chains[0].score if chains else 0.0
+            rel_floor = max(0.85, top_chain_score - 0.12) if top_chain_score >= 0.85 else 0.78
+            draft_set = set(draft_ids)
+            relevant_chain_ids: list[str] = []
+            for chain in selected_chains:
+                if (
+                    chain.score >= rel_floor
+                    or len(chain.hosts) > 1
+                    or draft_set.intersection(chain.member_ids)
+                ):
+                    relevant_chain_ids.extend(chain.member_ids)
+
+            anchor_ids = list(dict.fromkeys(list(draft_ids) + relevant_chain_ids))
+            if not anchor_ids:
+                anchor_ids = list(seed_chain_ids)
+
+            max_verifier_blocks = min(ver_role.max_events_in_prompt, 50)
+            max_raw_verifier = max(max_verifier_blocks * 3, 150)
+            hit_reasons = hit_reasons_by_id or {}
+            if len(anchor_ids) < max_raw_verifier:
+                anchor_map = store.get_events_by_ids(anchor_ids)
+                anchor_hosts = {e.host for e in anchor_map.values() if e.host}
+                anchor_pids = {(e.host, e.pid) for e in anchor_map.values() if e.host and e.pid}
+                anchor_uids = {e.uid for e in anchor_map.values() if e.uid}
+                extra_candidates = [pid for pid in dossier_ids if pid not in anchor_map]
+                if extra_candidates:
+                    extra_map = store.get_events_by_ids(extra_candidates[:160])
+                    for pid in extra_candidates:
+                        evt = extra_map.get(pid)
+                        if evt is None:
+                            continue
+                        if (
+                            (evt.host, evt.pid) in anchor_pids
+                            or (evt.uid and evt.uid in anchor_uids)
+                            or (evt.source_type.startswith("zeek_") and evt.physical_id in hit_reasons)
+                            or (evt.host in anchor_hosts and evt.physical_id in hit_reasons)
+                        ):
+                            anchor_ids.append(pid)
+                            if len(anchor_ids) >= max_raw_verifier:
+                                break
+
+            prioritized_ids = list(dict.fromkeys(anchor_ids))[:max_raw_verifier]
             dossier_map = store.get_events_by_ids(prioritized_ids)
             dossier_events = [dossier_map[pid] for pid in prioritized_ids if pid in dossier_map]
             if dossier_events:
+                baseline_by_id = store.compute_events_baseline(dossier_events)
                 v_messages, block_id_map = build_strong_verifier_messages(
                     scenario_name=ctx.scenario_name,
                     dossier_events=dossier_events,
                     draft_ids=draft_ids,
                     draft_tactics=draft_tactics,
                     storyline_summary=storyline_summary,
-                    max_events=max_verifier_events,
+                    max_events=max_verifier_blocks,
+                    max_blocks=max_verifier_blocks,
                     hit_reasons_by_id=hit_reasons_by_id,
+                    baseline_by_id=baseline_by_id,
                 )
                 ver_budget = max(
                     harness.scenario_budget_remaining_cny - ta_reserve,
@@ -534,14 +575,22 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
 def _select_diverse_chains(chains: list[AttackChain], *, limit: int = 6) -> list[AttackChain]:
     if len(chains) <= limit:
         return chains
+    selected: list[AttackChain] = []
+    seen_ids: set[str] = set()
+    for chain in chains:
+        if len(chain.hosts) > 1 and len(selected) < limit:
+            selected.append(chain)
+            seen_ids.add(chain.chain_id)
+
     by_host: dict[str, list[AttackChain]] = defaultdict(list)
     host_order: list[str] = []
     for chain in chains:
+        if chain.chain_id in seen_ids:
+            continue
         if chain.host not in by_host:
             host_order.append(chain.host)
         by_host[chain.host].append(chain)
 
-    selected: list[AttackChain] = []
     depth = 0
     while len(selected) < limit:
         added = False

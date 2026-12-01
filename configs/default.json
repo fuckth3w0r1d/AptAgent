@@ -17,6 +17,8 @@
     "expand_process_tree": true,
     "expand_file_consumers": true,
     "expand_preceding_login": true,
+    "expand_cross_host": true,
+    "expand_implicit_bridges": true,
     "tree_expansion_min_score": 0.80,
     "max_tree_events_per_seed": 40
   },

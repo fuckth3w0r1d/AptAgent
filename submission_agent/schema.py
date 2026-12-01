@@ -167,8 +167,6 @@ class CandidateHit:
 
 @dataclass(slots=True)
 class AttackChain:
-    """Cluster of correlated suspicious events representing a candidate attack chain."""
-
     chain_id: str
     host: str
     start_ts: float | None
@@ -178,6 +176,7 @@ class AttackChain:
     member_ids: list[str] = field(default_factory=list)
     tactic_candidates: dict[str, list[tuple[str, float]]] = field(default_factory=dict)
     reasons: list[str] = field(default_factory=list)
+    hosts: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
