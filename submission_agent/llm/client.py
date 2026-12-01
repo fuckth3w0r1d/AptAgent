@@ -1,0 +1,188 @@
+"""Zero-dependency OpenAI-compatible HTTP client with reasoning_effort & budget control."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any
+
+from submission_agent.llm.budget import BudgetTracker
+from submission_agent.llm.catalog import estimate_cost_cny, safe_reasoning_effort
+from submission_agent.utils.logging_utils import get_logger
+
+logger = get_logger("aptagent.llm")
+
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
+
+
+@dataclass(slots=True)
+class LLMResponse:
+    content: str
+    model: str
+    reasoning_effort: str
+    prompt_tokens: int
+    completion_tokens: int
+    cost_cny: float
+    raw_json: dict[str, Any] | None = None
+
+
+class OpenAICompatClient:
+    """Minimal stdlib OpenAI-compatible ``/chat/completions`` client.
+
+    Always passes ``reasoning_effort`` as a top-level request field (never
+    ``thinking``) and automatically tracks token spend in ``BudgetTracker``.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        budget: BudgetTracker,
+        timeout_seconds: float = 60.0,
+        max_retries: int = 2,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self.budget = budget
+        self.timeout_seconds = float(timeout_seconds)
+        self.max_retries = max(0, int(max_retries))
+
+    def _endpoint(self) -> str:
+        if self.base_url.endswith("/chat/completions"):
+            return self.base_url
+        return f"{self.base_url}/chat/completions"
+
+    def chat_completion(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        reasoning_effort: str = "low",
+        max_tokens: int = 1200,
+        temperature: float = 0.0,
+        scenario_budget_remaining_cny: float | None = None,
+    ) -> LLMResponse | None:
+        """Send one chat completion request if budget/time allows; returns None on skip/failure."""
+        safe_effort = safe_reasoning_effort(model, reasoning_effort)
+
+        # Conservative pre-flight cost estimate (~1 token per 3 chars + max_tokens output)
+        approx_in_tokens = max(100, sum(len(m.get("content", "")) for m in messages) // 3)
+        est_cost = estimate_cost_cny(model, approx_in_tokens, max_tokens)
+        if not self.budget.can_spend(est_cost):
+            logger.warning(
+                "Skipping LLM call: global budget/time exhausted (spent=%.4f CNY, rem_s=%.1f)",
+                self.budget.spent_cny,
+                self.budget.remaining_seconds,
+            )
+            return None
+        if scenario_budget_remaining_cny is not None and est_cost > scenario_budget_remaining_cny:
+            logger.warning(
+                "Skipping LLM call: estimated cost %.4f CNY exceeds scenario budget %.4f CNY",
+                est_cost,
+                scenario_budget_remaining_cny,
+            )
+            return None
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "reasoning_effort": safe_effort,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._api_key}",
+        }
+
+        last_err: str = ""
+        for attempt in range(self.max_retries + 1):
+            req_timeout = min(self.timeout_seconds, max(5.0, self.budget.remaining_seconds - 5.0))
+            if req_timeout <= 5.0:
+                logger.warning("Skipping LLM call: insufficient remaining container time.")
+                return None
+
+            request = urllib.request.Request(
+                self._endpoint(),
+                data=body_bytes,
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=req_timeout) as resp:
+                    raw_text = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw_text)
+                choices = data.get("choices") or []
+                content = ""
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    content = str(msg.get("content") or "")
+                usage = data.get("usage") or {}
+                prompt_tokens = int(usage.get("prompt_tokens") or approx_in_tokens)
+                completion_tokens = int(usage.get("completion_tokens") or (len(content) // 3))
+                cost_cny = self.budget.record_usage(model, prompt_tokens, completion_tokens)
+                return LLMResponse(
+                    content=content,
+                    model=model,
+                    reasoning_effort=safe_effort,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_cny=cost_cny,
+                    raw_json=extract_json_object(content),
+                )
+            except urllib.error.HTTPError as err:
+                status = err.code
+                last_err = f"HTTP {status}"
+                # Do not retry permanent 4xx errors other than 429
+                if 400 <= status < 500 and status != 429:
+                    logger.warning("LLM request failed with non-retryable %s (model=%s)", last_err, model)
+                    return None
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as err:
+                last_err = f"{type(err).__name__}: {err}"
+
+            if attempt < self.max_retries:
+                backoff = min(8.0, 1.5 * (2**attempt))
+                logger.info("Retrying LLM call (%d/%d) after %s", attempt + 1, self.max_retries, last_err)
+                time.sleep(backoff)
+
+        logger.warning("LLM call failed after retries (model=%s, err=%s)", model, last_err)
+        return None
+
+
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    """Best-effort extraction of a JSON object from raw LLM output."""
+    if not text:
+        return None
+    stripped = text.strip()
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    block_match = _JSON_BLOCK_RE.search(stripped)
+    if block_match:
+        try:
+            parsed = json.loads(block_match.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(stripped[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return None

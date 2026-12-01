@@ -1,0 +1,157 @@
+"""Tests for multi-source log parsers and file-grouped index loader."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from submission_agent.parsers import iter_normalized_events, load_events_by_ids
+from submission_agent.parsers.index_loader import resolve_data_path
+
+
+class TestParsers(unittest.TestCase):
+    def test_grouped_loading_all_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            host_dir = data_dir / "WKS-01.example.local"
+            net_dir = data_dir / "SENSOR-NET-01"
+            bh_dir = data_dir / "LNX-01.example.local" / "bash_history"
+            host_dir.mkdir(parents=True)
+            net_dir.mkdir(parents=True)
+            bh_dir.mkdir(parents=True)
+
+            # 1. eCAR JSONL
+            (host_dir / "ecar.json").write_text(
+                json.dumps(
+                    {
+                        "timestamp_ms": 1703862000045,
+                        "hostname": "WKS-01",
+                        "object": "PROCESS",
+                        "action": "CREATE",
+                        "pid": 1234,
+                        "ppid": 100,
+                        "principal": "alice",
+                        "properties": {
+                            "command_line": "powershell.exe -enc SQBFAFgA",
+                            "image_path": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                            "parent_image_path": "C:\\Windows\\System32\\cmd.exe",
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 2. Sysmon XML (two events)
+            (host_dir / "windows_event_sysmon.xml").write_text(
+                """<Events>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <EventID>1</EventID>
+    <TimeCreated SystemTime="2023-12-29T15:00:00.1234567Z"/>
+    <Computer>WKS-01.example.local</Computer>
+  </System>
+  <EventData>
+    <Data Name="ProcessId">1234</Data>
+    <Data Name="ParentProcessId">100</Data>
+    <Data Name="Image">C:\\Windows\\System32\\powershell.exe</Data>
+    <Data Name="CommandLine">powershell.exe -enc SQBFAFgA &amp;&amp; whoami</Data>
+    <Data Name="User">EXAMPLE\\alice</Data>
+  </EventData>
+</Event>
+</Events>""",
+                encoding="utf-8",
+            )
+
+            # 3. Zeek DNS JSONL
+            (net_dir / "dns.json").write_text(
+                json.dumps(
+                    {
+                        "ts": 1703862001.5,
+                        "uid": "C1234567890",
+                        "id.orig_h": "10.0.0.10",
+                        "id.orig_p": 55555,
+                        "id.resp_h": "10.0.0.2",
+                        "id.resp_p": 53,
+                        "query": "c2.evil.test",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 4. Syslog RFC5424
+            (data_dir / "LNX-01.example.local" / "syslog.log").write_text(
+                "<78>1 2023-12-29T15:00:02.000000Z LNX-01 sudo 555 - - alice : COMMAND=/bin/sh\n",
+                encoding="utf-8",
+            )
+
+            # 5. Web access log
+            (host_dir / "web_access.log").write_text(
+                '10.1.2.3 - - [29/Dec/2023:15:00:03 +0000] "POST /shell.php HTTP/1.1" 200 512 "-" "curl/8.0"\n',
+                encoding="utf-8",
+            )
+
+            # 6. Multi-line bash history
+            (bh_dir / "alice.bash_history").write_text(
+                "#1703862010\necho line1 \\\nline2\n#1703862020\nuname -a\n",
+                encoding="utf-8",
+            )
+
+            index = {
+                "pr-ecar": {"filepath": "data/WKS-01.example.local/ecar.json", "linenumber": 1},
+                "pr-sysmon": {"filepath": "data/WKS-01.example.local/windows_event_sysmon.xml", "linenumber": 1},
+                "pr-dns": {"filepath": "data/SENSOR-NET-01/dns.json", "linenumber": 1},
+                "pr-syslog": {"filepath": "data/LNX-01.example.local/syslog.log", "linenumber": 1},
+                "pr-web": {"filepath": "data/WKS-01.example.local/web_access.log", "linenumber": 1},
+                "pr-bash-1": {"filepath": "data/LNX-01.example.local/bash_history/alice.bash_history", "linenumber": 1},
+                "pr-bash-2": {"filepath": "data/LNX-01.example.local/bash_history/alice.bash_history", "linenumber": 2},
+            }
+            index_path = root / "Label_Index.json"
+            index_path.write_text(json.dumps(index), encoding="utf-8")
+
+            events = {e.physical_id: e for e in iter_normalized_events(index_path, data_dir)}
+            self.assertEqual(len(events), 7)
+
+            self.assertEqual(events["pr-ecar"].source_type, "ecar")
+            self.assertEqual(events["pr-ecar"].host, "wks-01")
+            self.assertEqual(events["pr-ecar"].pid, "1234")
+            self.assertAlmostEqual(events["pr-ecar"].timestamp or 0, 1703862000.045, places=2)
+
+            self.assertEqual(events["pr-sysmon"].source_type, "sysmon")
+            self.assertEqual(events["pr-sysmon"].event_type, "Sysmon:1")
+            self.assertIn("&& whoami", events["pr-sysmon"].command_line)
+
+            self.assertEqual(events["pr-dns"].source_type, "zeek_dns")
+            self.assertEqual(events["pr-dns"].domain, "c2.evil.test")
+            self.assertEqual(events["pr-dns"].uid, "C1234567890")
+
+            self.assertEqual(events["pr-syslog"].source_type, "syslog")
+            self.assertEqual(events["pr-syslog"].pid, "555")
+
+            self.assertEqual(events["pr-web"].source_type, "web_access")
+            self.assertEqual(events["pr-web"].url, "/shell.php")
+            self.assertEqual(events["pr-web"].src_ip, "10.1.2.3")
+
+            self.assertEqual(events["pr-bash-1"].source_type, "bash_history")
+            self.assertEqual(events["pr-bash-1"].user, "alice")
+            self.assertIn("line2", events["pr-bash-1"].command_line)
+            self.assertEqual(events["pr-bash-2"].command_line, "uname -a")
+
+            # Targeted subset hydration
+            subset = load_events_by_ids(index_path, data_dir, {"pr-dns", "pr-bash-2"})
+            self.assertEqual(set(subset.keys()), {"pr-dns", "pr-bash-2"})
+
+    def test_rejects_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+            with self.assertRaises(ValueError):
+                resolve_data_path("data/../../etc/passwd", data_dir)
+
+
+if __name__ == "__main__":
+    unittest.main()

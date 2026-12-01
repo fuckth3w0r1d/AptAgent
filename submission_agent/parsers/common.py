@@ -1,0 +1,83 @@
+"""Common normalization helpers for timestamps, hostnames, and filepaths."""
+
+from __future__ import annotations
+
+import html
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+
+_ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$")
+_CLF_TIME_FMT = "%d/%b/%Y:%H:%M:%S %z"
+
+
+def normalize_host(raw_host: str | None, fallback_filepath: str = "") -> str:
+    """Normalize host name to lowercase short host (stripping domain suffix)."""
+    candidate = (raw_host or "").strip()
+    if not candidate and fallback_filepath:
+        parts = Path(fallback_filepath).parts
+        if len(parts) >= 2 and parts[0] == "data":
+            candidate = parts[1]
+        elif parts:
+            candidate = parts[0]
+    candidate = candidate.strip().lower()
+    if "." in candidate and not candidate.replace(".", "").isdigit():
+        candidate = candidate.split(".", 1)[0]
+    return candidate
+
+
+def parse_iso_timestamp(value: str | None) -> float | None:
+    """Parse ISO-8601/RFC3339 timestamps including 7-digit Windows FILETIME fractions."""
+    if not value:
+        return None
+    text = value.strip()
+    match = _ISO_FRAC_RE.match(text)
+    if not match:
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    base, frac, tz = match.groups()
+    base = base.replace(" ", "T")
+    if frac:
+        # Python accepts up to 6 microsecond digits
+        frac = frac[:6].ljust(6, "0")
+        base = f"{base}.{frac}"
+    if not tz or tz == "Z":
+        iso = f"{base}+00:00"
+    elif len(tz) == 5 and ":" not in tz:
+        iso = f"{base}{tz[:3]}:{tz[3:]}"
+    else:
+        iso = f"{base}{tz}"
+    try:
+        return datetime.fromisoformat(iso).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_clf_timestamp(value: str | None) -> float | None:
+    """Parse Apache/Nginx Common Log Format timestamp like ``29/Dec/2023:15:12:53 +0000``."""
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value.strip(), _CLF_TIME_FMT).timestamp()
+    except ValueError:
+        return None
+
+
+def unescape_xml_text(value: str) -> str:
+    if "&" in value:
+        return html.unescape(value)
+    return value
+
+
+def clean_str(value: object) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text in {"-", "N/A", "null", "None"}:
+        return ""
+    return text

@@ -1,0 +1,170 @@
+"""Memory-efficient, file-grouped loader for ``Label_Index.json`` and raw log files.
+
+Reading grouped by ``filepath`` opens and releases one log file at a time instead
+of retaining all 200k-400k raw lines across 35-40 files simultaneously in memory.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from submission_agent.schema import IndexedRef
+
+BASH_TIMESTAMP_RE = re.compile(r"^#\d+$")
+XML_EVENT_RE = re.compile(r"<Event\b.*?</Event>", flags=re.DOTALL)
+
+
+def load_index_entries(index_path: Path) -> list[IndexedRef]:
+    """Load ``Label_Index.json`` into validated ``IndexedRef`` objects."""
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{index_path} 不是以 physical_record_id 为键的 JSON 对象")
+    refs: list[IndexedRef] = []
+    for physical_id, entry in data.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"{index_path} 存在非对象的索引值: {physical_id!r}")
+        filepath = entry.get("filepath")
+        linenumber = entry.get("linenumber")
+        if not isinstance(filepath, str) or not filepath.strip():
+            raise ValueError(f"索引 {physical_id!r} 缺少有效 filepath")
+        if isinstance(linenumber, bool) or not isinstance(linenumber, int) or linenumber < 1:
+            raise ValueError(f"索引 {physical_id!r} 的 linenumber 无效: {linenumber!r}")
+        refs.append(IndexedRef(physical_id=physical_id, filepath=filepath, linenumber=linenumber))
+    return refs
+
+
+def load_valid_id_set(index_path: Path) -> set[str]:
+    """Return the set of all valid ``physical_record_id`` keys in ``Label_Index.json``."""
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{index_path} 不是 JSON 对象")
+    return set(data.keys())
+
+
+def resolve_data_path(raw_filepath: str, data_dir: Path) -> Path:
+    """Safely resolve a ``data/...`` relative filepath under ``data_dir``."""
+    relative = Path(raw_filepath)
+    if relative.parts and relative.parts[0] == "data":
+        relative = Path(*relative.parts[1:])
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"索引包含不安全的数据路径: {raw_filepath!r}")
+    root_resolved = data_dir.resolve()
+    candidate = (data_dir / relative).resolve()
+    if root_resolved != candidate and root_resolved not in candidate.parents:
+        raise ValueError(f"数据路径越过数据目录: {raw_filepath!r}")
+    return candidate
+
+
+def parse_bash_history_file(path: Path) -> list[dict[str, Any]]:
+    """Parse ``.bash_history`` per official rule: ``#<unix_ts>`` starts each record."""
+    records: list[dict[str, Any]] = []
+    timestamp: int | None = None
+    command_lines: list[str] = []
+    pending: list[str] = []
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            text = raw_line.rstrip("\r\n")
+            if BASH_TIMESTAMP_RE.fullmatch(text):
+                if timestamp is not None:
+                    records.append({"timestamp": timestamp, "command_lines": command_lines})
+                timestamp = int(text[1:])
+                command_lines = []
+            elif timestamp is None:
+                pending.append(text)
+            else:
+                command_lines.append(text)
+    if timestamp is not None:
+        records.append({"timestamp": timestamp, "command_lines": command_lines})
+    if not records:
+        records = [
+            {"timestamp": None, "command_lines": [line]}
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+    elif pending:
+        records[0]["command_lines"] = pending + records[0]["command_lines"]
+    return records
+
+
+def iter_raw_records_grouped(
+    index_path: Path,
+    data_dir: Path,
+    *,
+    only_ids: set[str] | None = None,
+) -> Iterator[tuple[IndexedRef, dict[str, Any]]]:
+    """Stream ``(IndexedRef, raw_record_dict)`` grouped by file to keep peak RAM low.
+
+    When ``only_ids`` is given, only files containing at least one requested ID
+    are opened and only those records are yielded.
+    """
+    refs = load_index_entries(index_path)
+    grouped: dict[str, list[IndexedRef]] = defaultdict(list)
+    for ref in refs:
+        if only_ids is not None and ref.physical_id not in only_ids:
+            continue
+        grouped[ref.filepath].append(ref)
+
+    for raw_filepath in sorted(grouped):
+        file_refs = grouped[raw_filepath]
+        data_path = resolve_data_path(raw_filepath, data_dir)
+        suffix = data_path.suffix.lower()
+
+        if suffix == ".xml":
+            text = data_path.read_text(encoding="utf-8", errors="replace")
+            blocks = XML_EVENT_RE.findall(text)
+            del text
+            for ref in file_refs:
+                if ref.linenumber > len(blocks):
+                    raise ValueError(f"{data_path} 第 {ref.linenumber} 个 Event 超出范围")
+                yield ref, {"raw_text": blocks[ref.linenumber - 1]}
+            del blocks
+
+        elif suffix == ".bash_history":
+            records = parse_bash_history_file(data_path)
+            for ref in file_refs:
+                if ref.linenumber > len(records):
+                    raise ValueError(f"{data_path} 第 {ref.linenumber} 条记录超出范围")
+                rec = records[ref.linenumber - 1]
+                yield ref, {
+                    "raw_text": "\n".join(rec["command_lines"]),
+                    "timestamp": rec["timestamp"],
+                }
+            del records
+
+        else:
+            # Stream JSONL and single-line text logs without holding entire file in RAM
+            by_line: dict[int, list[IndexedRef]] = defaultdict(list)
+            max_line = 0
+            for ref in file_refs:
+                by_line[ref.linenumber].append(ref)
+                if ref.linenumber > max_line:
+                    max_line = ref.linenumber
+
+            matched_lines = 0
+            with data_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for idx, raw_line in enumerate(handle, start=1):
+                    targets = by_line.get(idx)
+                    if targets is None:
+                        if idx >= max_line:
+                            break
+                        continue
+                    matched_lines += 1
+                    if suffix == ".json":
+                        parsed = json.loads(raw_line) if raw_line.strip() else {"raw_text": raw_line}
+                        if not isinstance(parsed, dict):
+                            parsed = {"raw_text": raw_line.rstrip("\r\n")}
+                    else:
+                        parsed = {"raw_text": raw_line.rstrip("\r\n")}
+                    for ref in targets:
+                        yield ref, parsed
+                    if idx >= max_line:
+                        break
+
+            if matched_lines < len(by_line):
+                missing = sorted(set(by_line) - set(range(1, max_line + 1)))
+                raise ValueError(f"{data_path} 存在越界行号（max_line={max_line}, missing={missing[:3]}）")

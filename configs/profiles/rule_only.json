@@ -1,0 +1,7 @@
+{
+  "profile_name": "rule_only",
+  "analyzer": "investigative",
+  "enable_llm": false,
+  "max_budget_cny": 0.0,
+  "per_scenario_budget_cny": 0.0
+}

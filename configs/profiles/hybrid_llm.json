@@ -1,0 +1,20 @@
+{
+  "profile_name": "hybrid_llm",
+  "analyzer": "hybrid",
+  "enable_llm": true,
+  "detectors": {
+    "min_hit_score": 0.55,
+    "max_candidates_per_scenario": 500
+  },
+  "correlator": {
+    "time_window_seconds": 180.0,
+    "cross_source_window_seconds": 5.0,
+    "expand_cross_source_exact_pid": true,
+    "max_expanded_records_per_seed": 8
+  },
+  "output": {
+    "min_physical_id_confidence": 0.72,
+    "min_ta_confidence": 0.72,
+    "max_physical_ids": 120
+  }
+}

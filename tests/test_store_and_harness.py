@@ -1,0 +1,425 @@
+"""Tests for P0 ForensicStore, P1 Harness (Tools/Pruner/Trace), and P2 Tiered Investigative Agent."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from scoring.score_predictions_v2 import evaluate_files
+from submission_agent.config import PipelineConfig, RuntimeEnv
+from submission_agent.harness import (
+    AgentHarness,
+    ForensicToolRegistry,
+    LLMCallRequest,
+    ToolResultPruner,
+    TraceRecorder,
+)
+from submission_agent.llm.budget import BudgetTracker
+from submission_agent.llm.client import LLMResponse
+from submission_agent.runner import run_scenarios
+from submission_agent.schema import NormalizedEvent
+from submission_agent.store import ForensicStore
+
+
+class _FakeLLMClient:
+    """Deterministic fake OpenAI-compatible client for multi-step harness tests."""
+
+    def __init__(self, responses: list[dict[str, Any] | None]) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def chat_completion(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        reasoning_effort: str = "low",
+        max_tokens: int = 1200,
+        temperature: float = 0.0,
+        scenario_budget_remaining_cny: float | None = None,
+    ) -> LLMResponse | None:
+        self.calls.append(
+            {
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+                "message_count": len(messages),
+            }
+        )
+        if not self.responses:
+            return None
+        nxt = self.responses.pop(0)
+        if nxt is None:
+            return None
+        content = json.dumps(nxt, ensure_ascii=False)
+        return LLMResponse(
+            content=content,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            prompt_tokens=600,
+            completion_tokens=150,
+            cost_cny=0.002,
+            raw_json=nxt,
+        )
+
+
+class TestStoreAndHarness(unittest.TestCase):
+    def test_forensic_store_build_cache_and_queries(self) -> None:
+        events = [
+            NormalizedEvent(
+                physical_id="pr-login",
+                filepath="data/WKS-01/ecar.json",
+                linenumber=1,
+                source_type="ecar",
+                timestamp=1000.0,
+                host="wks-01",
+                event_type="eCAR:USER_SESSION:LOGIN",
+                user="alice",
+            ),
+            NormalizedEvent(
+                physical_id="pr-proc-root",
+                filepath="data/WKS-01/ecar.json",
+                linenumber=2,
+                source_type="ecar",
+                timestamp=1020.0,
+                host="wks-01",
+                event_type="eCAR:PROCESS:CREATE",
+                user="alice",
+                pid="5000",
+                ppid="900",
+                image_path="C:\\Users\\alice\\Downloads\\dropper.exe",
+                parent_image="C:\\Windows\\explorer.exe",
+            ),
+            NormalizedEvent(
+                physical_id="pr-proc-child",
+                filepath="data/WKS-01/ecar.json",
+                linenumber=3,
+                source_type="ecar",
+                timestamp=1025.0,
+                host="wks-01",
+                event_type="eCAR:PROCESS:CREATE",
+                user="alice",
+                pid="5010",
+                ppid="5000",
+                image_path="C:\\Windows\\System32\\cmd.exe",
+                parent_image="C:\\Users\\alice\\Downloads\\dropper.exe",
+            ),
+            NormalizedEvent(
+                physical_id="pr-flow-host",
+                filepath="data/WKS-01/ecar.json",
+                linenumber=4,
+                source_type="ecar",
+                timestamp=1030.0,
+                host="wks-01",
+                event_type="eCAR:FLOW:CONNECT",
+                user="alice",
+                pid="5010",
+                image_path="C:\\Windows\\System32\\cmd.exe",
+                src_ip="10.0.0.10",
+                src_port="54321",
+                dst_ip="198.51.100.7",
+                dst_port="443",
+            ),
+            NormalizedEvent(
+                physical_id="pr-zeek-conn",
+                filepath="data/SENSOR/conn.json",
+                linenumber=1,
+                source_type="zeek_conn",
+                timestamp=1030.5,
+                host="sensor",
+                event_type="zeek:conn",
+                src_ip="10.0.0.10",
+                src_port="54321",
+                dst_ip="198.51.100.7",
+                dst_port="443",
+                uid="CzeekUid1234",
+            ),
+            NormalizedEvent(
+                physical_id="pr-zeek-ssl",
+                filepath="data/SENSOR/ssl.json",
+                linenumber=1,
+                source_type="zeek_ssl",
+                timestamp=1031.0,
+                host="sensor",
+                event_type="zeek:ssl",
+                src_ip="10.0.0.10",
+                src_port="54321",
+                dst_ip="198.51.100.7",
+                dst_port="443",
+                uid="CzeekUid1234",
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "s1.sqlite"
+            store, cached = ForensicStore.open_or_build(
+                scenario_name="s1",
+                events_factory=lambda: iter(events),
+                cache_path=cache_file,
+            )
+            self.assertFalse(cached)
+            try:
+                tree = store.query_process_tree("wks-01", "5000", anchor_ts=1020.0)
+                tree_ids = {e.physical_id for e in tree}
+                self.assertEqual(tree_ids, {"pr-proc-root", "pr-proc-child", "pr-flow-host"})
+
+                sibs = store.query_cross_source_siblings(events[3], window_seconds=5.0)
+                sib_ids = {e.physical_id for e in sibs}
+                self.assertIn("pr-zeek-conn", sib_ids)
+                self.assertIn("pr-zeek-ssl", sib_ids)
+
+                overview = store.get_scenario_overview()
+                self.assertEqual(overview["total_events"], 6)
+                self.assertTrue(
+                    any(d["dst_ip"] == "198.51.100.7" for d in overview["rare_external_destinations"])
+                )
+            finally:
+                store.close()
+
+            # Second open hits cache without re-running events_factory
+            replayed: list[str] = []
+            store2, cached2 = ForensicStore.open_or_build(
+                scenario_name="s1",
+                events_factory=lambda: (_ for _ in ()).throw(AssertionError("should not rebuild")),
+                cache_path=cache_file,
+                on_event=lambda evt: replayed.append(evt.physical_id),
+            )
+            self.assertTrue(cached2)
+            self.assertEqual(len(replayed), 6)
+            store2.close()
+
+    def test_tool_result_pruner_head_tail_and_dedup(self) -> None:
+        events = [
+            NormalizedEvent(
+                physical_id=f"pr-{i:03d}",
+                filepath="data/H1/ecar.json",
+                linenumber=i + 1,
+                source_type="ecar",
+                timestamp=float(1000 + i),
+                host="h1",
+                event_type="eCAR:PROCESS:CREATE",
+                command_line=f"cmd --step {i}",
+            )
+            for i in range(20)
+        ]
+        # Duplicate first item
+        events.append(events[0])
+
+        pruner = ToolResultPruner(max_rows=6, max_line_chars=120, max_total_chars=4000)
+        res = pruner.prune_events(events)
+        self.assertTrue(res.truncated)
+        self.assertEqual(res.total_items, 20)
+        self.assertEqual(res.kept_items, 6)
+        self.assertIn("pr-000", res.observed_ids)
+        self.assertIn("pr-019", res.observed_ids)
+        self.assertIn("intermediate events omitted", res.text)
+
+    def test_waterfall_fallback_and_budget_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, _ = ForensicStore.open_or_build(
+                scenario_name="s_mw",
+                events_factory=lambda: iter([]),
+            )
+            trace_path = Path(tmp) / "trace.jsonl"
+            fake_llm = _FakeLLMClient(
+                [
+                    None,  # First preferred model fails -> middleware falls back to second
+                    {"action": "conclude", "confirmed_physical_ids": [], "ta_physical_ids": {}},
+                ]
+            )
+            budget = BudgetTracker(max_budget_cny=1.0, total_time_limit_seconds=600.0)
+            with TraceRecorder(trace_path, scenario_name="s_mw") as trace:
+                harness = AgentHarness(
+                    llm_client=fake_llm,  # type: ignore[arg-type]
+                    tools=ForensicToolRegistry(store),
+                    budget=budget,
+                    trace=trace,
+                    scenario_budget_cny=0.20,
+                )
+                resp = harness.call_llm(
+                    LLMCallRequest(
+                        role="fast",
+                        messages=[{"role": "user", "content": "check"}],
+                        preferred_models=["hy4-flash", "glm-5.3-flash"],
+                        available_models=["hy4-flash", "glm-5.3-flash"],
+                        reasoning_effort="none",
+                        step=1,
+                    )
+                )
+                self.assertIsNotNone(resp)
+                assert resp is not None
+                self.assertEqual(resp.model, "glm-5.3-flash")
+                # glm-5.3-flash rejects "none" -> safely coerced to "low"
+                self.assertEqual(resp.reasoning_effort, "low")
+                self.assertEqual(len(fake_llm.calls), 2)
+
+            store.close()
+            trace_lines = trace_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(trace_lines), 1)
+            self.assertEqual(json.loads(trace_lines[0])["event"], "llm/call")
+
+    def test_config_patch_overlays(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "patch1.json"
+            p2 = Path(tmp) / "patch2.json"
+            p1.write_text(json.dumps({"harness": {"max_investigation_steps": 6}}), encoding="utf-8")
+            p2.write_text(json.dumps({"output": {"max_physical_ids": 55}}), encoding="utf-8")
+            cfg = PipelineConfig.load(profile="rule_only", patch_paths=[p1, p2])
+            self.assertFalse(cfg.enable_llm)
+            self.assertEqual(cfg.harness["max_investigation_steps"], 6)
+            self.assertEqual(cfg.output["max_physical_ids"], 55)
+
+    def test_tiered_investigative_pipeline_with_mock_llm_and_scorer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data_root"
+            answer_root = root / "answer_root"
+            cache_dir = root / "cache"
+            trace_dir = root / "traces"
+
+            s1 = data_root / "s_tier"
+            host_dir = s1 / "data" / "WKS-01.example.local"
+            host_dir.mkdir(parents=True)
+
+            (host_dir / "ecar.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp_ms": 1703862000000,
+                                "hostname": "WKS-01",
+                                "object": "USER_SESSION",
+                                "action": "LOGIN",
+                                "pid": 100,
+                                "principal": "alice",
+                                "properties": {},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp_ms": 1703862020000,
+                                "hostname": "WKS-01",
+                                "object": "PROCESS",
+                                "action": "CREATE",
+                                "pid": 7777,
+                                "ppid": 500,
+                                "principal": "alice",
+                                "properties": {
+                                    "image_path": "C:\\Users\\alice\\Downloads\\invoice\\invoice.exe",
+                                    "parent_image_path": "C:\\Windows\\explorer.exe",
+                                    "command_line": "C:\\Users\\alice\\Downloads\\invoice\\invoice.exe",
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp_ms": 1703862030000,
+                                "hostname": "WKS-01",
+                                "object": "PROCESS",
+                                "action": "CREATE",
+                                "pid": 7788,
+                                "ppid": 7777,
+                                "principal": "alice",
+                                "properties": {
+                                    "image_path": "C:\\Windows\\System32\\cmd.exe",
+                                    "parent_image_path": "C:\\Users\\alice\\Downloads\\invoice\\invoice.exe",
+                                    "command_line": "cmd.exe /c whoami",
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (s1 / "Label_Index.json").write_text(
+                json.dumps(
+                    {
+                        "pr-login": {"filepath": "data/WKS-01.example.local/ecar.json", "linenumber": 1},
+                        "pr-dropper": {"filepath": "data/WKS-01.example.local/ecar.json", "linenumber": 2},
+                        "pr-cmd": {"filepath": "data/WKS-01.example.local/ecar.json", "linenumber": 3},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            gold_path = s1 / "Label.json"
+            gold_path.write_text(
+                json.dumps(
+                    {
+                        "ta_physical_ids": {"TA0002": ["pr-dropper", "pr-cmd"]},
+                        "physical_id_set": ["pr-login", "pr-dropper", "pr-cmd"],
+                        "storyline_attack_steps": {
+                            "S1": ["pr-login"],
+                            "S2": ["pr-dropper"],
+                            "S3": ["pr-cmd"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Fast investigator: step 1 calls query_process_tree, step 2 concludes
+            # Strong verifier: audits and outputs clean confirmed IDs + TA Top-3
+            fake_client = _FakeLLMClient(
+                [
+                    {
+                        "action": "tool_call",
+                        "rationale": "expand dropper tree",
+                        "calls": [{"name": "query_process_tree", "args": {"host": "wks-01", "pid": "7777"}}],
+                    },
+                    {
+                        "action": "conclude",
+                        "storyline_summary": "alice logged in, ran invoice.exe from Downloads, spawned cmd.exe",
+                        "confirmed_physical_ids": ["pr-login", "pr-dropper", "pr-cmd"],
+                        "ta_physical_ids": {"TA0002": ["pr-dropper", "pr-cmd"]},
+                    },
+                    {
+                        "confirmed_physical_ids": ["pr-login", "pr-dropper", "pr-cmd"],
+                        "ta_physical_ids": {"TA0002": ["pr-dropper", "pr-cmd"]},
+                        "brief_reasoning": "Verified multi-step Downloads execution chain.",
+                    },
+                ]
+            )
+
+            cfg = PipelineConfig.load(profile="default")
+            env = RuntimeEnv(
+                answer_path=str(answer_root),
+                data_path=str(data_root),
+                openai_base_url="http://localhost:9999/v1",
+                openai_api_key="dummy-key",
+                openai_models=["hy4-flash", "deepseek-v4.1-flash"],
+            )
+
+            with unittest.mock.patch(
+                "submission_agent.runner.OpenAICompatClient", return_value=fake_client
+            ):
+                code, meta = run_scenarios(
+                    data_root=data_root,
+                    answer_root=answer_root,
+                    config=cfg,
+                    runtime_env=env,
+                    cache_dir=cache_dir,
+                    trace_dir=trace_dir,
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(meta["s_tier"]["llm_steps"], 2)
+            self.assertTrue(meta["s_tier"]["verifier_used"])
+            # Fast investigator used hy4-flash, strong verifier used deepseek-v4.1-flash
+            self.assertEqual(fake_client.calls[0]["model"], "hy4-flash")
+            self.assertEqual(fake_client.calls[2]["model"], "deepseek-v4.1-flash")
+
+            # Strict ANSWER_PATH purity check
+            self.assertEqual(sorted(p.name for p in answer_root.iterdir()), ["done.txt", "s_tier"])
+            self.assertTrue((trace_dir / "s_tier" / "trace.jsonl").is_file())
+            self.assertTrue((cache_dir / "s_tier.sqlite").is_file())
+
+            report = evaluate_files(gold_path, answer_root / "s_tier" / "predict.json")
+            self.assertEqual(report["status"], "ok")
+            self.assertAlmostEqual(report["score"], 100.0, places=4)
+
+
+if __name__ == "__main__":
+    unittest.main()

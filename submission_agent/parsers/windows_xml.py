@@ -1,0 +1,154 @@
+"""High-throughput parser for Windows Sysmon and Windows Security XML events."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from submission_agent.parsers.common import (
+    clean_str,
+    normalize_host,
+    parse_iso_timestamp,
+    unescape_xml_text,
+)
+from submission_agent.schema import IndexedRef, NormalizedEvent
+
+_EVENT_ID_RE = re.compile(r"<EventID[^>]*>(\d+)</EventID>")
+_SYSTEM_TIME_RE = re.compile(r'SystemTime="([^"]+)"')
+_COMPUTER_RE = re.compile(r"<Computer>([^<]+)</Computer>")
+_DATA_RE = re.compile(r'<Data\s+Name="([^"]+)"(?:\s*/>|>([^<]*)</Data>)')
+
+
+def parse_windows_xml_record(
+    ref: IndexedRef,
+    raw: dict[str, Any],
+    *,
+    source_type: str = "win_xml",
+) -> NormalizedEvent:
+    xml_text = str(raw.get("raw_text", ""))
+
+    event_id_m = _EVENT_ID_RE.search(xml_text)
+    event_id = event_id_m.group(1) if event_id_m else ""
+
+    time_m = _SYSTEM_TIME_RE.search(xml_text)
+    timestamp = parse_iso_timestamp(time_m.group(1)) if time_m else None
+
+    comp_m = _COMPUTER_RE.search(xml_text)
+    computer = unescape_xml_text(comp_m.group(1)) if comp_m else ""
+
+    data: dict[str, str] = {}
+    for name, val in _DATA_RE.findall(xml_text):
+        if val:
+            cleaned = clean_str(unescape_xml_text(val))
+            if cleaned:
+                data[name] = cleaned
+
+    prefix = "Sysmon" if source_type == "sysmon" else "WinSec"
+    event_type = f"{prefix}:{event_id}" if event_id else prefix
+
+    # Normalize PID/PPID across Sysmon (ProcessId/ParentProcessId) & Security (NewProcessId/ProcessId)
+    if source_type == "win_security" and event_id == "4688":
+        pid = _normalize_pid(data.get("NewProcessId", ""))
+        ppid = _normalize_pid(data.get("ProcessId", ""))
+    else:
+        pid = _normalize_pid(data.get("ProcessId") or data.get("ProcessID") or data.get("SourceProcessId") or "")
+        ppid = _normalize_pid(data.get("ParentProcessId") or "")
+
+    user = clean_str(
+        data.get("User")
+        or data.get("TargetUserName")
+        or data.get("SubjectUserName")
+        or data.get("AccountName")
+    )
+    image_path = clean_str(
+        data.get("Image")
+        or data.get("NewProcessName")
+        or data.get("SourceImage")
+        or data.get("Application")
+    )
+    parent_image = clean_str(data.get("ParentImage") or data.get("ParentProcessName"))
+    command_line = clean_str(data.get("CommandLine") or data.get("ParentCommandLine"))
+    target_path = clean_str(
+        data.get("TargetFilename")
+        or data.get("TargetObject")
+        or data.get("TargetImage")
+        or data.get("ImageLoaded")
+        or data.get("ObjectName")
+        or data.get("ServiceFileName")
+        or data.get("TaskName")
+    )
+    src_ip = clean_str(data.get("SourceIp") or data.get("SourceAddress") or data.get("IpAddress"))
+    src_port = clean_str(data.get("SourcePort") or data.get("IpPort"))
+    dst_ip = clean_str(data.get("DestinationIp") or data.get("DestAddress"))
+    dst_port = clean_str(data.get("DestinationPort") or data.get("DestPort"))
+    domain = clean_str(data.get("QueryName") or data.get("DestinationHostname"))
+    uid = clean_str(
+        data.get("ProcessGuid")
+        or data.get("TargetLogonId")
+        or data.get("SubjectLogonId")
+        or data.get("LogonGuid")
+    )
+
+    extra: dict[str, Any] = {"event_id": event_id}
+    for key in (
+        "LogonType",
+        "GrantedAccess",
+        "CallTrace",
+        "Hashes",
+        "ServiceName",
+        "Details",
+        "QueryResults",
+        "RuleName",
+        "ScriptBlockText",
+        "Status",
+    ):
+        if key in data:
+            extra[key] = data[key]
+
+    summary_parts = [
+        p
+        for p in (
+            event_type,
+            image_path,
+            command_line or target_path or domain or (f"{dst_ip}:{dst_port}" if dst_ip else ""),
+        )
+        if p
+    ]
+
+    return NormalizedEvent(
+        physical_id=ref.physical_id,
+        filepath=ref.filepath,
+        linenumber=ref.linenumber,
+        source_type=source_type,
+        timestamp=timestamp,
+        host=normalize_host(computer, ref.filepath),
+        event_type=event_type,
+        action=event_id,
+        user=user,
+        pid=pid,
+        ppid=ppid,
+        image_path=image_path,
+        parent_image=parent_image,
+        command_line=command_line,
+        target_path=target_path,
+        src_ip=src_ip,
+        src_port=src_port,
+        dst_ip=dst_ip,
+        dst_port=dst_port,
+        domain=domain,
+        uid=uid,
+        summary=" | ".join(summary_parts),
+        extra=extra,
+    )
+
+
+def _normalize_pid(raw_pid: str) -> str:
+    text = raw_pid.strip()
+    if not text:
+        return ""
+    if text.lower().startswith("0x"):
+        try:
+            return str(int(text, 16))
+        except ValueError:
+            return text
+    return text

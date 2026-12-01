@@ -1,0 +1,704 @@
+"""Lightweight stdlib SQLite forensic store for a single isolated scenario.
+
+Built in a single streaming pass (~2-4s for 400k events on top of parsing) and
+queried in milliseconds by both deterministic provenance correlators and bounded
+LLM investigation tools. In container runs it lives in ``/tmp`` (deleted on close,
+never touching ``ANSWER_PATH`` or read-only ``DATA_PATH``); in local development
+an optional ``cache_path`` lets teammates skip re-parsing on subsequent runs.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from submission_agent.schema import NormalizedEvent
+
+SCHEMA_VERSION = 1
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    physical_id TEXT PRIMARY KEY,
+    filepath TEXT NOT NULL,
+    linenumber INTEGER NOT NULL,
+    source_type TEXT NOT NULL,
+    ts REAL,
+    host TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    action TEXT NOT NULL,
+    user TEXT NOT NULL,
+    pid TEXT NOT NULL,
+    ppid TEXT NOT NULL,
+    image_path TEXT NOT NULL,
+    parent_image TEXT NOT NULL,
+    command_line TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    src_ip TEXT NOT NULL,
+    src_port TEXT NOT NULL,
+    dst_ip TEXT NOT NULL,
+    dst_port TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    url TEXT NOT NULL,
+    uid TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    extra_json TEXT NOT NULL
+);
+"""
+
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_events_host_pid ON events(host, pid, ts);",
+    "CREATE INDEX IF NOT EXISTS idx_events_host_ppid ON events(host, ppid, ts);",
+    "CREATE INDEX IF NOT EXISTS idx_events_host_ts ON events(host, ts);",
+    "CREATE INDEX IF NOT EXISTS idx_events_host_user_ts ON events(host, user, ts);",
+    "CREATE INDEX IF NOT EXISTS idx_events_uid ON events(uid);",
+    "CREATE INDEX IF NOT EXISTS idx_events_net ON events(dst_ip, dst_port, ts);",
+    "CREATE INDEX IF NOT EXISTS idx_events_src_ip ON events(src_ip, ts);",
+    "CREATE INDEX IF NOT EXISTS idx_events_image ON events(image_path);",
+    "CREATE INDEX IF NOT EXISTS idx_events_target ON events(target_path);",
+)
+
+_INSERT_SQL = """
+INSERT OR REPLACE INTO events (
+    physical_id, filepath, linenumber, source_type, ts, host, event_type,
+    action, user, pid, ppid, image_path, parent_image, command_line,
+    target_path, src_ip, src_port, dst_ip, dst_port, domain, url, uid,
+    summary, extra_json
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+"""
+
+
+class ForensicStore:
+    """Fast read-only forensic query engine backed by a temporary or cached SQLite DB."""
+
+    def __init__(self, db_path: Path, *, temporary: bool = False) -> None:
+        self.db_path = db_path
+        self._temporary = temporary
+        self.conn = sqlite3.connect(str(db_path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA temp_store = MEMORY;")
+        self.conn.execute("PRAGMA cache_size = -32000;")
+
+    @classmethod
+    def open_or_build(
+        cls,
+        *,
+        scenario_name: str,
+        events_factory,
+        cache_path: Path | None = None,
+        on_event=None,
+    ) -> tuple[ForensicStore, bool]:
+        """Open a valid cached SQLite DB or build a fresh one from ``events_factory()``.
+
+        Returns ``(store, loaded_from_cache)``.
+        """
+        if cache_path is not None and cls._is_valid_cache(cache_path, scenario_name):
+            store = cls(cache_path, temporary=False)
+            if on_event is not None:
+                for event in store.iter_all_events():
+                    on_event(event)
+            return store, True
+
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_suffix(".sqlite.tmp")
+            if tmp_path.exists():
+                tmp_path.unlink()
+            store = cls(tmp_path, temporary=False)
+            try:
+                store._populate(scenario_name, events_factory(), on_event=on_event)
+                store.conn.close()
+                tmp_path.replace(cache_path)
+            except Exception:
+                store.conn.close()
+                if tmp_path.exists():
+                    tmp_path.unlink()
+                raise
+            return cls(cache_path, temporary=False), False
+
+        with tempfile.NamedTemporaryFile(
+            prefix=f"aptagent_{scenario_name}_",
+            suffix=".sqlite",
+            delete=False,
+        ) as fd:
+            db_path = Path(fd.name)
+        store = cls(db_path, temporary=True)
+        try:
+            store._populate(scenario_name, events_factory(), on_event=on_event)
+        except Exception:
+            store.close()
+            raise
+        return store, False
+
+    @staticmethod
+    def _is_valid_cache(path: Path, scenario_name: str) -> bool:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        try:
+            conn = sqlite3.connect(str(path))
+            try:
+                rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+                return (
+                    rows.get("schema_version") == str(SCHEMA_VERSION)
+                    and rows.get("scenario_name") == scenario_name
+                    and rows.get("ready") == "1"
+                )
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return False
+
+    def _populate(
+        self,
+        scenario_name: str,
+        events: Iterable[NormalizedEvent],
+        *,
+        on_event=None,
+    ) -> None:
+        self.conn.execute("PRAGMA synchronous = OFF;")
+        self.conn.execute("PRAGMA journal_mode = MEMORY;")
+        self.conn.executescript(_DDL)
+
+        batch: list[tuple[Any, ...]] = []
+        total = 0
+        for evt in events:
+            total += 1
+            if on_event is not None:
+                on_event(evt)
+            batch.append(
+                (
+                    evt.physical_id,
+                    evt.filepath,
+                    evt.linenumber,
+                    evt.source_type,
+                    evt.timestamp,
+                    evt.host,
+                    evt.event_type,
+                    evt.action,
+                    evt.user,
+                    evt.pid,
+                    evt.ppid,
+                    evt.image_path,
+                    evt.parent_image,
+                    evt.command_line,
+                    evt.target_path,
+                    evt.src_ip,
+                    evt.src_port,
+                    evt.dst_ip,
+                    evt.dst_port,
+                    evt.domain,
+                    evt.url,
+                    evt.uid,
+                    evt.summary,
+                    json.dumps(evt.extra, ensure_ascii=False) if evt.extra else "{}",
+                )
+            )
+            if len(batch) >= 5000:
+                self.conn.executemany(_INSERT_SQL, batch)
+                batch.clear()
+        if batch:
+            self.conn.executemany(_INSERT_SQL, batch)
+            batch.clear()
+
+        for stmt in _INDEXES:
+            self.conn.execute(stmt)
+
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            [
+                ("schema_version", str(SCHEMA_VERSION)),
+                ("scenario_name", scenario_name),
+                ("total_events", str(total)),
+                ("ready", "1"),
+            ],
+        )
+        self.conn.commit()
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        finally:
+            if self._temporary and self.db_path.exists():
+                self.db_path.unlink(missing_ok=True)
+
+    def __enter__(self) -> ForensicStore:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Basic reads & hydration
+    # ------------------------------------------------------------------
+
+    def total_events(self) -> int:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = 'total_events'").fetchone()
+        if row is not None:
+            return int(row["value"])
+        return int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+
+    def iter_all_events(self, batch_size: int = 4000) -> Iterable[NormalizedEvent]:
+        cursor = self.conn.execute("SELECT * FROM events")
+        while True:
+            rows = cursor.fetchmany(batch_size)
+            if not rows:
+                break
+            for row in rows:
+                yield _row_to_event(row)
+
+    def get_events_by_ids(self, physical_ids: Iterable[str]) -> dict[str, NormalizedEvent]:
+        ids = list(dict.fromkeys(pid for pid in physical_ids if pid))
+        if not ids:
+            return {}
+        result: dict[str, NormalizedEvent] = {}
+        # Chunk to stay well under SQLite parameter limit
+        for idx in range(0, len(ids), 500):
+            chunk = ids[idx : idx + 500]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self.conn.execute(
+                f"SELECT * FROM events WHERE physical_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                evt = _row_to_event(row)
+                result[evt.physical_id] = evt
+        return result
+
+    # ------------------------------------------------------------------
+    # Forensic queries (used by correlator and investigative LLM tools)
+    # ------------------------------------------------------------------
+
+    def get_scenario_overview(self) -> dict[str, Any]:
+        hosts = [
+            {"host": r["host"], "count": r["cnt"]}
+            for r in self.conn.execute(
+                "SELECT host, COUNT(*) AS cnt FROM events GROUP BY host ORDER BY cnt DESC LIMIT 20"
+            ).fetchall()
+        ]
+        sources = [
+            {"source_type": r["source_type"], "count": r["cnt"]}
+            for r in self.conn.execute(
+                "SELECT source_type, COUNT(*) AS cnt FROM events GROUP BY source_type ORDER BY cnt DESC"
+            ).fetchall()
+        ]
+        ts_row = self.conn.execute(
+            "SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM events WHERE ts IS NOT NULL"
+        ).fetchone()
+        rare_images = [
+            {"host": r["host"], "image_path": r["image_path"], "count": r["cnt"]}
+            for r in self.conn.execute(
+                """
+                SELECT host, image_path, COUNT(*) AS cnt
+                FROM events
+                WHERE image_path != '' AND (event_type LIKE '%PROCESS:CREATE%' OR event_type IN ('Sysmon:1', 'WinSec:4688'))
+                GROUP BY host, image_path
+                HAVING cnt <= 3
+                ORDER BY cnt ASC, host ASC
+                LIMIT 25
+                """
+            ).fetchall()
+        ]
+        rare_ext_ips = [
+            {"dst_ip": r["dst_ip"], "dst_port": r["dst_port"], "count": r["cnt"]}
+            for r in self.conn.execute(
+                """
+                SELECT dst_ip, dst_port, COUNT(*) AS cnt
+                FROM events
+                WHERE dst_ip != ''
+                  AND dst_ip NOT LIKE '10.%'
+                  AND dst_ip NOT LIKE '192.168.%'
+                  AND dst_ip NOT LIKE '127.%'
+                  AND dst_ip NOT LIKE '172.16.%'
+                  AND dst_ip NOT LIKE 'fe80:%'
+                  AND dst_ip NOT LIKE '::%'
+                  AND dst_ip NOT LIKE '224.%'
+                  AND dst_ip NOT LIKE '239.%'
+                  AND dst_ip NOT LIKE '255.%'
+                GROUP BY dst_ip, dst_port
+                HAVING cnt <= 4
+                ORDER BY cnt ASC
+                LIMIT 20
+                """
+            ).fetchall()
+        ]
+        return {
+            "total_events": self.total_events(),
+            "min_ts": ts_row["min_ts"] if ts_row else None,
+            "max_ts": ts_row["max_ts"] if ts_row else None,
+            "hosts": hosts,
+            "sources": sources,
+            "rare_process_images": rare_images,
+            "rare_external_destinations": rare_ext_ips,
+        }
+
+    def query_by_host_pid(
+        self,
+        host: str,
+        pid: str,
+        *,
+        limit: int = 60,
+    ) -> list[NormalizedEvent]:
+        if not host or not pid:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE host = ? AND pid = ? ORDER BY ts ASC LIMIT ?",
+            (host.lower(), str(pid), limit),
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
+    def query_children(
+        self,
+        host: str,
+        ppid: str,
+        *,
+        after_ts: float | None = None,
+        before_ts: float | None = None,
+        limit: int = 50,
+    ) -> list[NormalizedEvent]:
+        if not host or not ppid:
+            return []
+        clauses = ["host = ?", "ppid = ?"]
+        params: list[Any] = [host.lower(), str(ppid)]
+        if after_ts is not None:
+            clauses.append("(ts IS NULL OR ts >= ?)")
+            params.append(after_ts)
+        if before_ts is not None:
+            clauses.append("(ts IS NULL OR ts <= ?)")
+            params.append(before_ts)
+        params.append(limit)
+        rows = self.conn.execute(
+            f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
+    def query_process_tree(
+        self,
+        host: str,
+        seed_pid: str,
+        *,
+        anchor_ts: float | None = None,
+        max_depth: int = 3,
+        max_pids: int = 20,
+        max_events: int = 80,
+    ) -> list[NormalizedEvent]:
+        """Traverse ancestors (1-2 hops) and descendants (up to ``max_depth``) of a PID."""
+        host_norm = host.lower()
+        seed = str(seed_pid)
+        if not host_norm or not seed or seed in {"0", "1", "4"}:
+            return []
+
+        visited_pids: list[str] = [seed]
+        seen: set[str] = {seed}
+
+        # Guard against long-lived PID reuse by scoping around anchor_ts (±14h for long sessions)
+        min_ts = (anchor_ts - 3600.0) if anchor_ts is not None else None
+        max_ts = (anchor_ts + 54000.0) if anchor_ts is not None else None
+
+        # 1. Climb 1 hop to immediate parent if parent is not a generic OS root daemon
+        seed_events = self.query_by_host_pid(host_norm, seed, limit=25)
+        for evt in seed_events:
+            if (
+                evt.ppid
+                and evt.ppid not in seen
+                and evt.ppid not in {"0", "1", "4"}
+                and not _is_generic_root_parent(evt.parent_image)
+                and self.count_host_pid(host_norm, evt.ppid) <= 50
+            ):
+                seen.add(evt.ppid)
+                visited_pids.append(evt.ppid)
+                break
+
+        # 2. BFS downward along ppid -> pid
+        frontier = [seed]
+        for _ in range(max_depth):
+            next_frontier: list[str] = []
+            for cur_pid in frontier:
+                children = self.query_children(
+                    host_norm,
+                    cur_pid,
+                    after_ts=min_ts,
+                    before_ts=max_ts,
+                    limit=30,
+                )
+                for child in children:
+                    if child.pid and child.pid not in seen and child.pid not in {"0", "1", "4"}:
+                        seen.add(child.pid)
+                        visited_pids.append(child.pid)
+                        next_frontier.append(child.pid)
+                        if len(visited_pids) >= max_pids:
+                            break
+                if len(visited_pids) >= max_pids:
+                    break
+            frontier = next_frontier
+            if not frontier or len(visited_pids) >= max_pids:
+                break
+
+        # 3. Collect lifecycle events for all PIDs in the tree
+        collected: list[NormalizedEvent] = []
+        seen_ids: set[str] = set()
+        for pid in visited_pids:
+            # Skip ultra-noisy system PIDs
+            if pid != seed and self.count_host_pid(host_norm, pid) > 60:
+                continue
+            for evt in self.query_by_host_pid(host_norm, pid, limit=30):
+                if evt.physical_id in seen_ids:
+                    continue
+                if min_ts is not None and evt.timestamp is not None and evt.timestamp < min_ts:
+                    continue
+                if max_ts is not None and evt.timestamp is not None and evt.timestamp > max_ts:
+                    continue
+                seen_ids.add(evt.physical_id)
+                collected.append(evt)
+                if len(collected) >= max_events:
+                    break
+            if len(collected) >= max_events:
+                break
+
+        collected.sort(key=lambda e: (e.timestamp if e.timestamp is not None else -1.0, e.physical_id))
+        return collected
+
+    def count_host_pid(self, host: str, pid: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE host = ? AND pid = ?",
+            (host.lower(), str(pid)),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def query_cross_source_siblings(
+        self,
+        seed: NormalizedEvent,
+        *,
+        window_seconds: float = 5.0,
+        limit: int = 10,
+    ) -> list[NormalizedEvent]:
+        """Find cross-source mirror records for a confirmed event via PID, UID, or 4-tuple flow."""
+        results: list[NormalizedEvent] = []
+        seen: set[str] = {seed.physical_id}
+
+        # A. Same Zeek connection UID across conn/dns/http/ssl/files/x509
+        if seed.uid and seed.source_type.startswith("zeek_"):
+            rows = self.conn.execute(
+                "SELECT * FROM events WHERE uid = ? ORDER BY ts ASC LIMIT ?",
+                (seed.uid, limit + 2),
+            ).fetchall()
+            for r in rows:
+                evt = _row_to_event(r)
+                if evt.physical_id not in seen:
+                    seen.add(evt.physical_id)
+                    results.append(evt)
+
+        # B. Same (host, pid) within tight timestamp window across different sources
+        if (
+            seed.host
+            and seed.pid
+            and seed.pid not in {"0", "1", "4"}
+            and seed.timestamp is not None
+            and self.count_host_pid(seed.host, seed.pid) <= 60
+        ):
+            rows = self.conn.execute(
+                """
+                SELECT * FROM events
+                WHERE host = ? AND pid = ? AND ts BETWEEN ? AND ?
+                ORDER BY ABS(ts - ?) ASC
+                LIMIT ?
+                """,
+                (
+                    seed.host.lower(),
+                    seed.pid,
+                    seed.timestamp - window_seconds,
+                    seed.timestamp + window_seconds,
+                    seed.timestamp,
+                    limit + 2,
+                ),
+            ).fetchall()
+            for r in rows:
+                evt = _row_to_event(r)
+                if evt.physical_id not in seen:
+                    seen.add(evt.physical_id)
+                    results.append(evt)
+
+        # C. Host FLOW:CONNECT <-> Zeek network stream correlation via dst_ip + dst_port + ts
+        if seed.dst_ip and seed.timestamp is not None:
+            clauses = ["dst_ip = ?", "ts BETWEEN ? AND ?"]
+            params: list[Any] = [
+                seed.dst_ip,
+                seed.timestamp - max(window_seconds, 10.0),
+                seed.timestamp + max(window_seconds, 10.0),
+            ]
+            if seed.dst_port:
+                clauses.append("dst_port = ?")
+                params.append(seed.dst_port)
+            params.append(limit + 4)
+            rows = self.conn.execute(
+                f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
+                params,
+            ).fetchall()
+            # Also expand any matched Zeek UID across zeek_conn/ssl/files/x509
+            zeek_uids: set[str] = set()
+            for r in rows:
+                evt = _row_to_event(r)
+                if evt.physical_id not in seen:
+                    seen.add(evt.physical_id)
+                    results.append(evt)
+                if evt.uid and evt.source_type.startswith("zeek_"):
+                    zeek_uids.add(evt.uid)
+            for zuid in zeek_uids:
+                zrows = self.conn.execute(
+                    "SELECT * FROM events WHERE uid = ? ORDER BY ts ASC LIMIT ?",
+                    (zuid, limit),
+                ).fetchall()
+                for zr in zrows:
+                    zevt = _row_to_event(zr)
+                    if zevt.physical_id not in seen:
+                        seen.add(zevt.physical_id)
+                        results.append(zevt)
+
+        return results[:limit]
+
+    def query_host_timeline(
+        self,
+        host: str,
+        center_ts: float,
+        *,
+        window_seconds: float = 120.0,
+        user: str = "",
+        event_type_prefix: str = "",
+        limit: int = 50,
+    ) -> list[NormalizedEvent]:
+        clauses = ["host = ?", "ts BETWEEN ? AND ?"]
+        params: list[Any] = [host.lower(), center_ts - window_seconds, center_ts + window_seconds]
+        if user:
+            clauses.append("LOWER(user) LIKE ?")
+            params.append(f"%{user.lower()}%")
+        if event_type_prefix:
+            clauses.append("LOWER(event_type) LIKE ?")
+            params.append(f"{event_type_prefix.lower()}%")
+        params.append(limit)
+        rows = self.conn.execute(
+            f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
+    def query_network_flow(
+        self,
+        *,
+        ip: str = "",
+        uid: str = "",
+        port: str = "",
+        center_ts: float | None = None,
+        window_seconds: float = 60.0,
+        limit: int = 40,
+    ) -> list[NormalizedEvent]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if uid:
+            clauses.append("uid = ?")
+            params.append(uid)
+        if ip:
+            clauses.append("(src_ip = ? OR dst_ip = ?)")
+            params.extend([ip, ip])
+        if port:
+            clauses.append("(src_port = ? OR dst_port = ?)")
+            params.extend([str(port), str(port)])
+        if center_ts is not None:
+            clauses.append("ts BETWEEN ? AND ?")
+            params.extend([center_ts - window_seconds, center_ts + window_seconds])
+        if not clauses:
+            return []
+        params.append(limit)
+        rows = self.conn.execute(
+            f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
+    def search_events(
+        self,
+        query: str,
+        *,
+        host: str = "",
+        source_type: str = "",
+        limit: int = 30,
+    ) -> list[NormalizedEvent]:
+        if not query or not query.strip():
+            return []
+        like = f"%{query.strip().lower()}%"
+        clauses = [
+            "(LOWER(command_line) LIKE ? OR LOWER(image_path) LIKE ? OR LOWER(target_path) LIKE ? "
+            "OR LOWER(domain) LIKE ? OR LOWER(url) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(user) LIKE ?)"
+        ]
+        params: list[Any] = [like, like, like, like, like, like, like]
+        if host:
+            clauses.append("host = ?")
+            params.append(host.lower())
+        if source_type:
+            clauses.append("source_type = ?")
+            params.append(source_type.lower())
+        params.append(limit)
+        rows = self.conn.execute(
+            f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
+
+def _is_generic_root_parent(parent_image: str) -> bool:
+    if not parent_image:
+        return False
+    low = parent_image.replace("\\", "/").lower()
+    name = low.rsplit("/", 1)[-1]
+    return name in {
+        "explorer.exe",
+        "services.exe",
+        "svchost.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "systemd",
+        "init",
+        "cron",
+        "sshd",
+    }
+
+
+def _row_to_event(row: sqlite3.Row) -> NormalizedEvent:
+    extra_raw = row["extra_json"]
+    try:
+        extra = json.loads(extra_raw) if extra_raw and extra_raw != "{}" else {}
+    except json.JSONDecodeError:
+        extra = {}
+    return NormalizedEvent(
+        physical_id=row["physical_id"],
+        filepath=row["filepath"],
+        linenumber=row["linenumber"],
+        source_type=row["source_type"],
+        timestamp=row["ts"],
+        host=row["host"],
+        event_type=row["event_type"],
+        action=row["action"],
+        user=row["user"],
+        pid=row["pid"],
+        ppid=row["ppid"],
+        image_path=row["image_path"],
+        parent_image=row["parent_image"],
+        command_line=row["command_line"],
+        target_path=row["target_path"],
+        src_ip=row["src_ip"],
+        src_port=row["src_port"],
+        dst_ip=row["dst_ip"],
+        dst_port=row["dst_port"],
+        domain=row["domain"],
+        url=row["url"],
+        uid=row["uid"],
+        summary=row["summary"],
+        extra=extra,
+    )

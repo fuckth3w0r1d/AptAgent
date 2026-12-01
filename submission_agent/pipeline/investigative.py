@@ -1,0 +1,456 @@
+"""Tiered bounded investigative agent pipeline (P0 + P1 + P2).
+
+Flow:
+  1. [P0] Open cached or build fresh SQLite ``ForensicStore`` while streaming
+     detectors (rules + scenario rarity anomalies) and ``ProvenanceCorrelator``.
+  2. [P1] Run bounded fast-model investigation loop (max 4 steps) using
+     read-only DFIR tools + deterministic ``ToolResultPruner`` + append-only
+     ``TraceRecorder``.
+  3. [P2] Run strong-model precision verifier & ATT&CK Top-3 TA ranker guarded
+     by ``AgentHarness`` waterfall middleware (budget/time/fallback).
+  4. Seamless deterministic fallback whenever LLM is disabled, unconfigured, or
+     budget-exhausted.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+from typing import Any
+
+from submission_agent.correlator import ProvenanceCorrelator
+from submission_agent.detectors import DetectionContext, DetectorRegistry
+from submission_agent.harness import (
+    AgentHarness,
+    ForensicToolRegistry,
+    LLMCallRequest,
+    ToolResultPruner,
+    TraceRecorder,
+)
+from submission_agent.llm import (
+    build_investigator_initial_messages,
+    build_strong_verifier_messages,
+)
+from submission_agent.parsers import iter_normalized_events
+from submission_agent.pipeline.base import AnalyzerRegistry, BaseAnalyzer, ScenarioRunContext
+from submission_agent.schema import AttackChain, CandidateHit, NormalizedEvent, ScenarioPrediction
+from submission_agent.store import ForensicStore
+from submission_agent.utils.logging_utils import get_logger
+from submission_agent.validation import TACTIC_RE
+
+logger = get_logger("aptagent.pipeline.investigative")
+
+
+@AnalyzerRegistry.register("investigative")
+class InvestigativeAgentAnalyzer(BaseAnalyzer):
+    """P0 SQLite/Rarity/Provenance + P1 Bounded Tool Agent + P2 Tiered Verifier."""
+
+    def analyze(self, ctx: ScenarioRunContext) -> ScenarioPrediction:
+        t0 = time.monotonic()
+        det_cfg = ctx.config.detectors
+        corr_cfg = ctx.config.correlator
+        harness_cfg = ctx.config.harness
+        llm_cfg = ctx.config.llm
+        out_cfg = ctx.config.output
+
+        trace_path = (
+            ctx.trace_dir / ctx.scenario_name / "trace.jsonl"
+            if ctx.trace_dir is not None
+            else None
+        )
+        cache_path = (
+            ctx.cache_dir / f"{ctx.scenario_name}.sqlite"
+            if ctx.cache_dir is not None
+            else None
+        )
+
+        enabled_names = list(det_cfg.get("enabled", ["rules", "anomaly"]))
+        detectors = [DetectorRegistry.create(name, det_cfg) for name in enabled_names]
+        for det in detectors:
+            det.reset()
+
+        det_ctx = DetectionContext(scenario_name=ctx.scenario_name, config=det_cfg)
+        raw_hits: list[CandidateHit] = []
+
+        def _on_event(event: NormalizedEvent) -> None:
+            det_ctx.total_events += 1
+            for det in detectors:
+                hits = det.process_event(event, det_ctx)
+                if hits:
+                    raw_hits.extend(hits)
+
+        with TraceRecorder(trace_path, scenario_name=ctx.scenario_name) as trace:
+            trace.record("scenario/start", {"profile": ctx.config.profile_name})
+
+            store, from_cache = ForensicStore.open_or_build(
+                scenario_name=ctx.scenario_name,
+                events_factory=lambda: iter_normalized_events(ctx.index_path, ctx.data_dir),
+                cache_path=cache_path,
+                on_event=_on_event,
+            )
+            try:
+                for det in detectors:
+                    delayed = det.finalize(det_ctx)
+                    if delayed:
+                        raw_hits.extend(delayed)
+
+                min_hit_score = float(det_cfg.get("min_hit_score", 0.65))
+                max_candidates = int(det_cfg.get("max_candidates_per_scenario", 400))
+                filtered_hits = [h for h in raw_hits if h.score >= min_hit_score]
+                filtered_hits.sort(key=lambda h: (-h.score, h.physical_id))
+                if len(filtered_hits) > max_candidates:
+                    filtered_hits = filtered_hits[:max_candidates]
+
+                chains = ProvenanceCorrelator().correlate(filtered_hits, store, corr_cfg)
+                t_p0 = time.monotonic() - t0
+                logger.info(
+                    "[%s] store_cached=%s scanned=%d hits=%d chains=%d p0_s=%.2f",
+                    ctx.scenario_name,
+                    from_cache,
+                    det_ctx.total_events,
+                    len(filtered_hits),
+                    len(chains),
+                    t_p0,
+                )
+                trace.record(
+                    "p0/complete",
+                    {
+                        "store_cached": from_cache,
+                        "total_events": det_ctx.total_events,
+                        "hits": len(filtered_hits),
+                        "chains": len(chains),
+                        "top_chains": [
+                            {
+                                "chain_id": c.chain_id,
+                                "host": c.host,
+                                "score": c.score,
+                                "seeds": len(c.seed_ids),
+                                "members": len(c.member_ids),
+                                "tactics": sorted(c.tactic_candidates),
+                            }
+                            for c in chains[:5]
+                        ],
+                    },
+                )
+
+                # Setup P1+P2 harness (pruner + tools + waterfall middlewares)
+                pruner = ToolResultPruner(
+                    max_rows=int(harness_cfg.get("pruner_max_rows", 24)),
+                    max_line_chars=int(harness_cfg.get("pruner_max_line_chars", 280)),
+                    max_total_chars=int(harness_cfg.get("pruner_max_total_chars", 5000)),
+                )
+                tools = ForensicToolRegistry(store, pruner=pruner)
+                harness = AgentHarness(
+                    llm_client=ctx.llm_client if ctx.config.enable_llm else None,
+                    tools=tools,
+                    budget=ctx.budget,
+                    trace=trace,
+                    scenario_budget_cny=ctx.scenario_budget_cny,
+                )
+
+                prediction: ScenarioPrediction | None = None
+                llm_steps = 0
+                verifier_used = False
+
+                if ctx.config.enable_llm and ctx.llm_client is not None and ctx.scenario_budget_cny > 0:
+                    prediction, llm_steps, verifier_used = self._run_tiered_agent(
+                        ctx=ctx,
+                        store=store,
+                        chains=chains,
+                        harness=harness,
+                        harness_cfg=harness_cfg,
+                        llm_cfg=llm_cfg,
+                        out_cfg=out_cfg,
+                    )
+
+                if prediction is None:
+                    prediction = self._emit_deterministic(chains, out_cfg)
+
+                prediction.metadata.update(
+                    {
+                        "analyzer": self.name,
+                        "store_cached": from_cache,
+                        "total_events": det_ctx.total_events,
+                        "candidate_hits": len(filtered_hits),
+                        "chains": len(chains),
+                        "llm_steps": llm_steps,
+                        "verifier_used": verifier_used,
+                        "scenario_spent_cny": round(harness.scenario_spent_cny, 6),
+                        "elapsed_seconds": round(time.monotonic() - t0, 2),
+                    }
+                )
+                trace.record(
+                    "scenario/end",
+                    {
+                        "submitted_ids": len(prediction.physical_id_set),
+                        "submitted_tas": sorted(prediction.ta_physical_ids),
+                        "metadata": prediction.metadata,
+                    },
+                )
+                return prediction
+            finally:
+                store.close()
+
+    def _run_tiered_agent(
+        self,
+        *,
+        ctx: ScenarioRunContext,
+        store: ForensicStore,
+        chains: list[AttackChain],
+        harness: AgentHarness,
+        harness_cfg: dict[str, Any],
+        llm_cfg: dict[str, Any],
+        out_cfg: dict[str, Any],
+    ) -> tuple[ScenarioPrediction | None, int, bool]:
+        max_steps = max(1, int(harness_cfg.get("max_investigation_steps", 4)))
+        max_calls_per_step = max(1, int(harness_cfg.get("max_tool_calls_per_step", 3)))
+        enable_verifier = bool(harness_cfg.get("enable_strong_verifier", True))
+        max_verifier_events = int(harness_cfg.get("max_verifier_events", 80))
+
+        preferred_fast = list(
+            llm_cfg.get("preferred_fast_models", ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"])
+        )
+        preferred_strong = list(
+            llm_cfg.get("preferred_strong_models", ["deepseek-v4.1-flash", "hy4", "glm-5.3", "deepseek-v4-pro"])
+        )
+        fast_effort = str(llm_cfg.get("fast_reasoning_effort", "low"))
+        strong_effort = str(llm_cfg.get("strong_reasoning_effort", "low"))
+
+        # Hydrate initial seed chains and build scenario overview
+        dossier_ids: list[str] = []
+        seen_dossier: set[str] = set()
+        for chain in chains[:6]:
+            for pid in chain.member_ids:
+                if pid not in seen_dossier:
+                    seen_dossier.add(pid)
+                    dossier_ids.append(pid)
+
+        seed_events = store.get_events_by_ids(dossier_ids)
+        overview_pruned = harness.call_tool("get_scenario_overview", {}, step=0)
+
+        messages = build_investigator_initial_messages(
+            scenario_name=ctx.scenario_name,
+            overview_text=overview_pruned.text,
+            chains=chains,
+            events_by_id=seed_events,
+            tools_doc=harness.tools.describe_for_prompt(),
+            max_steps=max_steps,
+            max_events=int(llm_cfg.get("max_events_in_prompt", 50)),
+        )
+
+        # Reserve ~35% of scenario budget for strong verifier if enabled
+        inv_budget_cap = (
+            ctx.scenario_budget_cny * 0.65 if enable_verifier else ctx.scenario_budget_cny
+        )
+
+        draft_ids: list[str] | None = None
+        draft_tactics: dict[str, list[str]] | None = None
+        storyline_summary = ""
+        steps_run = 0
+
+        for step in range(1, max_steps + 1):
+            remaining_inv_budget = max(0.0, inv_budget_cap - harness.scenario_spent_cny)
+            if remaining_inv_budget <= 0.0:
+                break
+
+            resp = harness.call_llm(
+                LLMCallRequest(
+                    role="fast",
+                    messages=messages,
+                    preferred_models=preferred_fast,
+                    available_models=ctx.runtime_env.openai_models,
+                    reasoning_effort=fast_effort,
+                    max_tokens=1100,
+                    scenario_budget_remaining_cny=remaining_inv_budget,
+                    step=step,
+                )
+            )
+            if resp is None or not isinstance(resp.raw_json, dict):
+                break
+            steps_run = step
+
+            payload = resp.raw_json
+            action = str(payload.get("action", "")).strip().lower()
+
+            # Accept either explicit "conclude" or direct verifier-style JSON
+            if action == "conclude" or (
+                action != "tool_call" and "confirmed_physical_ids" in payload
+            ):
+                draft_ids, draft_tactics = _parse_prediction_fields(
+                    payload,
+                    allowed_ids=seen_dossier,
+                    out_cfg=out_cfg,
+                )
+                storyline_summary = str(
+                    payload.get("storyline_summary") or payload.get("brief_reasoning") or ""
+                )
+                break
+
+            if action == "tool_call" and step < max_steps:
+                calls = payload.get("calls")
+                if not isinstance(calls, list) or not calls:
+                    break
+                messages.append({"role": "assistant", "content": resp.content})
+                tool_outputs: list[str] = []
+                for call in calls[:max_calls_per_step]:
+                    if not isinstance(call, dict):
+                        continue
+                    tname = str(call.get("name", "")).strip()
+                    targs = call.get("args") if isinstance(call.get("args"), dict) else {}
+                    tres = harness.call_tool(tname, targs, step=step)
+                    for obs_id in tres.observed_ids:
+                        if obs_id not in seen_dossier:
+                            seen_dossier.add(obs_id)
+                            dossier_ids.append(obs_id)
+                    tool_outputs.append(f"### Tool Result: {tname}({targs})\n{tres.text}")
+
+                if step == max_steps - 1:
+                    tool_outputs.append(
+                        "\nFINAL STEP NEXT: Respond with action='conclude' and your confirmed_physical_ids + ta_physical_ids JSON."
+                    )
+                messages.append({"role": "user", "content": "\n\n".join(tool_outputs)})
+            else:
+                break
+
+        # If fast investigator didn't conclude cleanly, seed verifier draft from deterministic chains
+        if draft_ids is None or draft_tactics is None:
+            det_pred = self._emit_deterministic(chains, out_cfg)
+            draft_ids = det_pred.physical_id_set
+            draft_tactics = det_pred.ta_physical_ids
+            if steps_run == 0 and not draft_ids:
+                return None, 0, False
+
+        # Stage 3 (P2): Strong-model precision verifier & TA Top-3 ranker
+        verifier_used = False
+        final_ids = draft_ids
+        final_tactics = draft_tactics
+
+        if enable_verifier and seen_dossier and harness.scenario_budget_remaining_cny > 0.0:
+            # Hydrate full dossier prioritizing draft_ids first, then surrounding context
+            prioritized_ids = list(dict.fromkeys(list(draft_ids) + dossier_ids))[:max_verifier_events]
+            dossier_map = store.get_events_by_ids(prioritized_ids)
+            dossier_events = [dossier_map[pid] for pid in prioritized_ids if pid in dossier_map]
+            if dossier_events:
+                v_messages = build_strong_verifier_messages(
+                    scenario_name=ctx.scenario_name,
+                    dossier_events=dossier_events,
+                    draft_ids=draft_ids,
+                    draft_tactics=draft_tactics,
+                    storyline_summary=storyline_summary,
+                    max_events=max_verifier_events,
+                )
+                v_resp = harness.call_llm(
+                    LLMCallRequest(
+                        role="strong",
+                        messages=v_messages,
+                        preferred_models=preferred_strong,
+                        available_models=ctx.runtime_env.openai_models,
+                        reasoning_effort=strong_effort,
+                        max_tokens=1400,
+                        scenario_budget_remaining_cny=harness.scenario_budget_remaining_cny,
+                        step=steps_run + 1,
+                    )
+                )
+                if v_resp is not None and isinstance(v_resp.raw_json, dict):
+                    parsed_ids, parsed_tas = _parse_prediction_fields(
+                        v_resp.raw_json,
+                        allowed_ids=set(dossier_map.keys()),
+                        out_cfg=out_cfg,
+                    )
+                    if parsed_ids is not None and parsed_tas is not None:
+                        final_ids = parsed_ids
+                        final_tactics = parsed_tas
+                        verifier_used = True
+
+        if steps_run == 0 and not verifier_used:
+            return None, 0, False
+
+        return (
+            ScenarioPrediction(
+                ta_physical_ids=final_tactics,
+                physical_id_set=final_ids,
+            ),
+            steps_run,
+            verifier_used,
+        )
+
+    def _emit_deterministic(
+        self,
+        chains: list[AttackChain],
+        out_cfg: dict[str, Any],
+    ) -> ScenarioPrediction:
+        min_chain_score = float(out_cfg.get("min_physical_id_confidence", 0.78))
+        min_ta_conf = float(out_cfg.get("min_ta_confidence", 0.78))
+        ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
+        max_ids = int(out_cfg.get("max_physical_ids", 80))
+
+        # Precision-first: if there is a dominant high-confidence chain, avoid diluting P_ID with weak tail chains
+        top_score = chains[0].score if chains else 0.0
+        adaptive_floor = max(min_chain_score, top_score - 0.10) if top_score >= 0.85 else min_chain_score
+
+        selected_ids: list[str] = []
+        seen_ids: set[str] = set()
+        global_ta_scores: dict[str, dict[str, float]] = defaultdict(dict)
+
+        for chain in chains:
+            if chain.score < adaptive_floor:
+                continue
+            for pid in chain.member_ids:
+                if pid not in seen_ids:
+                    seen_ids.add(pid)
+                    selected_ids.append(pid)
+                    if len(selected_ids) >= max_ids:
+                        break
+            for ta, ranked_list in chain.tactic_candidates.items():
+                for pid, score in ranked_list:
+                    if score < min_ta_conf:
+                        continue
+                    if score > global_ta_scores[ta].get(pid, 0.0):
+                        global_ta_scores[ta][pid] = score
+            if len(selected_ids) >= max_ids:
+                break
+
+        ta_physical_ids: dict[str, list[str]] = {}
+        for ta in sorted(global_ta_scores):
+            ranked = sorted(global_ta_scores[ta].items(), key=lambda kv: (-kv[1], kv[0]))
+            top_ids = [pid for pid, _ in ranked[:ta_limit]]
+            if top_ids:
+                ta_physical_ids[ta] = top_ids
+
+        return ScenarioPrediction(
+            ta_physical_ids=ta_physical_ids,
+            physical_id_set=selected_ids,
+        )
+
+
+def _parse_prediction_fields(
+    payload: dict[str, Any],
+    *,
+    allowed_ids: set[str],
+    out_cfg: dict[str, Any],
+) -> tuple[list[str] | None, dict[str, list[str]] | None]:
+    raw_confirmed = payload.get("confirmed_physical_ids")
+    raw_tactics = payload.get("ta_physical_ids")
+    if not isinstance(raw_confirmed, list) or not isinstance(raw_tactics, dict):
+        return None, None
+
+    ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
+    max_ids = int(out_cfg.get("max_physical_ids", 120))
+
+    confirmed = [pid for pid in raw_confirmed if isinstance(pid, str) and pid in allowed_ids]
+    confirmed = list(dict.fromkeys(confirmed))[:max_ids]
+
+    ta_map: dict[str, list[str]] = {}
+    for ta, ids in raw_tactics.items():
+        if not isinstance(ta, str) or not TACTIC_RE.fullmatch(ta):
+            continue
+        items = ids if isinstance(ids, list) else [ids]
+        valid = [pid for pid in items if isinstance(pid, str) and pid in allowed_ids]
+        deduped = list(dict.fromkeys(valid))[:ta_limit]
+        if deduped:
+            ta_map[ta] = deduped
+            for pid in deduped:
+                if pid not in confirmed and len(confirmed) < max_ids:
+                    confirmed.append(pid)
+
+    return confirmed, ta_map
