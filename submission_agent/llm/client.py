@@ -63,6 +63,7 @@ class OpenAICompatClient:
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
         self.unavailable_models: set[str] = set()
+        self._stream_supported = True
 
     def _endpoint(self) -> str:
         if self.base_url.endswith("/chat/completions"):
@@ -109,17 +110,19 @@ class OpenAICompatClient:
             "messages": messages,
             "reasoning_effort": safe_effort,
             "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if temperature is not None and safe_effort == "none":
             payload["temperature"] = temperature
 
-        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
         }
 
         last_err = ""
+        use_stream = self._stream_supported
         for attempt in range(self.max_retries + 1):
             remaining_cap = self.budget.remaining_seconds - 5.0
             if max_wait_seconds is not None:
@@ -129,24 +132,41 @@ class OpenAICompatClient:
                 logger.warning("Skipping LLM call: insufficient remaining time (%.1fs).", req_timeout)
                 return None
 
+            req_payload = dict(payload)
+            if not use_stream:
+                req_payload.pop("stream", None)
+                req_payload.pop("stream_options", None)
+            body_bytes = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+
             request = urllib.request.Request(
                 self._endpoint(),
                 data=body_bytes,
                 headers=headers,
                 method="POST",
             )
+            sock_timeout = min(35.0, req_timeout) if use_stream else req_timeout
+            deadline = time.monotonic() + req_timeout
             try:
-                with urllib.request.urlopen(request, timeout=req_timeout) as resp:
-                    raw_text = resp.read().decode("utf-8", errors="replace")
-                data = json.loads(raw_text)
-                choices = data.get("choices") or []
-                content = ""
-                if choices and isinstance(choices[0], dict):
-                    msg = choices[0].get("message") or {}
-                    content = str(msg.get("content") or "")
-                usage = data.get("usage") or {}
+                with urllib.request.urlopen(request, timeout=sock_timeout) as resp:
+                    ctype = ""
+                    if hasattr(resp, "headers") and resp.headers is not None:
+                        ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    if use_stream and "text/event-stream" in ctype:
+                        content, usage = _read_sse_stream(resp, deadline=deadline)
+                    else:
+                        raw_text = resp.read().decode("utf-8", errors="replace")
+                        if raw_text.lstrip().startswith("data:"):
+                            content, usage = _parse_sse_text(raw_text)
+                        else:
+                            data = json.loads(raw_text)
+                            choices = data.get("choices") or []
+                            content = ""
+                            if choices and isinstance(choices[0], dict):
+                                msg = choices[0].get("message") or {}
+                                content = str(msg.get("content") or "")
+                            usage = data.get("usage") or {}
                 prompt_tokens = int(usage.get("prompt_tokens") or approx_in_tokens)
-                completion_tokens = int(usage.get("completion_tokens") or (len(content) // 3))
+                completion_tokens = int(usage.get("completion_tokens") or max(1, len(content) // 3))
                 cost_cny = self.budget.record_usage(model, prompt_tokens, completion_tokens)
                 return LLMResponse(
                     content=content,
@@ -165,6 +185,14 @@ class OpenAICompatClient:
                 except Exception:
                     detail = ""
                 last_err = f"HTTP {status}" + (f" ({detail})" if detail else "")
+                if (
+                    use_stream
+                    and status in (400, 422)
+                    and ("stream" in detail.lower() or "include_usage" in detail.lower())
+                ):
+                    use_stream = False
+                    self._stream_supported = False
+                    continue
                 if 400 <= status < 500 and status != 429:
                     if _is_unsupported_model_error(status, detail):
                         self.unavailable_models.add(model_key)
@@ -181,7 +209,10 @@ class OpenAICompatClient:
                             safe_effort,
                         )
                     return None
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as err:
+            except TimeoutError as err:
+                last_err = f"{type(err).__name__}: {err}"
+                break
+            except (urllib.error.URLError, json.JSONDecodeError, OSError) as err:
                 last_err = f"{type(err).__name__}: {err}"
 
             if attempt < self.max_retries:
@@ -191,6 +222,60 @@ class OpenAICompatClient:
 
         logger.warning("LLM call failed after retries (model=%s, err=%s)", model, last_err)
         return None
+
+
+def _parse_sse_text(raw_text: str) -> tuple[str, dict[str, Any]]:
+    parts: list[str] = []
+    usage: dict[str, Any] = {}
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload_str = line[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+            usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta")
+            if isinstance(delta, dict):
+                piece = delta.get("content")
+                if isinstance(piece, str) and piece:
+                    parts.append(piece)
+    return "".join(parts), usage
+
+
+def _read_sse_stream(resp: Any, *, deadline: float) -> tuple[str, dict[str, Any]]:
+    parts: list[str] = []
+    usage: dict[str, Any] = {}
+    for raw_line in resp:
+        if time.monotonic() > deadline:
+            raise TimeoutError("SSE stream exceeded request deadline")
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line.startswith("data:"):
+            continue
+        payload_str = line[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+            usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta")
+            if isinstance(delta, dict):
+                piece = delta.get("content")
+                if isinstance(piece, str) and piece:
+                    parts.append(piece)
+    return "".join(parts), usage
 
 
 def strip_thinking_tags(text: str) -> str:

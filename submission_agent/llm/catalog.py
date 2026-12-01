@@ -56,6 +56,14 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_none_off=True,
         default_effort="low",
     ),
+    "deepseek-v4-flash": ModelSpec(
+        name="deepseek-v4-flash",
+        input_cny_per_million=2.0,
+        output_cny_per_million=8.0,
+        safe_efforts=("none", "low", "high", "max"),
+        supports_none_off=True,
+        default_effort="low",
+    ),
     "hy4": ModelSpec(
         name="hy4",
         input_cny_per_million=6.0,
@@ -94,7 +102,12 @@ _FALLBACK_SPEC = ModelSpec(
 
 
 def get_model_spec(model_name: str) -> ModelSpec:
-    return MODEL_CATALOG.get(model_name.strip().lower(), _FALLBACK_SPEC)
+    low = model_name.strip().lower()
+    spec = MODEL_CATALOG.get(low)
+    if spec is not None:
+        return spec
+    base = low.rsplit("/", 1)[-1]
+    return MODEL_CATALOG.get(base, _FALLBACK_SPEC)
 
 
 def safe_reasoning_effort(model_name: str, desired: str) -> str:

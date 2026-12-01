@@ -19,9 +19,9 @@ def parse_openai_models(raw_value: str | None) -> list[str]:
     except json.JSONDecodeError:
         parsed = raw
     if isinstance(parsed, list):
-        return [str(item).strip().lower() for item in parsed if str(item).strip()]
+        return [str(item).strip() for item in parsed if str(item).strip()]
     if isinstance(parsed, str) and parsed.strip():
-        return [parsed.strip().lower()]
+        return [parsed.strip()]
     return []
 
 
@@ -60,6 +60,7 @@ class LLMRoleConfig:
     max_tokens: int
     temperature: float | None
     max_events_in_prompt: int
+    routine_models: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -170,7 +171,12 @@ class PipelineConfig:
         models = (
             _resolve_model_list(role_cfg)
             or _resolve_model_list(llm_cfg)
-            or ["deepseek-v4.1-flash", "deepseek-flash"]
+            or ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"]
+        )
+        routine_models = (
+            _resolve_model_list(role_cfg, key="routine_models")
+            or _resolve_model_list(llm_cfg, key="routine_models")
+            or list(models)
         )
 
         raw_temp = role_cfg.get("temperature", llm_cfg.get("temperature", 0.0))
@@ -188,6 +194,7 @@ class PipelineConfig:
             max_events_in_prompt=int(
                 role_cfg.get("max_events_in_prompt", llm_cfg.get("max_events_in_prompt", 60))
             ),
+            routine_models=routine_models,
         )
 
     @staticmethod
@@ -199,13 +206,15 @@ class PipelineConfig:
         return Path(__file__).resolve().parent.parent / "configs"
 
 
-def _resolve_model_list(cfg: dict[str, Any]) -> list[str]:
-    if isinstance(cfg.get("models"), list):
-        models = [str(m).strip().lower() for m in cfg["models"] if str(m).strip()]
+def _resolve_model_list(cfg: dict[str, Any], *, key: str = "models") -> list[str]:
+    if isinstance(cfg.get(key), list):
+        models = [str(m).strip().lower() for m in cfg[key] if str(m).strip()]
         if models:
             return models
-    single = str(cfg.get("model", "")).strip().lower()
-    return [single] if single else []
+    if key == "models":
+        single = str(cfg.get("model", "")).strip().lower()
+        return [single] if single else []
+    return []
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

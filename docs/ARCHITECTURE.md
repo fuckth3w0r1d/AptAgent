@@ -5,13 +5,13 @@
 ```mermaid
 flowchart LR
     A["Label_Index.json + data/"] --> B["Parsers (按文件分组流式加载)"]
-    B --> C["ForensicStore (SQLite 索引 + 本地缓存回放)"]
-    B --> D["Detectors (规则 + Sigma-SQLite + 稀有度异常)"]
-    C --> E["ProvenanceCorrelator (进程树 / 隐式因果 / 跨主机横向 / 登录)"]
+    B --> C["ForensicStore (SQLite v6 索引 + 1场景异步预索引)"]
+    B --> D["Detectors (规则 + 59条离线 Sigma-SQLite + 稀有度异常)"]
+    C --> E["ProvenanceCorrelator (进程树 / 双向文件与横向 / 隐式因果 / 跨窗强IOC缝合)"]
     D --> E
-    E --> F["AgentHarness (Waterfall 预算/降级/Trace + 10个只读取证工具 + ToolResultPruner)"]
+    E --> F["AgentHarness (Waterfall 预算与分级模型路由 + 11个只读取证工具 + ToolResultPruner)"]
     C --> F
-    F --> G["Investigator (受控<=3步) -> 辩证式压缩终审 Verifier (先压缩后截断/基线对照) -> 确定性跨源补全 -> TA Mapper (ATT&CK v19 Top-3)"]
+    F --> G["分级 Investigator (实体级提交) -> 辩证式压缩终审 Verifier (先压缩后截断/基线对照) -> 确定性跨源与生命周期补全 -> 独立 TA Mapper (ATT&CK v19 Top-3)"]
     G --> H["Validation & 原子写出 predict.json + done.txt"]
 ```
 
@@ -38,15 +38,22 @@ flowchart LR
   5. **隐式因果桥接**（串联 `Sysmon:8`/`10`/`eCAR:PROCESS:OPEN` 目标 `target_pid` 进程树，追踪注册表/服务/计划任务载荷落地路径消费者，关联同 `audit:<serial>` 的 Linux `auditd` 记录，并通过 Windows `TargetLogonId` 与用户近邻窗口联合锚定登录会话）；
   6. **跨源镜像关联**（`eCAR` ↔ `Sysmon` ↔ `WinSec` ↔ `Syslog` 同 PID 窄时间窗，以及 `eCAR:FLOW:CONNECT` ↔ `Zeek conn/ssl/files/x509` 证书链）。
 
-### 2.4 轻量 Harness 护栏 (`harness/`)
-- **`TraceRecorder` (`trace.py`)**：追加式 `trace.jsonl` 记录每个阶段、工具调用、Token 与费用，便于快速误差归因（生产容器关闭，绝不写入 `ANSWER_PATH`）。
+### 2.4 轻量 Harness 护栏与流式容错 (`harness/`、`llm/`)
+- **`TraceRecorder` (`trace.py`)**：追加式 `trace.jsonl` 记录每个阶段、工具调用、Token 与费用，便于误差归因（生产容器关闭，绝不写入 `ANSWER_PATH`）。
 - **`ToolResultPruner` (`pruner.py`)**：无模型开销的确定性裁剪器，按去重 + 首尾字符预算均衡（Head+Tail）严格约束每次工具返回行数与字符数，确保头尾锚点在长输出下均完整保留。
-- **`ForensicToolRegistry` (`tools.py`)**：暴露 10 个只读取证工具（`get_scenario_overview`、`query_file_activity`、`query_process_tree`、`query_cross_source_siblings`、`query_host_timeline`、`query_network_flow`、`get_entity_baseline`、`query_lateral_links`、`search_events`、`run_sql`）。`get_scenario_overview` 除主机/日志源/稀有进程/稀有外联 IP 外，直接暴露全场景稀有外部域名、稀有落盘可执行脚本与外部来源登录以辅助零线索主动狩猎；所有主机名自动规范化，时间参数直接兼容 ISO-8601 字符串与 Unix/毫秒时间戳；`get_entity_baseline` 返回实体全场景出现次数、波及主机数、时间跨度、周期性估计与外联 IP 的 DNS/SNI 解析情况；`query_lateral_links` 聚焦出站横向端口（22/135/445/3389/5985/5986）与非系统账号的跨主机跳板线索；当查询命中为空时自动执行参数宽松重试并提供诊断提示。
-- **`AgentHarness` (`middleware.py`)**：纯 Python `Waterfall` 中间件链，统一托管全局动态滚动与单场景费用/时限熔断、不可用模型会话级跳过、按思考档位预估输出费用（余额偏紧时优先在主力模型上 `high → low` 平滑降档，不因单步预算偏紧静默回落至未列入偏好的弱模型）、`reasoning_effort` 安全校正与轨迹录制。
+- **`ForensicToolRegistry` (`tools.py`)**：暴露 11 个只读取证工具（`get_scenario_overview`、`inspect_modality`、`query_file_activity`、`query_process_tree`、`query_cross_source_siblings`、`query_host_timeline`、`query_network_flow`、`get_entity_baseline`、`query_lateral_links`、`search_events`、`run_sql`）。
+  - `get_scenario_overview` 提供全场景多模态取证仪表盘（主机及 IP 映射、时间跨度、高价值安全事件计数、非系统路径优先且跨主机均衡的稀有进程镜像、稀有落盘可执行文件、稀有外联 IP/域名、外部优先的可疑 Web 请求、SMTP 邮件摘要、外部来源登录）；
+  - `inspect_modality` 支持按 `web` / `smtp` / `security` / `persistence` / `auth` / `network` / `bash` 七大安全模态一键定向检索，其中 `network` 模态自动按主机 IP 反查关联 Zeek 传感器流量并覆盖稀有 443/80 外联；
+  - `query_lateral_links` 过滤 Windows 内核常规 `System (pid=4)` 445 文件共享噪声，聚焦非内核横向进程与 `4648`/`4624`/`sshd` 跳板线索；
+  - `get_entity_baseline` 与卷宗基线统计排除被动 Zeek 传感器主机干扰，准确统计真实受影响终端数与周期性。
+- **`OpenAICompatClient` (`llm/client.py`)**：零外部依赖标准库客户端，默认开启 SSE 流式读取（`stream: true` + `stream_options.include_usage`）避免长思考链触发假死超时，若网关返回 400/422 拒绝流式参数或返回非标准 `Content-Type` 时自动记住并切换至非流式/文本 SSE 兼容解析；遇到 `TimeoutError` 不做同参数无效重试，交由上层流水线降档兜底。
+- **`AgentHarness` (`middleware.py`) & `BudgetTracker` (`budget.py`)**：纯 Python `Waterfall` 中间件链，托管 21 场景全局平滑预算分配（`min(rem_cny, default*1.45, fair_share*1.25)`）与单场景时间片保护、精确名与无前缀 basename 兼容模型匹配（同时适配官方小写模型名与第三方带组织前缀名称）、不可用模型会话级跳过与 `reasoning_effort` 合法性保护。
 
-### 2.5 分层调查与职责解耦流水线 (`pipeline/investigative.py`)
-- **Stage 1 · `investigator`（`low`，`max_tokens=4096`）**：基于增强场景稀有度概览与按主链完整保序、次链按置信度配额展示的 Top-6 溯源链，执行受控 `<= 3` 步只读工具取证（零线索场景限制在 `<= 2` 步：概览无异常时 1 步快速交空，发现稀有可疑落盘/外联时最多 2 步核查），补全消费者进程树、实体基线对照、跨主机跳板、前置登录与外部网络流；内置预算感知交卷保护。
-- **Stage 2 · 辩证式压缩终审 `verifier`（`high`，`max_tokens=8192`，预算偏紧时自动降档至 `low`）**：先按高相关链、同失陷主机次链与草案锚点收束候选事件，再执行**先压缩后截断**——按 `Host+PID` 与 `Zeek` 流聚类，将同秒跨源镜像与同 PID 下 `>= 4` 次重复同类行为折叠为带 `span=...s` 跨度的单行动作块并映射为 1-token 短编号 `B1..Bk`，随后按信号与草案优先级截断至块预算内。每个动作块保留完整命令行（至 360 字符）、前端检测 `signal=...` 证据标签与无歧义全场景实体基线 `base=img=N_total(Mhost)`（自动跳过高频系统 shell/运行时以防误导），并将全部日志包裹在 `<TELEMETRY_DATA>` 隔离围栏内以防提示注入。验证器对每个候选进程树平衡评估“真实入侵（H1）”与“常规运维噪声（H0）”，保留攻击活跃窗完整生命周期、受控登录会话链及同主机多阶段/跨主机横向链，排除延迟背景 DLL 与纯良性运维噪声；调用前严格为 `ta_mapper` 预留独立预算，若高思考档位输出被截断，自动在剩余预算与时间允许时以 `low` 档位（`max_tokens=6144`）重试一次。
-- **Stage 2.5 · 确定性精确跨源与生命周期补全**：仅针对已确认的恶意事件（上限 160 条），补充同 `uid`/`fuid` 的 Zeek 关联流记录、同主机同用户 `±4s` 的跨源登录镜像、低频 PID（`<= 30`）在 `±2.5s` 内同动作桶的不同日志源精确镜像，以及已确认低频非守护进程（事件数 `<= 25`）缺失的 `PROC_CREATE`/`PROC_TERM` 进程生命周期端点事件。
-- **Stage 3 · 短编号独立战术映射 `ta_mapper`（`low`，`max_tokens=4096`，最多 80 条代表事件）**：为已确认的恶意事件分配短编号 `E1..Ek`（超限时优先跨全时段均匀采样非 `TERMINATE` 主动作记录，避免截断中后段战术），附带前端高置信 `signal=...` 线索、标准 MITRE ATT&CK v19 企业矩阵 15 战术参考及 `submission_agent/knowledge/attack_v19.py` 动态检索的相关映射指导，要求为每个战术提供 3–6 词直接证据依据（`{"ids":[...],"why":"..."}`）以抑制过度映射，本地确定性还原并严格限定在已确认 ID 集合内，不污染 `P_ID`。
-- 默认模型偏好 `["deepseek-v4.1-flash", "deepseek-flash"]`，预算/时间片耗尽或无 API Key 时自动无报错降级到确定性 P0 溯源输出；支持 `default.json → profile → --config → --patch → 环境变量` 分层覆盖。
+### 2.5 主力 + 辅助分级路由与实体驱动调查流水线 (`pipeline/investigative.py`)
+- **模型分级策略（`deepseek-v4.1-flash` 主力 + `glm-5.3-flash` 辅助）**：
+  - **`glm-5.3-flash`（0.8 / 2.8 元）**：负责无强 P0 线索场景的初始筛查（纯良性场景 1 步零误报快速交空）、无强 P0 场景的多步工具狩猎探索、简单小型攻击链的轻量校验与映射，以及预算偏紧时承接主力模型的优雅降级（避免触发全局 3 元熔断或跌落至弱模型/纯规则）。
+  - **`deepseek-v4.1-flash`（2.0 / 8.0 元）**：负责存在高置信 P0 链（`>= 0.90`）时的精简聚焦调查（`<= 2` 步）、零线索发现攻击后的最终归纳、全量复杂/高置信场景的独立终审 `verifier` 与 ATT&CK v19 `ta_mapper`。
+- **Stage 1 · `investigator`（实体级提交）**：支持输出语义锚点 `confirmed_pids`、`confirmed_uids`、`excluded_pids` 及非 PID 事件 `confirmed_physical_ids`。引擎确定性调用 `query_pid_lifecycle` 与 `query_network_flow` 自动补全每个已确认进程完整生命周期与 Zeek 关联流，过滤未命中的常规内核 `pid in {0,1,4}` SMB 噪声，且 `excluded_pids` 仅用于剔除低置信 P0 噪声，绝不屏蔽 `>= 0.90` 高置信 P0 证据链进入终审。
+- **Stage 2 · 辩证式压缩终审 `verifier`（`low`，`max_tokens=6144`，上限 45 动作块）**：先按高相关链、4 小时时间窗内的同失陷主机次链与草案锚点收束候选事件，再执行先压缩后截断——按 `Host+PID` 与 `Zeek` 流聚类为短编号动作块 `B1..Bk`，附带前端检测 `signal=...` 与无歧义终端基线 `base=...`，在 `<TELEMETRY_DATA>` 隔离围栏内平衡裁决真实入侵（H1）与常规运维噪声（H0）；严格为 `ta_mapper` 预留独立预算，若主调用异常或无有效 JSON，自动以 `reasoning_effort="none"` 兜底重试一次。
+- **Stage 2.5 · 确定性精确跨源与生命周期补全**：针对已确认恶意事件（上限 160 条），补充同 `uid`/`fuid` 的 Zeek 关联流记录、非内核进程外联流对应的 Zeek 镜像、同主机同用户 `±4s` 跨源登录镜像、低频 PID（`<= 30`）在 `±2.5s` 内同动作桶的跨源精确镜像，以及已确认低频非守护进程（事件数 `<= 25`）缺失的 `PROC_CREATE`/`PROC_TERM` 生命周期端点事件。
+- **Stage 3 · 短编号独立战术映射 `ta_mapper`（`low`，`max_tokens=4096`，最多 80 条代表事件）**：为已确认恶意事件分配短编号 `E1..Ek`，附带高置信 `signal=...`、ATT&CK v19 企业矩阵 15 战术（含 `TA0005` 与 `TA0112` 区分）及 `submission_agent/knowledge/attack_v19.py` 动态检索的映射指导，要求为每个战术给出 3–6 词直接证据依据并严格限定在已确认 ID 集合内。

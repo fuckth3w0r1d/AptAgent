@@ -25,16 +25,16 @@ AptAgent/
 │   ├── store/                 # [模块 P0] 轻量 SQLite 取证索引与本地缓存回放
 │   ├── detectors/             # [模块 B] 插件化检测器（高置信规则 + 场景稀有度异常 + 过滤）
 │   ├── correlator/            # [模块 C] 进程树/跨源/网络流/登录溯源关联
-│   ├── harness/               # [模块 P1/P2] 追加式 Trace、确定性 ToolResultPruner、8 个只读取证工具、Waterfall 护栏
-│   ├── llm/                   # [模块 D] 官方模型目录、费用/时间预算守卫、OpenAI 兼容客户端、Prompt 管理
-│   ├── pipeline/              # [模块 E] 分层调查 Agent (investigative) / 单轮 Hybrid / Legacy 可插拔策略
+│   ├── harness/               # [模块 P1/P2] 追加式 Trace、确定性 ToolResultPruner、11 个只读取证工具、Waterfall 护栏
+│   ├── llm/                   # [模块 D] 官方模型目录、费用/时间预算守卫、OpenAI 兼容流式客户端、Prompt 管理
+│   ├── pipeline/              # [模块 E] 分级路由调查 Agent (investigative) / 单轮 Hybrid / Legacy 可插拔策略
 │   └── utils/                 # 日志与通用工具
 ├── configs/                   # 声明式实验配置（default.json 与 profiles/*.json）
 ├── scoring/                   # 官方评分器 score_predictions_v2.py（原样保留）
 ├── scripts/                   # 本地评测、误差诊断、Docker 验证与 tar 提交打包脚本
-├── tests/                     # 单元测试与官方契约集成测试（零第三方依赖）
+├── tests/                     # 单元测试与官方契约集成测试
 ├── docs/                      # 赛题要点、架构设计、字段说明与实验记录
-├── Dockerfile                 # 官方契约 v2 兼容镜像（默认纯标准库，按需固定 requirements.txt）
+├── Dockerfile                 # 官方契约 v2 兼容镜像（离线锁定 requirements.txt）
 ├── Makefile                   # 常用研发、评测与打包命令
 └── competition-rule.md        # 官方赛题说明原文
 ```

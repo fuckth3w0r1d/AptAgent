@@ -161,21 +161,33 @@ class AgentHarness:
         req: LLMCallRequest,
         nxt: Callable[[LLMCallRequest], LLMResponse | None],
     ) -> LLMResponse | None:
-        avail = [m.strip().lower() for m in req.available_models if m.strip()]
+        avail = [m.strip() for m in req.available_models if m.strip()]
         if not avail:
             return None
-        avail_set = set(avail)
-        ordered = [m.strip().lower() for m in req.preferred_models if m.strip().lower() in avail_set]
+        exact_map = {m.lower(): m for m in avail}
+        base_map: dict[str, str] = {}
+        for m in avail:
+            base_map.setdefault(m.lower().rsplit("/", 1)[-1], m)
+
+        ordered: list[str] = []
+        seen_ord: set[str] = set()
+        for pref in req.preferred_models:
+            key = pref.strip().lower()
+            matched = exact_map.get(key) or base_map.get(key.rsplit("/", 1)[-1])
+            if matched and matched not in seen_ord:
+                seen_ord.add(matched)
+                ordered.append(matched)
+
         fallback_models = sorted(
-            (m for m in dict.fromkeys(avail) if m not in ordered),
+            (m for m in dict.fromkeys(avail) if m not in seen_ord),
             key=lambda m: (
                 get_model_spec(m).input_cny_per_million + get_model_spec(m).output_cny_per_million
             ),
         )
         unavailable = getattr(self.llm_client, "unavailable_models", ())
-        healthy_preferred = [m for m in ordered if m not in unavailable]
+        healthy_preferred = [m for m in ordered if m.lower() not in unavailable]
         candidates = healthy_preferred if healthy_preferred else [
-            m for m in fallback_models if m not in unavailable
+            m for m in fallback_models if m.lower() not in unavailable
         ]
 
         approx_in = max(100, sum(len(msg.get("content", "")) for msg in req.messages) // 3)
@@ -183,7 +195,11 @@ class AgentHarness:
         per_model_map = {k.strip().lower(): v for k, v in req.model_reasoning_effort.items()}
 
         for candidate in candidates:
-            desired = per_model_map.get(candidate, base_effort)
+            cand_low = candidate.lower()
+            desired = per_model_map.get(
+                cand_low,
+                per_model_map.get(cand_low.rsplit("/", 1)[-1], base_effort),
+            )
             eff = safe_reasoning_effort(candidate, desired)
             effort_out_cap = 4200 if eff in {"high", "max"} else (2400 if eff == "medium" else 1400)
             est_cost = estimate_cost_cny(candidate, approx_in, min(req.max_tokens, effort_out_cap))

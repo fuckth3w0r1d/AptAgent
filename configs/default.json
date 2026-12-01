@@ -23,33 +23,40 @@
     "max_tree_events_per_seed": 60
   },
   "harness": {
-    "max_investigation_steps": 3,
+    "max_investigation_steps": 5,
     "max_tool_calls_per_step": 3,
-    "pruner_max_rows": 26,
+    "pruner_max_rows": 28,
     "pruner_max_line_chars": 280,
-    "pruner_max_total_chars": 4800,
+    "pruner_max_total_chars": 5200,
     "enable_strong_verifier": true,
     "enable_ta_mapper": true
   },
   "llm": {
-    "models": ["deepseek-v4.1-flash", "deepseek-flash"],
+    "models": ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
+    "routine_models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
     "reasoning_effort": "low",
-    "timeout_seconds": 120,
-    "max_retries": 2,
+    "timeout_seconds": 100,
+    "max_retries": 1,
     "max_tokens": 4096,
     "temperature": 0.0,
     "roles": {
       "investigator": {
+        "models": ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
+        "routine_models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
         "reasoning_effort": "low",
         "max_tokens": 4096,
-        "max_events_in_prompt": 50
+        "max_events_in_prompt": 55
       },
       "verifier": {
-        "reasoning_effort": "high",
-        "max_tokens": 8192,
+        "models": ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
+        "routine_models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
+        "reasoning_effort": "low",
+        "max_tokens": 6144,
         "max_events_in_prompt": 80
       },
       "ta_mapper": {
+        "models": ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
+        "routine_models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
         "reasoning_effort": "low",
         "max_tokens": 4096,
         "max_events_in_prompt": 80

@@ -88,6 +88,14 @@ class ForensicToolRegistry:
         )
         self.register(
             ToolSpec(
+                name="inspect_modality",
+                signature="modality: 'web'|'smtp'|'security'|'persistence'|'auth'|'network'|'bash', host?: str, limit?: int",
+                description="Inspect notable anomalies in a specific log modality across the scenario (or one host): web exploits/webshells, SMTP phishing, high-value WinSec/Sysmon security events, persistence artifacts, external/explicit-cred logins, unusual network/SMB/DCE-RPC/Kerberos flows, or non-trivial bash/sudo commands.",
+                handler=self._handle_inspect_modality,
+            )
+        )
+        self.register(
+            ToolSpec(
                 name="get_entity_baseline",
                 signature="image_path?: str, target_path?: str, dst_ip?: str, domain?: str, host?: str",
                 description="Check scenario-wide frequency, host spread, time span, and periodicity of a binary, DLL/file, IP, or domain to separate rare attacks from routine admin noise.",
@@ -164,6 +172,38 @@ class ForensicToolRegistry:
                 handler=self._handle_run_sql,
             )
         )
+
+    def _handle_inspect_modality(self, args: dict[str, Any]) -> list[NormalizedEvent] | PrunedToolResult:
+        modality = str(args.get("modality", "")).strip().lower()
+        host = normalize_host(str(args.get("host", ""))) if args.get("host") else ""
+        limit = max(5, min(40, int(args.get("limit", 25))))
+        valid = {"web", "smtp", "security", "persistence", "auth", "network", "bash"}
+        if modality not in valid:
+            return PrunedToolResult(
+                text=f"[error] invalid modality={modality!r}; choose one of {sorted(valid)}",
+                total_items=0,
+                kept_items=0,
+                observed_ids=[],
+                truncated=False,
+            )
+        events = self.store.query_modality(modality, host=host, limit=limit)
+        if not events and host:
+            return PrunedToolResult(
+                text=f"(no notable {modality} events on host={host}; omit host to inspect scenario-wide)",
+                total_items=0,
+                kept_items=0,
+                observed_ids=[],
+                truncated=False,
+            )
+        if not events:
+            return PrunedToolResult(
+                text=f"(no notable {modality} events found in this scenario)",
+                total_items=0,
+                kept_items=0,
+                observed_ids=[],
+                truncated=False,
+            )
+        return events
 
     def _handle_entity_baseline(self, args: dict[str, Any]) -> dict[str, Any]:
         return self.store.query_entity_baseline(

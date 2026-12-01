@@ -19,6 +19,7 @@ from submission_agent.llm import (
     build_ta_mapper_messages,
 )
 from submission_agent.parsers import iter_normalized_events
+from submission_agent.parsers.common import normalize_host, parse_iso_timestamp
 from submission_agent.pipeline.base import AnalyzerRegistry, BaseAnalyzer, ScenarioRunContext
 from submission_agent.schema import AttackChain, CandidateHit, NormalizedEvent, ScenarioPrediction
 from submission_agent.store import ForensicStore, compute_source_fingerprint
@@ -210,9 +211,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         out_cfg: dict[str, Any],
         hit_reasons_by_id: dict[str, list[str]] | None = None,
     ) -> tuple[ScenarioPrediction | None, int, bool, bool]:
-        max_steps = max(1, int(harness_cfg.get("max_investigation_steps", 4)))
-        if not chains:
-            max_steps = min(max_steps, 2)
+        base_max_steps = max(1, int(harness_cfg.get("max_investigation_steps", 5)))
+        complex_scenario = _is_complex_scenario(chains)
+        has_strong_p0 = bool(chains and chains[0].score >= 0.90)
+        max_steps = min(base_max_steps, 2 if has_strong_p0 else 4)
         max_calls_per_step = max(1, int(harness_cfg.get("max_tool_calls_per_step", 3)))
         enable_verifier = bool(harness_cfg.get("enable_strong_verifier", True))
         enable_ta_mapper = bool(harness_cfg.get("enable_ta_mapper", True))
@@ -220,6 +222,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         inv_role = ctx.config.resolve_llm_role("investigator")
         ver_role = ctx.config.resolve_llm_role("verifier")
         ta_role = ctx.config.resolve_llm_role("ta_mapper")
+        escalated_hunt = False
 
         selected_chains = _select_diverse_chains(chains, limit=6)
         seed_chain_ids: list[str] = []
@@ -246,20 +249,22 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         )
 
         inv_budget_cap = (
-            ctx.scenario_budget_cny * 0.50
+            ctx.scenario_budget_cny * 0.45
             if (enable_verifier or enable_ta_mapper)
             else ctx.scenario_budget_cny
         )
 
         draft_ids: list[str] | None = None
         draft_tactics: dict[str, list[str]] | None = None
+        excluded_pids: set[tuple[str, str]] = set()
         storyline_summary = ""
         steps_run = 0
         conclude_requested = False
 
         for step in range(1, max_steps + 1):
             remaining_inv_budget = max(0.0, inv_budget_cap - harness.scenario_spent_cny)
-            if step == max_steps or conclude_requested:
+            is_final_turn = step == max_steps or conclude_requested
+            if is_final_turn:
                 call_budget = min(
                     harness.scenario_budget_remaining_cny,
                     max(remaining_inv_budget, harness.scenario_budget_remaining_cny * 0.65),
@@ -269,11 +274,17 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             if call_budget <= 0.0:
                 break
 
+            step_models = (
+                inv_role.models
+                if (has_strong_p0 or (is_final_turn and (escalated_hunt or not enable_verifier)))
+                else (inv_role.routine_models or inv_role.models)
+            )
+
             resp = harness.call_llm(
                 LLMCallRequest(
                     role=inv_role.role,
                     messages=messages,
-                    preferred_models=inv_role.models,
+                    preferred_models=step_models,
                     available_models=ctx.runtime_env.openai_models,
                     reasoning_effort=inv_role.reasoning_effort,
                     model_reasoning_effort=inv_role.model_reasoning_effort,
@@ -291,12 +302,20 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             action = str(payload.get("action", "")).strip().lower()
 
             if action == "conclude" or (
-                action != "tool_call" and "confirmed_physical_ids" in payload
+                action != "tool_call"
+                and (
+                    "confirmed_physical_ids" in payload
+                    or "confirmed_pids" in payload
+                    or "confirmed_uids" in payload
+                )
             ):
-                draft_ids, draft_tactics = _parse_prediction_fields(
+                draft_ids, draft_tactics, excluded_pids = _expand_entity_commit(
                     payload,
-                    allowed_ids=seen_dossier,
+                    store=store,
+                    seen_dossier=seen_dossier,
+                    dossier_ids=dossier_ids,
                     out_cfg=out_cfg,
+                    hit_reasons_by_id=hit_reasons_by_id,
                 )
                 storyline_summary = str(
                     payload.get("storyline_summary") or payload.get("brief_reasoning") or ""
@@ -307,6 +326,8 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 calls = payload.get("calls")
                 if not isinstance(calls, list) or not calls:
                     break
+                if not chains:
+                    escalated_hunt = True
                 messages.append({"role": "assistant", "content": resp.content})
                 tool_outputs: list[str] = []
                 for call in calls[:max_calls_per_step]:
@@ -322,10 +343,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     tool_outputs.append(f"### Tool Result: {tname}({targs})\n{tres.text}")
 
                 rem_after = inv_budget_cap - harness.scenario_spent_cny
-                if step == max_steps - 1 or rem_after < 0.030:
+                if step == max_steps - 1 or rem_after < 0.018:
                     conclude_requested = True
                     tool_outputs.append(
-                        "\nFINAL STEP NEXT: Respond with action='conclude' and your confirmed_physical_ids + ta_physical_ids JSON."
+                        "\nFINAL STEP NEXT: Respond with action='conclude' using confirmed_pids, confirmed_uids, confirmed_physical_ids, and excluded_pids JSON."
                     )
                 messages.append({"role": "user", "content": "\n\n".join(tool_outputs)})
             else:
@@ -343,18 +364,54 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         final_ids = list(draft_ids)
         final_tactics = dict(draft_tactics)
         next_step = steps_run + 1
-        ta_reserve = min(0.022, ctx.scenario_budget_cny * 0.18) if enable_ta_mapper else 0.0
+        ta_reserve = min(0.018, ctx.scenario_budget_cny * 0.16) if enable_ta_mapper else 0.0
 
-        if enable_verifier and seen_dossier and harness.scenario_budget_remaining_cny > 0.0:
+        if (
+            enable_verifier
+            and seen_dossier
+            and (draft_ids or chains)
+            and harness.scenario_budget_remaining_cny > 0.0
+        ):
             top_chain_score = chains[0].score if chains else 0.0
             rel_floor = max(0.85, top_chain_score - 0.12) if top_chain_score >= 0.85 else 0.78
             draft_set = set(draft_ids)
             draft_evts_map = store.get_events_by_ids(draft_ids) if draft_ids else {}
             draft_hosts = {e.host for e in draft_evts_map.values() if e.host and not e.source_type.startswith("zeek_")}
-            relevant_chain_ids: list[str] = []
+            core_ts_values = [
+                e.timestamp
+                for e in draft_evts_map.values()
+                if e.timestamp is not None
+            ]
             for chain in selected_chains:
+                if chain.score >= rel_floor:
+                    if chain.start_ts is not None:
+                        core_ts_values.append(chain.start_ts)
+                    if chain.end_ts is not None:
+                        core_ts_values.append(chain.end_ts)
+            core_min_ts = min(core_ts_values) if core_ts_values else None
+            core_max_ts = max(core_ts_values) if core_ts_values else None
+            relevant_chain_ids: list[str] = []
+            protected_chain_ids: set[str] = set()
+            for chain in selected_chains:
+                if chain.score >= 0.90:
+                    protected_chain_ids.update(chain.member_ids)
                 chain_hosts_set = set(chain.hosts or ([chain.host] if chain.host else []))
-                same_compromised_host = bool(draft_hosts.intersection(chain_hosts_set)) and chain.score >= 0.78
+                temporally_close = True
+                if (
+                    core_min_ts is not None
+                    and core_max_ts is not None
+                    and chain.start_ts is not None
+                    and chain.end_ts is not None
+                ):
+                    temporally_close = (
+                        chain.end_ts >= core_min_ts - 14400.0
+                        and chain.start_ts <= core_max_ts + 14400.0
+                    )
+                same_compromised_host = (
+                    bool(draft_hosts.intersection(chain_hosts_set))
+                    and chain.score >= 0.78
+                    and temporally_close
+                )
                 if (
                     chain.score >= rel_floor
                     or len(chain.hosts) > 1
@@ -367,8 +424,8 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             if not anchor_ids:
                 anchor_ids = list(seed_chain_ids)
 
-            max_verifier_blocks = min(ver_role.max_events_in_prompt, 50)
-            max_raw_verifier = max(max_verifier_blocks * 3, 150)
+            max_verifier_blocks = min(ver_role.max_events_in_prompt, 45)
+            max_raw_verifier = max(max_verifier_blocks * 3, 135)
             hit_reasons = hit_reasons_by_id or {}
             if len(anchor_ids) < max_raw_verifier:
                 anchor_map = store.get_events_by_ids(anchor_ids)
@@ -377,7 +434,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 anchor_uids = {e.uid for e in anchor_map.values() if e.uid}
                 extra_candidates = [pid for pid in dossier_ids if pid not in anchor_map]
                 if extra_candidates:
-                    extra_map = store.get_events_by_ids(extra_candidates[:160])
+                    extra_map = store.get_events_by_ids(extra_candidates[:200])
                     for pid in extra_candidates:
                         evt = extra_map.get(pid)
                         if evt is None:
@@ -394,7 +451,19 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
 
             prioritized_ids = list(dict.fromkeys(anchor_ids))[:max_raw_verifier]
             dossier_map = store.get_events_by_ids(prioritized_ids)
-            dossier_events = [dossier_map[pid] for pid in prioritized_ids if pid in dossier_map]
+            if excluded_pids:
+                dossier_events = [
+                    dossier_map[pid]
+                    for pid in prioritized_ids
+                    if pid in dossier_map
+                    and (
+                        pid in draft_set
+                        or pid in protected_chain_ids
+                        or (dossier_map[pid].host, dossier_map[pid].pid) not in excluded_pids
+                    )
+                ]
+            else:
+                dossier_events = [dossier_map[pid] for pid in prioritized_ids if pid in dossier_map]
             if dossier_events:
                 baseline_by_id = store.compute_events_baseline(dossier_events)
                 v_messages, block_id_map = build_strong_verifier_messages(
@@ -414,11 +483,23 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 )
                 if ver_budget < 0.014:
                     ver_budget = harness.scenario_budget_remaining_cny * 0.75
+                use_strong_ver = (
+                    complex_scenario
+                    or escalated_hunt
+                    or len(draft_ids) > 12
+                    or any(c.score >= 0.85 for c in chains)
+                )
+                strong_ver_only = [m for m in ver_role.models if "glm" not in m.lower()] or ver_role.models
+                ver_models = (
+                    (strong_ver_only if ver_budget >= 0.025 else ver_role.models)
+                    if use_strong_ver
+                    else (ver_role.routine_models or ver_role.models)
+                )
                 v_resp = harness.call_llm(
                     LLMCallRequest(
                         role=ver_role.role,
                         messages=v_messages,
-                        preferred_models=ver_role.models,
+                        preferred_models=ver_models,
                         available_models=ctx.runtime_env.openai_models,
                         reasoning_effort=ver_role.reasoning_effort,
                         model_reasoning_effort=ver_role.model_reasoning_effort,
@@ -443,11 +524,15 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
 
                 if (
                     parsed_ids is None
-                    and v_resp is not None
-                    and v_resp.reasoning_effort != "low"
+                    and not (v_resp is not None and v_resp.reasoning_effort == "none")
                     and harness.scenario_budget_remaining_cny > 0.0
                     and harness.scenario_time_remaining_seconds >= 12.0
                 ):
+                    retry_effort = (
+                        "low"
+                        if (v_resp is not None and v_resp.reasoning_effort not in {"low", "none"})
+                        else "none"
+                    )
                     retry_budget = max(
                         harness.scenario_budget_remaining_cny - ta_reserve,
                         harness.scenario_budget_remaining_cny * 0.75,
@@ -458,7 +543,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                             messages=v_messages,
                             preferred_models=ver_role.models,
                             available_models=ctx.runtime_env.openai_models,
-                            reasoning_effort="low",
+                            reasoning_effort=retry_effort,
                             model_reasoning_effort={},
                             max_tokens=min(ver_role.max_tokens, 6144),
                             temperature=ver_role.temperature,
@@ -484,7 +569,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     verifier_used = True
 
         if final_ids and (steps_run > 0 or verifier_used):
-            max_ids = int(out_cfg.get("max_physical_ids", 80))
+            max_ids = int(out_cfg.get("max_physical_ids", 160))
             final_ids = _complete_exact_mirrors(store, final_ids, max_ids=max_ids)
 
         final_id_set = set(final_ids)
@@ -506,11 +591,23 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     max_events=ta_role.max_events_in_prompt,
                     hit_reasons_by_id=hit_reasons_by_id,
                 )
+                non_sensor_hosts = {
+                    e.host for e in confirmed_events if e.host and not e.source_type.startswith("zeek_")
+                }
+                hit_map = hit_reasons_by_id or {}
+                distinct_signals = {r for pid in final_ids for r in hit_map.get(pid, [])}
+                use_strong_ta = (
+                    escalated_hunt
+                    or len(non_sensor_hosts) >= 2
+                    or len(confirmed_events) > 8
+                    or len(distinct_signals) >= 2
+                )
+                ta_models = ta_role.models if use_strong_ta else (ta_role.routine_models or ta_role.models)
                 ta_resp = harness.call_llm(
                     LLMCallRequest(
                         role=ta_role.role,
                         messages=ta_messages,
-                        preferred_models=ta_role.models,
+                        preferred_models=ta_models,
                         available_models=ctx.runtime_env.openai_models,
                         reasoning_effort=ta_role.reasoning_effort,
                         model_reasoning_effort=ta_role.model_reasoning_effort,
@@ -666,7 +763,12 @@ def _complete_exact_mirrors(
             continue
 
         bucket = evt.action_bucket()
-        if bucket.startswith("FLOW:") and evt.dst_ip and evt.timestamp is not None:
+        if (
+            bucket.startswith("FLOW:")
+            and evt.dst_ip
+            and evt.timestamp is not None
+            and evt.pid not in {"0", "1", "4"}
+        ):
             siblings = store.query_cross_source_siblings(evt, window_seconds=3.0, limit=12)
             matched_zeek_keys: set[str] = set()
             for sib in siblings:
@@ -794,6 +896,131 @@ def _extract_zeek_links(evt: NormalizedEvent, out: set[str]) -> None:
         for item in chain:
             if isinstance(item, str) and item:
                 out.add(item)
+
+
+def _is_complex_scenario(chains: list[AttackChain]) -> bool:
+    if not chains:
+        return False
+    top = chains[0]
+    if len(top.hosts) > 1 or len(top.member_ids) > 35:
+        return True
+    strong_hosts = {
+        h
+        for c in chains[:6]
+        if c.score >= 0.85
+        for h in (c.hosts or ([c.host] if c.host else []))
+    }
+    return len(strong_hosts) >= 2
+
+
+def _parse_anchor_ts(raw_val: Any) -> float | None:
+    if raw_val is None or raw_val == "" or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, (int, float)):
+        num = float(raw_val)
+        return num / 1000.0 if abs(num) > 1e12 else num
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        return num / 1000.0 if abs(num) > 1e12 else num
+    except ValueError:
+        return parse_iso_timestamp(text)
+
+
+def _is_routine_kernel_smb(evt: NormalizedEvent, hit_reasons: dict[str, list[str]]) -> bool:
+    if evt.physical_id in hit_reasons:
+        return False
+    if evt.pid not in {"0", "1", "4"}:
+        return False
+    if not evt.action_bucket().startswith("FLOW:"):
+        return False
+    if evt.dst_port not in {"445", "139", "135"}:
+        return False
+    dst = evt.dst_ip or ""
+    return dst.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31.", "127."))
+
+
+def _expand_entity_commit(
+    payload: dict[str, Any],
+    *,
+    store: ForensicStore,
+    seen_dossier: set[str],
+    dossier_ids: list[str],
+    out_cfg: dict[str, Any],
+    hit_reasons_by_id: dict[str, list[str]] | None = None,
+) -> tuple[list[str] | None, dict[str, list[str]] | None, set[tuple[str, str]]]:
+    raw_confirmed = payload.get("confirmed_physical_ids")
+    raw_pids = payload.get("confirmed_pids")
+    raw_uids = payload.get("confirmed_uids")
+    if (
+        not isinstance(raw_confirmed, list)
+        and not isinstance(raw_pids, list)
+        and not isinstance(raw_uids, list)
+    ):
+        return None, None, set()
+
+    max_ids = int(out_cfg.get("max_physical_ids", 160))
+    hit_reasons = hit_reasons_by_id or {}
+    excluded_pids: set[tuple[str, str]] = set()
+    raw_excluded = payload.get("excluded_pids")
+    if isinstance(raw_excluded, list):
+        for item in raw_excluded:
+            if isinstance(item, dict):
+                eh = normalize_host(str(item.get("host", "")))
+                ep = str(item.get("pid", "")).strip()
+                if eh and ep:
+                    excluded_pids.add((eh, ep))
+
+    confirmed: list[str] = []
+    seen_conf: set[str] = set()
+
+    def _add_id(eid: str) -> None:
+        if not eid or eid in seen_conf or len(confirmed) >= max_ids:
+            return
+        seen_conf.add(eid)
+        confirmed.append(eid)
+        if eid not in seen_dossier:
+            seen_dossier.add(eid)
+            dossier_ids.append(eid)
+
+    if isinstance(raw_confirmed, list):
+        direct_strs = [item.strip() for item in raw_confirmed if isinstance(item, str) and item.strip()]
+        direct_map = store.get_events_by_ids(direct_strs[:max_ids]) if direct_strs else {}
+        for eid in direct_strs:
+            evt = direct_map.get(eid)
+            if evt is None:
+                continue
+            if _is_routine_kernel_smb(evt, hit_reasons):
+                continue
+            _add_id(eid)
+
+    if isinstance(raw_pids, list):
+        for item in raw_pids[:20]:
+            if not isinstance(item, dict):
+                continue
+            host = normalize_host(str(item.get("host", "")))
+            pid = str(item.get("pid", "")).strip()
+            if not host or not pid or (host, pid) in excluded_pids:
+                continue
+            anchor_ts = _parse_anchor_ts(item.get("anchor_ts"))
+            for evt in store.query_pid_lifecycle(host, pid, anchor_ts=anchor_ts, limit=45):
+                _add_id(evt.physical_id)
+
+    if isinstance(raw_uids, list):
+        for raw_uid in raw_uids[:20]:
+            if not isinstance(raw_uid, str) or not raw_uid.strip():
+                continue
+            for evt in store.query_network_flow(uid=raw_uid.strip(), limit=25):
+                _add_id(evt.physical_id)
+
+    ta_map = _parse_ta_map(payload, allowed_ids=seen_dossier, out_cfg=out_cfg) or {}
+    for ids in ta_map.values():
+        for eid in ids:
+            _add_id(eid)
+
+    return confirmed, ta_map, excluded_pids
 
 
 def _parse_prediction_fields(

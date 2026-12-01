@@ -334,11 +334,18 @@ class TestStoreAndHarness(unittest.TestCase):
             inv_role = cfg.resolve_llm_role("investigator")
             ver_role = cfg.resolve_llm_role("verifier")
             custom_role = cfg.resolve_llm_role("custom_ta_mapper")
-            self.assertEqual(inv_role.models, ["deepseek-v4.1-flash", "deepseek-flash"])
+            self.assertEqual(inv_role.models, ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"])
+            self.assertEqual(
+                inv_role.routine_models,
+                ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
+            )
             self.assertEqual(inv_role.reasoning_effort, "low")
             self.assertEqual(ver_role.models, ["deepseek-v4.1-flash", "hy4"])
             self.assertEqual(ver_role.reasoning_effort, "high")
-            self.assertEqual(custom_role.models, ["deepseek-v4.1-flash", "deepseek-flash"])
+            self.assertEqual(
+                custom_role.models,
+                ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
+            )
             self.assertEqual(custom_role.reasoning_effort, "low")
 
     def test_tiered_investigative_pipeline_with_mock_llm_and_scorer(self) -> None:
@@ -454,6 +461,8 @@ class TestStoreAndHarness(unittest.TestCase):
             )
 
             cfg = PipelineConfig.load(profile="default")
+            cfg.llm["roles"]["verifier"]["reasoning_effort"] = "high"
+            cfg.llm["roles"]["verifier"]["max_tokens"] = 8192
             env = RuntimeEnv(
                 answer_path=str(answer_root),
                 data_path=str(data_root),
@@ -1002,6 +1011,8 @@ class TestStoreAndHarness(unittest.TestCase):
             )
 
             cfg = PipelineConfig.load(profile="default")
+            cfg.llm["roles"]["verifier"]["reasoning_effort"] = "high"
+            cfg.llm["roles"]["verifier"]["max_tokens"] = 8192
             env = RuntimeEnv(
                 answer_path=str(answer_root),
                 data_path=str(data_root),

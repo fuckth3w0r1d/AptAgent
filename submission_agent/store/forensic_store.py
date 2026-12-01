@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -106,6 +107,107 @@ def _estimate_periodicity(timestamps: list[float]) -> float | None:
     if (variance**0.5) / mean_gap <= 0.25:
         return round(mean_gap, 1)
     return None
+
+
+_SUSPICIOUS_IMAGE_DIRS = (
+    "\\users\\",
+    "\\temp\\",
+    "\\tmp\\",
+    "\\programdata\\",
+    "\\appdata\\",
+    "\\public\\",
+    "\\downloads\\",
+    "/tmp/",
+    "/dev/shm/",
+    "/var/tmp/",
+    "/usr/local/",
+    "/opt/",
+    "/home/",
+    "/root/",
+    "/var/www/",
+)
+_STANDARD_UNIX_BIN_PREFIXES = ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/")
+_HIGH_VALUE_SECURITY_EVENT_TYPES = (
+    "Sysmon:7",
+    "Sysmon:8",
+    "Sysmon:10",
+    "Sysmon:11",
+    "Sysmon:12",
+    "Sysmon:13",
+    "Sysmon:14",
+    "Sysmon:17",
+    "Sysmon:18",
+    "Sysmon:19",
+    "Sysmon:20",
+    "Sysmon:21",
+    "WinSec:1102",
+    "WinSec:4625",
+    "WinSec:4648",
+    "WinSec:4662",
+    "WinSec:4697",
+    "WinSec:4698",
+    "WinSec:4720",
+    "WinSec:4728",
+    "WinSec:4732",
+    "WinSec:4756",
+    "WinSec:4769",
+    "WinSys:7045",
+    "WinPS:4104",
+    "auditd:EXECVE",
+    "zeek:smtp",
+    "zeek:pe",
+    "zeek:smb_files",
+    "zeek:dce_rpc",
+    "zeek:kerberos",
+)
+_TRIVIAL_BASH_COMMANDS = frozenset({"ls", "ll", "la", "cd", "pwd", "clear", "exit", "history", "logout"})
+
+
+def _fmt_overview_ts(ts: float | None) -> str:
+    if ts is None:
+        return "none"
+    try:
+        return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return str(ts)
+
+
+_COMMON_USER_APPS = frozenset(
+    {
+        "onedrive.exe",
+        "teams.exe",
+        "slack.exe",
+        "zoom.exe",
+        "chromesetup.exe",
+        "vs_installer.exe",
+        "dotnet-sdk-installer.exe",
+        "code.exe",
+        "cargo.exe",
+        "rustc.exe",
+        "kubectl",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+    }
+)
+
+
+def _rank_rare_image(host: str, image_path: str, count: int) -> tuple[int, int, str, str]:
+    low = image_path.lower()
+    base = low.replace("\\", "/").rsplit("/", 1)[-1]
+    if base in _COMMON_USER_APPS:
+        tier = 2
+    elif any(marker in low for marker in _SUSPICIOUS_IMAGE_DIRS):
+        tier = 0
+    elif (
+        low.startswith(_STANDARD_UNIX_BIN_PREFIXES)
+        or "\\windows\\system32\\" in low
+        or "\\windows\\syswow64\\" in low
+    ):
+        tier = 2
+    else:
+        tier = 1
+    return (tier, count, host, image_path)
 
 
 def _is_private_ipv4(ip_str: str) -> bool:
@@ -543,7 +645,7 @@ class ForensicStore:
         ts_row = self.conn.execute(
             "SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM events WHERE ts IS NOT NULL"
         ).fetchone()
-        rare_images = [
+        raw_rare_images = [
             {"host": r["host"], "image_path": r["image_path"], "count": r["cnt"]}
             for r in self.conn.execute(
                 """
@@ -551,14 +653,37 @@ class ForensicStore:
                 FROM events
                 WHERE image_path != '' AND (event_type LIKE '%PROCESS:CREATE%' OR event_type IN ('Sysmon:1', 'WinSec:4688'))
                 GROUP BY host, image_path
-                HAVING cnt <= 3
-                ORDER BY cnt ASC, host ASC
-                LIMIT 25
+                HAVING cnt <= 4
+                ORDER BY cnt ASC
+                LIMIT 160
                 """
             ).fetchall()
         ]
-        rare_ext_ips = [
-            {"dst_ip": r["dst_ip"], "dst_port": r["dst_port"], "count": r["cnt"]}
+        raw_rare_images.sort(
+            key=lambda item: _rank_rare_image(item["host"], item["image_path"], item["count"])
+        )
+        rare_images: list[dict[str, Any]] = []
+        per_host_img: dict[str, int] = defaultdict(int)
+        for item in raw_rare_images:
+            h = item["host"]
+            if per_host_img[h] >= 3:
+                continue
+            per_host_img[h] += 1
+            rare_images.append(item)
+            if len(rare_images) >= 16:
+                break
+
+        hv_ph = ",".join("?" * len(_HIGH_VALUE_SECURITY_EVENT_TYPES))
+        security_counts = [
+            {"event_type": str(r["event_type"]), "count": int(r["cnt"])}
+            for r in self.conn.execute(
+                f"SELECT event_type, COUNT(*) AS cnt FROM events WHERE event_type IN ({hv_ph}) GROUP BY event_type ORDER BY cnt ASC",
+                _HIGH_VALUE_SECURITY_EVENT_TYPES,
+            ).fetchall()
+        ]
+
+        raw_ext_ips = [
+            {"dst_ip": str(r["dst_ip"]), "dst_port": str(r["dst_port"]), "count": int(r["cnt"])}
             for r in self.conn.execute(
                 """
                 SELECT dst_ip, dst_port, COUNT(*) AS cnt
@@ -574,12 +699,21 @@ class ForensicStore:
                   AND dst_ip NOT LIKE '239.%'
                   AND dst_ip NOT LIKE '255.%'
                 GROUP BY dst_ip, dst_port
-                HAVING cnt <= 4
+                HAVING cnt <= 5
                 ORDER BY cnt ASC
-                LIMIT 20
+                LIMIT 40
                 """
             ).fetchall()
         ]
+        raw_ext_ips.sort(
+            key=lambda item: (
+                0 if item["dst_port"] not in {"443", "80", "53"} else 1,
+                item["count"],
+                item["dst_ip"],
+            )
+        )
+        rare_ext_ips = raw_ext_ips[:15]
+
         rare_domains = [
             {"domain": r["domain"], "count": r["cnt"]}
             for r in self.conn.execute(
@@ -595,6 +729,10 @@ class ForensicStore:
                   AND LOWER(domain) NOT LIKE '%windowsupdate.com'
                   AND LOWER(domain) NOT LIKE '%googleapis.com'
                   AND LOWER(domain) NOT LIKE '%digicert.com'
+                  AND LOWER(domain) NOT LIKE '%cloudflare.com'
+                  AND LOWER(domain) NOT LIKE '%amazonaws.com'
+                  AND LOWER(domain) NOT LIKE '%amplitude.com'
+                  AND LOWER(domain) NOT LIKE '%typekit.net'
                 GROUP BY domain
                 HAVING cnt <= 4
                 ORDER BY cnt ASC
@@ -616,6 +754,7 @@ class ForensicStore:
                     OR LOWER(target_path) LIKE '%.bat' OR LOWER(target_path) LIKE '%.sh'
                     OR LOWER(target_path) LIKE '%.php' OR LOWER(target_path) LIKE '%.jsp'
                     OR LOWER(target_path) LIKE '%.aspx' OR LOWER(target_path) LIKE '%.jar'
+                    OR LOWER(target_path) LIKE '%.py'
                   )
                 GROUP BY host, target_path
                 HAVING cnt <= 3
@@ -624,13 +763,51 @@ class ForensicStore:
                 """
             ).fetchall()
         ]
+        web_highlights = [
+            {
+                "host": str(r["host"]),
+                "src_ip": str(r["src_ip"]),
+                "action": str(r["action"]),
+                "url": str(r["url"]),
+                "count": int(r["cnt"]),
+            }
+            for r in self.conn.execute(
+                """
+                SELECT host, src_ip, action, url, COUNT(*) AS cnt
+                FROM events
+                WHERE source_type IN ('web_access', 'zeek_http')
+                  AND url != ''
+                  AND (
+                    UPPER(action) IN ('POST', 'PUT', 'DELETE')
+                    OR LOWER(url) LIKE '%.php%' OR LOWER(url) LIKE '%.jsp%'
+                    OR LOWER(url) LIKE '%.asp%' OR LOWER(url) LIKE '%.sh%'
+                    OR LOWER(url) LIKE '%.exe%' OR LOWER(url) LIKE '%.ps1%'
+                    OR LOWER(url) LIKE '%cmd=%' OR LOWER(url) LIKE '%..%'
+                    OR LOWER(details) LIKE '%status_code=5%'
+                    OR LOWER(details) LIKE '%status_code=401%'
+                    OR LOWER(details) LIKE '%status_code=403%'
+                  )
+                GROUP BY host, src_ip, action, url
+                ORDER BY
+                  CASE WHEN src_ip != '' AND src_ip NOT LIKE '10.%' AND src_ip NOT LIKE '192.168.%' AND src_ip NOT LIKE '127.%' THEN 0 ELSE 1 END ASC,
+                  cnt ASC
+                LIMIT 8
+                """
+            ).fetchall()
+        ]
+        smtp_highlights = [
+            {"src_ip": str(r["src_ip"]), "dst_ip": str(r["dst_ip"]), "summary": str(r["summary"])[:160]}
+            for r in self.conn.execute(
+                "SELECT src_ip, dst_ip, summary FROM events WHERE source_type = 'zeek_smtp' ORDER BY ts ASC LIMIT 6"
+            ).fetchall()
+        ]
         ext_logins = [
             {"host": r["host"], "user": r["user"], "src_ip": r["src_ip"], "event_type": r["event_type"], "count": r["cnt"]}
             for r in self.conn.execute(
                 """
                 SELECT host, user, src_ip, event_type, COUNT(*) AS cnt
                 FROM events
-                WHERE event_type IN ('WinSec:4624', 'syslog:sshd')
+                WHERE event_type IN ('WinSec:4624', 'syslog:sshd', 'eCAR:USER_SESSION:LOGIN')
                   AND src_ip != ''
                   AND src_ip NOT LIKE '10.%'
                   AND src_ip NOT LIKE '192.168.%'
@@ -652,16 +829,20 @@ class ForensicStore:
             "hosts": hosts,
             "host_to_ips": host_ip_map.get("host_to_ips", {}),
             "sources": sources,
+            "security_event_counts": security_counts,
             "rare_process_images": rare_images,
             "rare_external_destinations": rare_ext_ips,
             "rare_external_domains": rare_domains,
             "rare_dropped_files": rare_dropped,
+            "web_highlights": web_highlights,
+            "smtp_highlights": smtp_highlights,
             "external_logins": ext_logins,
         }
 
     def get_scenario_overview_text(self) -> str:
         ov = self.get_scenario_overview()
-        lines = [f"total_events={ov['total_events']}"]
+        span = f"{_fmt_overview_ts(ov.get('min_ts'))}..{_fmt_overview_ts(ov.get('max_ts'))}"
+        lines = [f"total_events={ov['total_events']} | time_range={span}"]
         host_to_ips = ov.get("host_to_ips", {})
         if ov["hosts"]:
             host_parts: list[str] = []
@@ -671,28 +852,292 @@ class ForensicStore:
                 host_parts.append(f"{h['host']}{ip_tag}({h['count']})")
             lines.append("hosts: " + ", ".join(host_parts))
         if ov["sources"]:
-            lines.append("sources: " + ", ".join(f"{s['source_type']}({s['count']})" for s in ov["sources"][:12]))
+            lines.append("sources: " + ", ".join(f"{s['source_type']}({s['count']})" for s in ov["sources"][:14]))
+        if ov.get("security_event_counts"):
+            sec_str = ", ".join(
+                f"{s['event_type']}({s['count']})" for s in ov["security_event_counts"][:16]
+            )
+            lines.append(f"security_signals: {sec_str}")
         if ov["rare_process_images"]:
-            lines.append("rare_images (<=3):")
+            lines.append("notable_rare_images (<=4, non-OS prioritized):")
             for r in ov["rare_process_images"][:12]:
                 lines.append(f"  - {r['host']}: {r['image_path']} (x{r['count']})")
+        if ov["rare_dropped_files"]:
+            lines.append("rare_dropped_files (<=3):")
+            for f in ov["rare_dropped_files"][:8]:
+                lines.append(f"  - {f['host']}: {f['target_path']} (x{f['count']})")
         if ov["rare_external_destinations"]:
-            lines.append("rare_external_ips (<=4):")
+            lines.append("rare_external_ips (<=5):")
             for d in ov["rare_external_destinations"][:10]:
                 lines.append(f"  - {d['dst_ip']}:{d['dst_port']} (x{d['count']})")
         if ov["rare_external_domains"]:
             lines.append("rare_external_domains (<=4):")
             for dm in ov["rare_external_domains"][:8]:
                 lines.append(f"  - {dm['domain']} (x{dm['count']})")
-        if ov["rare_dropped_files"]:
-            lines.append("rare_dropped_files (<=3):")
-            for f in ov["rare_dropped_files"][:8]:
-                lines.append(f"  - {f['host']}: {f['target_path']} (x{f['count']})")
+        if ov.get("web_highlights"):
+            lines.append("notable_web_requests:")
+            for w in ov["web_highlights"][:6]:
+                lines.append(f"  - {w['host']} src={w['src_ip']} {w['action']} {w['url'][:100]} (x{w['count']})")
+        if ov.get("smtp_highlights"):
+            lines.append("smtp_highlights:")
+            for m in ov["smtp_highlights"][:5]:
+                lines.append(f"  - {m['src_ip']}->{m['dst_ip']} {m['summary']}")
         if ov["external_logins"]:
             lines.append("external_logins:")
             for lg in ov["external_logins"][:6]:
                 lines.append(f"  - {lg['host']} {lg['event_type']} user={lg['user']} src={lg['src_ip']} (x{lg['count']})")
         return "\n".join(lines)
+
+    def query_modality(
+        self,
+        modality: str,
+        *,
+        host: str = "",
+        limit: int = 25,
+    ) -> list[NormalizedEvent]:
+        mod = (modality or "").strip().lower()
+        lim = max(5, min(40, int(limit)))
+        host_norm = normalize_host(host) if host else ""
+        host_sql = " AND host = ?" if host_norm else ""
+        host_params: list[Any] = [host_norm] if host_norm else []
+
+        if mod == "web":
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM events
+                WHERE source_type IN ('web_access', 'zeek_http')
+                  AND (
+                    UPPER(action) IN ('POST', 'PUT', 'DELETE')
+                    OR LOWER(url) LIKE '%.php%' OR LOWER(url) LIKE '%.jsp%'
+                    OR LOWER(url) LIKE '%.asp%' OR LOWER(url) LIKE '%.sh%'
+                    OR LOWER(url) LIKE '%.exe%' OR LOWER(url) LIKE '%.ps1%'
+                    OR LOWER(url) LIKE '%cmd=%' OR LOWER(url) LIKE '%..%'
+                    OR LOWER(details) LIKE '%status_code=5%'
+                    OR LOWER(details) LIKE '%status_code=401%'
+                    OR LOWER(details) LIKE '%status_code=403%'
+                    OR (src_ip != '' AND src_ip NOT LIKE '10.%' AND src_ip NOT LIKE '192.168.%' AND src_ip NOT LIKE '127.%')
+                  ){host_sql}
+                ORDER BY ts ASC
+                LIMIT ?
+                """,
+                [*host_params, lim],
+            ).fetchall()
+            if not rows:
+                rows = self.conn.execute(
+                    f"SELECT * FROM events WHERE source_type IN ('web_access', 'zeek_http'){host_sql} ORDER BY ts ASC LIMIT ?",
+                    [*host_params, lim],
+                ).fetchall()
+            return [_row_to_event(r) for r in rows]
+
+        if mod == "smtp":
+            rows = self.conn.execute(
+                f"SELECT * FROM events WHERE source_type = 'zeek_smtp'{host_sql} ORDER BY ts ASC LIMIT ?",
+                [*host_params, lim],
+            ).fetchall()
+            return [_row_to_event(r) for r in rows]
+
+        if mod == "security":
+            sec_types = (
+                "Sysmon:8",
+                "Sysmon:10",
+                "Sysmon:17",
+                "Sysmon:18",
+                "Sysmon:19",
+                "Sysmon:20",
+                "Sysmon:21",
+                "WinSec:1102",
+                "WinSec:4648",
+                "WinSec:4662",
+                "WinSec:4697",
+                "WinSec:4698",
+                "WinSec:4720",
+                "WinSec:4728",
+                "WinSec:4732",
+                "WinSec:4756",
+                "WinSec:4769",
+                "WinSys:7045",
+                "WinPS:4104",
+                "auditd:EXECVE",
+            )
+            ph = ",".join("?" * len(sec_types))
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM events
+                WHERE event_type IN ({ph})
+                  AND NOT (event_type IN ('WinSec:4648', 'WinSec:4769') AND (user LIKE '%$' OR UPPER(user) = 'SYSTEM')){host_sql}
+                ORDER BY ts ASC
+                LIMIT ?
+                """,
+                [*sec_types, *host_params, lim],
+            ).fetchall()
+            return [_row_to_event(r) for r in rows]
+
+        if mod == "persistence":
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM events
+                WHERE (
+                  event_type IN ('Sysmon:12', 'Sysmon:13', 'Sysmon:14', 'Sysmon:19', 'Sysmon:20', 'Sysmon:21', 'WinSec:4697', 'WinSec:4698', 'WinSys:7045')
+                  OR (event_type LIKE '%REGISTRY:%' AND (
+                    LOWER(target_path) LIKE '%\\run%' OR LOWER(target_path) LIKE '%\\services\\%'
+                    OR LOWER(target_path) LIKE '%winlogon%' OR LOWER(target_path) LIKE '%image file execution%'
+                    OR LOWER(target_path) LIKE '%security providers%' OR LOWER(target_path) LIKE '%defender%'
+                  ))
+                  OR LOWER(command_line) LIKE '%schtasks%'
+                  OR LOWER(command_line) LIKE '%crontab%'
+                  OR LOWER(command_line) LIKE '%/etc/systemd/system/%'
+                  OR LOWER(command_line) LIKE '%authorized_keys%'
+                  OR LOWER(command_line) LIKE '%ld.so.preload%'
+                ){host_sql}
+                ORDER BY ts ASC
+                LIMIT ?
+                """,
+                [*host_params, lim],
+            ).fetchall()
+            return [_row_to_event(r) for r in rows]
+
+        if mod == "auth":
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM events
+                WHERE (
+                  event_type IN ('WinSec:4625', 'WinSec:4648', 'syslog:sshd')
+                  OR (event_type = 'WinSec:4624' AND logon_type IN ('2', '3', '9', '10'))
+                  OR event_type = 'eCAR:USER_SESSION:LOGIN'
+                )
+                  AND user != ''
+                  AND UPPER(user) NOT IN ('SYSTEM', 'ANONYMOUS LOGON', 'LOCAL SERVICE', 'NETWORK SERVICE')
+                  AND user NOT LIKE '%$'{host_sql}
+                ORDER BY
+                  CASE WHEN src_ip != '' AND src_ip NOT LIKE '10.%' AND src_ip NOT LIKE '192.168.%' AND src_ip NOT LIKE '127.%' THEN 0
+                       WHEN event_type IN ('WinSec:4648', 'WinSec:4625') OR logon_type IN ('9', '10') THEN 1
+                       ELSE 2 END ASC,
+                  ts ASC
+                LIMIT ?
+                """,
+                [*host_params, lim],
+            ).fetchall()
+            return [_row_to_event(r) for r in rows]
+
+        if mod == "network":
+            net_host_sql = ""
+            net_host_params: list[Any] = []
+            if host_norm:
+                host_ips = self.get_host_ip_map().get("host_to_ips", {}).get(host_norm, [])
+                if host_ips:
+                    ip_ph = ",".join("?" * len(host_ips))
+                    net_host_sql = (
+                        f" AND (host = ? OR (source_type LIKE 'zeek_%' "
+                        f"AND (src_ip IN ({ip_ph}) OR dst_ip IN ({ip_ph}))))"
+                    )
+                    net_host_params = [host_norm, *host_ips, *host_ips]
+                else:
+                    net_host_sql = " AND host = ?"
+                    net_host_params = [host_norm]
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM events
+                WHERE (
+                  source_type IN ('zeek_x509', 'zeek_pe', 'zeek_smb_files', 'zeek_smb_mapping', 'zeek_dce_rpc', 'zeek_kerberos', 'zeek_ntlm')
+                  OR (
+                    dst_ip != ''
+                    AND dst_ip NOT LIKE '10.%'
+                    AND dst_ip NOT LIKE '192.168.%'
+                    AND dst_ip NOT LIKE '127.%'
+                    AND dst_ip NOT LIKE '172.16.%'
+                    AND dst_ip NOT LIKE 'fe80:%'
+                    AND dst_ip NOT LIKE '::%'
+                    AND dst_ip NOT LIKE '224.%'
+                    AND dst_ip NOT LIKE '239.%'
+                    AND dst_ip NOT LIKE '255.%'
+                    AND (
+                      dst_port NOT IN ('443', '80', '53')
+                      OR source_type IN ('zeek_files', 'zeek_http')
+                      OR dst_ip IN (
+                        SELECT dst_ip FROM events
+                        WHERE dst_ip != ''
+                          AND dst_ip NOT LIKE '10.%'
+                          AND dst_ip NOT LIKE '192.168.%'
+                          AND dst_ip NOT LIKE '127.%'
+                          AND dst_ip NOT LIKE '172.16.%'
+                        GROUP BY dst_ip
+                        HAVING COUNT(*) <= 8
+                      )
+                    )
+                  )
+                ){net_host_sql}
+                ORDER BY
+                  CASE WHEN source_type IN ('zeek_x509', 'zeek_pe', 'zeek_smb_files', 'zeek_dce_rpc', 'zeek_kerberos', 'zeek_ntlm') THEN 0
+                       WHEN dst_port NOT IN ('443', '80', '53') THEN 1
+                       ELSE 2 END ASC,
+                  ts ASC
+                LIMIT ?
+                """,
+                [*net_host_params, lim],
+            ).fetchall()
+            return [_row_to_event(r) for r in rows]
+
+        if mod == "bash":
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM events
+                WHERE (
+                  source_type = 'bash_history'
+                  OR (source_type = 'syslog' AND (
+                    LOWER(summary) LIKE '%sudo%' OR LOWER(summary) LIKE '%command=%'
+                    OR LOWER(summary) LIKE '%useradd%' OR LOWER(summary) LIKE '%usermod%'
+                    OR LOWER(summary) LIKE '%passwd%'
+                  ))
+                ){host_sql}
+                ORDER BY ts ASC
+                LIMIT ?
+                """,
+                [*host_params, lim * 2],
+            ).fetchall()
+            filtered: list[NormalizedEvent] = []
+            for r in rows:
+                evt = _row_to_event(r)
+                first_tok = (evt.command_line or "").strip().split(None, 1)[0].lower() if evt.command_line else ""
+                if evt.source_type == "bash_history" and first_tok in _TRIVIAL_BASH_COMMANDS:
+                    continue
+                filtered.append(evt)
+                if len(filtered) >= lim:
+                    break
+            return filtered
+
+        return []
+
+    def query_pid_lifecycle(
+        self,
+        host: str,
+        pid: str,
+        *,
+        anchor_ts: float | None = None,
+        window_seconds: float = 900.0,
+        limit: int = 50,
+    ) -> list[NormalizedEvent]:
+        host_norm = normalize_host(host)
+        pid_str = str(pid).strip()
+        if not host_norm or not pid_str or pid_str in {"0", "1", "4"}:
+            return []
+        total = self.count_host_pid(host_norm, pid_str)
+        if total == 0:
+            return []
+        if total <= 45:
+            return self.query_by_host_pid(host_norm, pid_str, limit=min(limit, 50))
+        if anchor_ts is None:
+            return self.query_by_host_pid(host_norm, pid_str, limit=min(limit, 30))
+        rows = self.conn.execute(
+            """
+            SELECT * FROM events
+            WHERE host = ? AND pid = ?
+              AND (ts IS NULL OR ts BETWEEN ? AND ? OR event_type LIKE '%PROCESS:CREATE%' OR event_type LIKE '%PROCESS:TERMINATE%' OR event_type IN ('Sysmon:1', 'Sysmon:5', 'WinSec:4688', 'WinSec:4689'))
+            ORDER BY ts ASC
+            LIMIT ?
+            """,
+            (host_norm, pid_str, anchor_ts - 60.0, anchor_ts + window_seconds, limit),
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
 
     def query_host_time_range(self, host: str) -> tuple[int, float | None, float | None]:
         row = self.conn.execute(
@@ -822,7 +1267,17 @@ class ForensicStore:
         if ext_ips:
             ph = ",".join("?" * len(ext_ips))
             for r in self.conn.execute(
-                f"SELECT dst_ip, COUNT(*) AS cnt, COUNT(DISTINCT host) AS hcnt FROM events WHERE dst_ip IN ({ph}) GROUP BY dst_ip",
+                f"""
+                SELECT dst_ip,
+                       COUNT(*) AS cnt,
+                       COALESCE(
+                         NULLIF(COUNT(DISTINCT CASE WHEN source_type NOT LIKE 'zeek_%' THEN host END), 0),
+                         COUNT(DISTINCT CASE WHEN src_ip != '' THEN src_ip ELSE host END)
+                       ) AS hcnt
+                FROM events
+                WHERE dst_ip IN ({ph})
+                GROUP BY dst_ip
+                """,
                 ext_ips,
             ).fetchall():
                 ip_stats[str(r["dst_ip"])] = (int(r["cnt"]), int(r["hcnt"]))
@@ -897,7 +1352,7 @@ class ForensicStore:
         if peer_ips:
             peer_ph = ",".join("?" * len(peer_ips))
             for r in self.conn.execute(
-                f"SELECT * FROM events WHERE host = ? AND event_type IN ('eCAR:FLOW:CONNECT', 'Sysmon:3') AND dst_ip IN ({peer_ph}) AND dst_port IN ({port_ph}){extra_sql} ORDER BY ts ASC LIMIT ?",
+                f"SELECT * FROM events WHERE host = ? AND event_type IN ('eCAR:FLOW:CONNECT', 'Sysmon:3') AND dst_ip IN ({peer_ph}) AND dst_port IN ({port_ph}) AND NOT (pid IN ('0', '1', '4') AND dst_port IN ('445', '139', '135')){extra_sql} ORDER BY ts ASC LIMIT ?",
                 [host_norm, *peer_ips, *_LATERAL_PORTS, *extra_params, limit],
             ).fetchall():
                 evt = _row_to_event(r)
