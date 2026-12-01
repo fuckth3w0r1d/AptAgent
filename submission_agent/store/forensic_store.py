@@ -10,8 +10,10 @@ an optional ``cache_path`` lets teammates skip re-parsing on subsequent runs.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import tempfile
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,11 @@ from typing import Any
 from submission_agent.schema import NormalizedEvent
 
 SCHEMA_VERSION = 2
+
+_SQL_FORBIDDEN_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|TRIGGER)\b",
+    re.IGNORECASE,
+)
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -681,28 +688,111 @@ class ForensicStore:
         window_seconds: float = 60.0,
         limit: int = 40,
     ) -> list[NormalizedEvent]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        base_clauses: list[str] = []
+        base_params: list[Any] = []
         if uid:
-            clauses.append("uid = ?")
-            params.append(uid)
+            base_clauses.append("uid = ?")
+            base_params.append(uid)
         if ip:
-            clauses.append("(src_ip = ? OR dst_ip = ?)")
-            params.extend([ip, ip])
+            base_clauses.append("(src_ip = ? OR dst_ip = ?)")
+            base_params.extend([ip, ip])
         if port:
-            clauses.append("(src_port = ? OR dst_port = ?)")
-            params.extend([str(port), str(port)])
+            base_clauses.append("(src_port = ? OR dst_port = ?)")
+            base_params.extend([str(port), str(port)])
+
+        clauses = list(base_clauses)
+        params = list(base_params)
         if center_ts is not None:
             clauses.append("ts BETWEEN ? AND ?")
             params.extend([center_ts - window_seconds, center_ts + window_seconds])
         if not clauses:
             return []
-        params.append(limit)
+
         rows = self.conn.execute(
             f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
-            params,
+            [*params, limit],
         ).fetchall()
-        return [_row_to_event(r) for r in rows]
+        if not rows and center_ts is not None and (ip or uid):
+            rows = self.conn.execute(
+                f"SELECT * FROM events WHERE {' AND '.join(base_clauses)} ORDER BY ts ASC LIMIT ?",
+                [*base_params, limit],
+            ).fetchall()
+
+        results: list[NormalizedEvent] = []
+        seen: set[str] = set()
+        linked_uids: set[str] = set()
+        for r in rows:
+            evt = _row_to_event(r)
+            if evt.physical_id not in seen:
+                seen.add(evt.physical_id)
+                results.append(evt)
+            if evt.uid and evt.source_type.startswith("zeek_"):
+                linked_uids.add(evt.uid)
+            _collect_zeek_fuids(evt, linked_uids)
+
+        expanded_uids: set[str] = set()
+        while linked_uids and len(results) < limit:
+            batch_uids = [u for u in linked_uids if u not in expanded_uids]
+            if not batch_uids:
+                break
+            expanded_uids.update(batch_uids)
+            for luid in batch_uids:
+                zrows = self.conn.execute(
+                    "SELECT * FROM events WHERE uid = ? ORDER BY ts ASC LIMIT ?",
+                    (luid, limit),
+                ).fetchall()
+                for zr in zrows:
+                    zevt = _row_to_event(zr)
+                    if zevt.physical_id not in seen:
+                        seen.add(zevt.physical_id)
+                        results.append(zevt)
+                        if len(results) >= limit:
+                            break
+                    _collect_zeek_fuids(zevt, linked_uids)
+                if len(results) >= limit:
+                    break
+
+        results.sort(key=lambda e: (e.timestamp if e.timestamp is not None else -1.0, e.physical_id))
+        return results[:limit]
+
+    def run_readonly_sql(
+        self,
+        query: str,
+        *,
+        limit: int = 30,
+        timeout_seconds: float = 3.0,
+    ) -> tuple[list[str], list[tuple[Any, ...]], bool]:
+        sql = (query or "").strip()
+        if sql.endswith(";"):
+            sql = sql[:-1].strip()
+        if not sql:
+            raise ValueError("empty SQL query")
+        if ";" in sql or "--" in sql or "/*" in sql:
+            raise ValueError("only a single uncommented SELECT/WITH statement is allowed")
+        head = sql.split(None, 1)[0].upper()
+        if head not in {"SELECT", "WITH"}:
+            raise ValueError("only SELECT or WITH queries are permitted")
+        if _SQL_FORBIDDEN_RE.search(sql):
+            raise ValueError("mutating or administrative SQL keywords are forbidden")
+
+        max_rows = max(1, min(60, int(limit)))
+        deadline = time.monotonic() + max(0.5, float(timeout_seconds))
+
+        def _check_timeout() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        self.conn.execute("PRAGMA query_only = ON;")
+        self.conn.set_progress_handler(_check_timeout, 10000)
+        try:
+            cursor = self.conn.execute(sql)
+            cols = [desc[0] for desc in (cursor.description or ())]
+            fetched = cursor.fetchmany(max_rows + 1)
+            truncated = len(fetched) > max_rows
+            rows = [tuple(r) for r in fetched[:max_rows]]
+            return cols, rows, truncated
+        finally:
+            self.conn.set_progress_handler(None, 0)
+            self.conn.execute("PRAGMA query_only = OFF;")
 
     def search_events(
         self,

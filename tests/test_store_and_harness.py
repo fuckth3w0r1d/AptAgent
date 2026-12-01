@@ -21,15 +21,14 @@ from submission_agent.harness import (
 )
 from submission_agent.llm.budget import BudgetTracker
 from submission_agent.llm.client import LLMResponse
+from submission_agent.llm.prompts import build_strong_verifier_messages
 from submission_agent.runner import run_scenarios
 from submission_agent.schema import NormalizedEvent
 from submission_agent.store import ForensicStore
 
 
 class _FakeLLMClient:
-    """Deterministic fake OpenAI-compatible client for multi-step harness tests."""
-
-    def __init__(self, responses: list[dict[str, Any] | None]) -> None:
+    def __init__(self, responses: list[dict[str, Any] | str | None]) -> None:
         self.responses = list(responses)
         self.calls: list[dict[str, Any]] = []
 
@@ -49,6 +48,7 @@ class _FakeLLMClient:
                 "model": model,
                 "reasoning_effort": reasoning_effort,
                 "message_count": len(messages),
+                "max_tokens": max_tokens,
             }
         )
         if not self.responses:
@@ -56,6 +56,16 @@ class _FakeLLMClient:
         nxt = self.responses.pop(0)
         if nxt is None:
             return None
+        if isinstance(nxt, str):
+            return LLMResponse(
+                content=nxt,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                prompt_tokens=600,
+                completion_tokens=max_tokens,
+                cost_cny=0.002,
+                raw_json=None,
+            )
         content = json.dumps(nxt, ensure_ascii=False)
         return LLMResponse(
             content=content,
@@ -218,6 +228,12 @@ class TestStoreAndHarness(unittest.TestCase):
         self.assertIn("pr-000", res.observed_ids)
         self.assertIn("pr-019", res.observed_ids)
         self.assertIn("intermediate events omitted", res.text)
+
+        tight_pruner = ToolResultPruner(max_rows=10, max_line_chars=120, max_total_chars=650)
+        tight_res = tight_pruner.prune_events(events)
+        self.assertTrue(tight_res.truncated)
+        self.assertIn("pr-000", tight_res.observed_ids)
+        self.assertIn("pr-019", tight_res.observed_ids)
 
     def test_waterfall_fallback_and_budget_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -414,8 +430,6 @@ class TestStoreAndHarness(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Fast investigator: step 1 calls query_process_tree, step 2 concludes
-            # Strong verifier: audits and outputs clean confirmed IDs + TA Top-3
             fake_client = _FakeLLMClient(
                 [
                     {
@@ -431,8 +445,10 @@ class TestStoreAndHarness(unittest.TestCase):
                     },
                     {
                         "confirmed_physical_ids": ["pr-login", "pr-dropper", "pr-cmd"],
+                        "storyline_summary": "Verified multi-step Downloads execution chain.",
+                    },
+                    {
                         "ta_physical_ids": {"TA0002": ["pr-dropper", "pr-cmd"]},
-                        "brief_reasoning": "Verified multi-step Downloads execution chain.",
                     },
                 ]
             )
@@ -461,10 +477,13 @@ class TestStoreAndHarness(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(meta["s_tier"]["llm_steps"], 2)
             self.assertTrue(meta["s_tier"]["verifier_used"])
+            self.assertTrue(meta["s_tier"]["ta_mapper_used"])
             self.assertEqual(fake_client.calls[0]["model"], "deepseek-v4.1-flash")
             self.assertEqual(fake_client.calls[0]["reasoning_effort"], "low")
             self.assertEqual(fake_client.calls[2]["model"], "deepseek-v4.1-flash")
             self.assertEqual(fake_client.calls[2]["reasoning_effort"], "high")
+            self.assertEqual(fake_client.calls[3]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(fake_client.calls[3]["reasoning_effort"], "low")
 
             # Strict ANSWER_PATH purity check
             self.assertEqual(sorted(p.name for p in answer_root.iterdir()), ["done.txt", "s_tier"])
@@ -629,6 +648,354 @@ class TestStoreAndHarness(unittest.TestCase):
             self.assertIn("pr-x509-c2", app_chain.member_ids)
         finally:
             store.close()
+
+    def test_tool_iso_timestamps_network_fallback_and_readonly_sql(self) -> None:
+        events = [
+            NormalizedEvent(
+                physical_id="pr-flow-1",
+                filepath="data/H1/ecar.json",
+                linenumber=1,
+                source_type="ecar",
+                timestamp=1704108619.0,
+                host="h1",
+                event_type="eCAR:FLOW:CONNECT",
+                pid="4200",
+                dst_ip="203.0.113.9",
+                dst_port="443",
+            ),
+            NormalizedEvent(
+                physical_id="pr-zeek-ssl-1",
+                filepath="data/SENSOR/ssl.json",
+                linenumber=1,
+                source_type="zeek_ssl",
+                timestamp=1704108619.2,
+                host="sensor",
+                event_type="zeek:ssl",
+                dst_ip="203.0.113.9",
+                dst_port="443",
+                uid="CflowUid1",
+                extra={"cert_chain_fuids": ["FcertUid1"]},
+            ),
+            NormalizedEvent(
+                physical_id="pr-zeek-x509-1",
+                filepath="data/SENSOR/x509.json",
+                linenumber=1,
+                source_type="zeek_x509",
+                timestamp=1704108619.3,
+                host="sensor",
+                event_type="zeek:x509",
+                uid="FcertUid1",
+                target_path="CN=203.0.113.9",
+            ),
+        ]
+        store, _ = ForensicStore.open_or_build(
+            scenario_name="s_tools",
+            events_factory=lambda: iter(events),
+        )
+        try:
+            tools = ForensicToolRegistry(store)
+
+            iso_res = tools.execute(
+                "query_network_flow",
+                {"ip": "203.0.113.9", "center_ts": "2024-01-01T11:30:19Z", "window_seconds": 60},
+            )
+            self.assertEqual(
+                set(iso_res.observed_ids),
+                {"pr-flow-1", "pr-zeek-ssl-1", "pr-zeek-x509-1"},
+            )
+
+            fallback_res = tools.execute(
+                "query_network_flow",
+                {"ip": "203.0.113.9", "center_ts": "2024-01-01T15:00:00Z", "window_seconds": 60},
+            )
+            self.assertEqual(
+                set(fallback_res.observed_ids),
+                {"pr-flow-1", "pr-zeek-ssl-1", "pr-zeek-x509-1"},
+            )
+
+            timeline_res = tools.execute(
+                "query_host_timeline",
+                {"host": "h1", "center_ts": "2024-01-01T11:30:20Z", "window_seconds": 30},
+            )
+            self.assertEqual(timeline_res.observed_ids, ["pr-flow-1"])
+
+            sql_ok = tools.execute(
+                "run_sql",
+                {"query": "SELECT physical_id, host, dst_ip FROM events WHERE dst_ip = '203.0.113.9'"},
+            )
+            self.assertEqual(set(sql_ok.observed_ids), {"pr-flow-1", "pr-zeek-ssl-1"})
+            self.assertIn("203.0.113.9", sql_ok.text)
+
+            for bad_query in (
+                "DELETE FROM events",
+                "DROP TABLE events",
+                "PRAGMA table_info(events)",
+                "SELECT 1; DELETE FROM events",
+                "SELECT physical_id FROM events -- comment",
+            ):
+                bad_res = tools.execute("run_sql", {"query": bad_query})
+                self.assertIn("[error]", bad_res.text)
+                self.assertEqual(bad_res.observed_ids, [])
+        finally:
+            store.close()
+
+    def test_compressed_verifier_dossier_groups_mirrors_and_zeek_flows(self) -> None:
+        events = [
+            NormalizedEvent(
+                physical_id="pr-ecar-create",
+                filepath="data/W1/ecar.json",
+                linenumber=1,
+                source_type="ecar",
+                timestamp=1000.0,
+                host="w1",
+                event_type="eCAR:PROCESS:CREATE",
+                user="alice",
+                pid="9001",
+                ppid="500",
+                image_path="C:\\Windows\\System32\\cmd.exe",
+                command_line="cmd.exe /c whoami",
+            ),
+            NormalizedEvent(
+                physical_id="pr-sysmon-create",
+                filepath="data/W1/sysmon.xml",
+                linenumber=1,
+                source_type="sysmon",
+                timestamp=1000.5,
+                host="w1",
+                event_type="Sysmon:1",
+                user="alice",
+                pid="9001",
+                ppid="500",
+                image_path="C:\\Windows\\System32\\cmd.exe",
+                command_line="cmd.exe /c whoami",
+            ),
+            NormalizedEvent(
+                physical_id="pr-ecar-term",
+                filepath="data/W1/ecar.json",
+                linenumber=2,
+                source_type="ecar",
+                timestamp=1005.0,
+                host="w1",
+                event_type="eCAR:PROCESS:TERMINATE",
+                pid="9001",
+                image_path="C:\\Windows\\System32\\cmd.exe",
+            ),
+            NormalizedEvent(
+                physical_id="pr-z-conn",
+                filepath="data/S1/conn.json",
+                linenumber=1,
+                source_type="zeek_conn",
+                timestamp=1010.0,
+                host="s1",
+                event_type="zeek:conn",
+                src_ip="10.0.0.5",
+                src_port="51234",
+                dst_ip="198.51.100.77",
+                dst_port="443",
+                uid="Cuid99",
+            ),
+            NormalizedEvent(
+                physical_id="pr-z-ssl",
+                filepath="data/S1/ssl.json",
+                linenumber=1,
+                source_type="zeek_ssl",
+                timestamp=1010.1,
+                host="s1",
+                event_type="zeek:ssl",
+                dst_ip="198.51.100.77",
+                dst_port="443",
+                uid="Cuid99",
+                extra={"cert_chain_fuids": ["Fuid99"]},
+            ),
+            NormalizedEvent(
+                physical_id="pr-z-x509",
+                filepath="data/S1/x509.json",
+                linenumber=1,
+                source_type="zeek_x509",
+                timestamp=1010.2,
+                host="s1",
+                event_type="zeek:x509",
+                uid="Fuid99",
+                target_path="CN=198.51.100.77",
+            ),
+        ]
+        msgs = build_strong_verifier_messages(
+            scenario_name="s_comp",
+            dossier_events=events,
+            draft_ids=["pr-ecar-create", "pr-z-conn", "pr-z-ssl", "pr-z-x509"],
+            draft_tactics={"TA0002": ["pr-ecar-create"]},
+            storyline_summary="test chain",
+            max_events=20,
+        )
+        user_text = msgs[1]["content"]
+        self.assertIn("### host=w1 | pid=9001", user_text)
+        self.assertIn("[PARTIAL]", user_text)
+        self.assertIn("ids=[pr-ecar-create, pr-sysmon-create]", user_text)
+        self.assertIn("[CTX]", user_text)
+        self.assertIn("ids=[pr-ecar-term]", user_text)
+        self.assertIn("### network/zeek", user_text)
+        self.assertIn("ids=[pr-z-conn, pr-z-ssl, pr-z-x509]", user_text)
+
+    def test_verifier_truncation_retry_mirror_completion_and_ta_mapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data_root"
+            answer_root = root / "answer_root"
+            s1 = data_root / "s_retry"
+            host_dir = s1 / "data" / "WKS-02.example.local"
+            host_dir.mkdir(parents=True)
+
+            (host_dir / "ecar.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp_ms": 1703862020000,
+                                "hostname": "WKS-02",
+                                "object": "PROCESS",
+                                "action": "CREATE",
+                                "pid": 8801,
+                                "ppid": 500,
+                                "principal": "bob",
+                                "properties": {
+                                    "image_path": "C:\\Users\\bob\\Downloads\\payload.exe",
+                                    "parent_image_path": "C:\\Windows\\explorer.exe",
+                                    "command_line": "C:\\Users\\bob\\Downloads\\payload.exe",
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp_ms": 1703862025000,
+                                "hostname": "WKS-02",
+                                "object": "FLOW",
+                                "action": "CONNECT",
+                                "pid": 8801,
+                                "principal": "bob",
+                                "properties": {
+                                    "image_path": "C:\\Users\\bob\\Downloads\\payload.exe",
+                                    "src_ip": "10.0.0.22",
+                                    "src_port": 55555,
+                                    "dst_ip": "198.51.100.88",
+                                    "dst_port": 443,
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (host_dir / "sysmon.xml").write_text(
+                '<Event><System><EventID>1</EventID><TimeCreated SystemTime="2023-12-29T15:00:20.500Z"/>'
+                "<Computer>WKS-02</Computer></System><EventData>"
+                '<Data Name="ProcessId">8801</Data><Data Name="ParentProcessId">500</Data>'
+                '<Data Name="User">bob</Data>'
+                '<Data Name="Image">C:\\Users\\bob\\Downloads\\payload.exe</Data>'
+                '<Data Name="CommandLine">C:\\Users\\bob\\Downloads\\payload.exe</Data>'
+                "</EventData></Event>\n",
+                encoding="utf-8",
+            )
+            sensor_dir = s1 / "data" / "SENSOR"
+            sensor_dir.mkdir(parents=True)
+            (sensor_dir / "ssl.json").write_text(
+                json.dumps(
+                    {
+                        "ts": 1703862025.3,
+                        "uid": "CuidRetry1",
+                        "id.orig_h": "10.0.0.22",
+                        "id.orig_p": 55555,
+                        "id.resp_h": "198.51.100.88",
+                        "id.resp_p": 443,
+                        "cert_chain_fuids": ["FcertRetry1"],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (sensor_dir / "x509.json").write_text(
+                json.dumps(
+                    {
+                        "ts": 1703862025.4,
+                        "id": "FcertRetry1",
+                        "certificate.subject": "CN=198.51.100.88",
+                        "certificate.issuer": "CN=198.51.100.88",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (s1 / "Label_Index.json").write_text(
+                json.dumps(
+                    {
+                        "pr-ecar-1": {"filepath": "data/WKS-02.example.local/ecar.json", "linenumber": 1},
+                        "pr-flow-1": {"filepath": "data/WKS-02.example.local/ecar.json", "linenumber": 2},
+                        "pr-sysmon-1": {"filepath": "data/WKS-02.example.local/sysmon.xml", "linenumber": 1},
+                        "pr-ssl-1": {"filepath": "data/SENSOR/ssl.json", "linenumber": 1},
+                        "pr-x509-1": {"filepath": "data/SENSOR/x509.json", "linenumber": 1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            fake_client = _FakeLLMClient(
+                [
+                    {
+                        "action": "conclude",
+                        "storyline_summary": "payload executed and connected to C2 IP",
+                        "confirmed_physical_ids": ["pr-ecar-1", "pr-flow-1"],
+                        "ta_physical_ids": {"TA0002": ["pr-ecar-1"]},
+                    },
+                    "<think>long reasoning truncated before closing json",
+                    {
+                        "confirmed_physical_ids": ["pr-ecar-1", "pr-flow-1"],
+                        "storyline_summary": "payload executed from Downloads and contacted raw-IP C2",
+                    },
+                    {
+                        "ta_physical_ids": {
+                            "TA0002": ["pr-ecar-1", "pr-nonexistent"],
+                            "TA0011": ["pr-flow-1", "pr-ssl-1", "pr-x509-1"],
+                        }
+                    },
+                ]
+            )
+
+            cfg = PipelineConfig.load(profile="default")
+            env = RuntimeEnv(
+                answer_path=str(answer_root),
+                data_path=str(data_root),
+                openai_base_url="http://localhost:9999/v1",
+                openai_api_key="dummy-key",
+                openai_models=["deepseek-v4.1-flash"],
+            )
+
+            with unittest.mock.patch(
+                "submission_agent.runner.OpenAICompatClient", return_value=fake_client
+            ):
+                code, meta = run_scenarios(
+                    data_root=data_root,
+                    answer_root=answer_root,
+                    config=cfg,
+                    runtime_env=env,
+                )
+
+            self.assertEqual(code, 0)
+            self.assertTrue(meta["s_retry"]["verifier_used"])
+            self.assertTrue(meta["s_retry"]["ta_mapper_used"])
+            self.assertEqual(fake_client.calls[1]["reasoning_effort"], "high")
+            self.assertEqual(fake_client.calls[2]["reasoning_effort"], "low")
+            self.assertEqual(fake_client.calls[3]["reasoning_effort"], "low")
+
+            pred = json.loads((answer_root / "s_retry" / "predict.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(pred["physical_id_set"]),
+                {"pr-ecar-1", "pr-sysmon-1", "pr-flow-1", "pr-ssl-1", "pr-x509-1"},
+            )
+            self.assertEqual(pred["ta_physical_ids"]["TA0002"], ["pr-ecar-1"])
+            self.assertEqual(
+                pred["ta_physical_ids"]["TA0011"],
+                ["pr-flow-1", "pr-ssl-1", "pr-x509-1"],
+            )
 
 
 if __name__ == "__main__":

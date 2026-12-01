@@ -7,10 +7,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from submission_agent.harness.pruner import PrunedToolResult, ToolResultPruner
+from submission_agent.parsers.common import parse_iso_timestamp
 from submission_agent.schema import NormalizedEvent
 from submission_agent.store import ForensicStore
 
-ToolHandler = Callable[[dict[str, Any]], list[NormalizedEvent] | dict[str, Any] | str]
+ToolHandler = Callable[
+    [dict[str, Any]],
+    list[NormalizedEvent] | dict[str, Any] | str | PrunedToolResult,
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +72,8 @@ class ForensicToolRegistry:
                 observed_ids=[],
                 truncated=False,
             )
+        if isinstance(raw_result, PrunedToolResult):
+            return raw_result
         if isinstance(raw_result, str):
             return self.pruner.prune_text(raw_result)
         if isinstance(raw_result, dict):
@@ -86,15 +92,15 @@ class ForensicToolRegistry:
         self.register(
             ToolSpec(
                 name="query_file_activity",
-                signature="host: str, path_substr: str, after_ts?: float",
-                description="Trace subsequent module loads, executions, or reads of a dropped binary/DLL/script across PIDs.",
+                signature="host: str, path_substr: str, after_ts?: str|float",
+                description="Trace subsequent module loads, executions, or reads of a dropped binary/DLL/script across PIDs (after_ts accepts ISO-8601 or epoch).",
                 handler=self._handle_file_activity,
             )
         )
         self.register(
             ToolSpec(
                 name="query_process_tree",
-                signature='host: str, pid: str, anchor_ts?: float, max_depth?: int',
+                signature="host: str, pid: str, anchor_ts?: str|float, max_depth?: int",
                 description="Trace parent/descendant PIDs and all lifecycle events (create, module load, file, flow, terminate) on a host.",
                 handler=self._handle_process_tree,
             )
@@ -110,16 +116,16 @@ class ForensicToolRegistry:
         self.register(
             ToolSpec(
                 name="query_host_timeline",
-                signature="host: str, center_ts: float, window_seconds?: float, user?: str, event_type_prefix?: str",
-                description="Inspect surrounding host activity (e.g., preceding logins, follow-up commands) within a time window.",
+                signature="host: str, center_ts: str|float, window_seconds?: float, user?: str, event_type_prefix?: str",
+                description="Inspect surrounding host activity (preceding logins, follow-up commands) around an ISO-8601 or epoch timestamp.",
                 handler=self._handle_host_timeline,
             )
         )
         self.register(
             ToolSpec(
                 name="query_network_flow",
-                signature="ip?: str, uid?: str, port?: str, center_ts?: float, window_seconds?: float",
-                description="Correlate host outbound flows with Zeek conn/dns/http/ssl/files/x509 logs.",
+                signature="ip?: str, uid?: str, port?: str, center_ts?: str|float, window_seconds?: float",
+                description="Correlate host outbound flows with Zeek conn/dns/http/ssl/files/x509 logs (center_ts optional, accepts ISO-8601 or epoch).",
                 handler=self._handle_network_flow,
             )
         )
@@ -131,18 +137,30 @@ class ForensicToolRegistry:
                 handler=self._handle_search_events,
             )
         )
+        self.register(
+            ToolSpec(
+                name="run_sql",
+                signature="query: str, limit?: int",
+                description=(
+                    "Execute a read-only SELECT/WITH SQL query on table 'events' "
+                    "(cols: physical_id, source_type, ts, host, event_type, action, user, pid, ppid, "
+                    "image_path, parent_image, command_line, target_path, src_ip, src_port, dst_ip, dst_port, domain, url, uid, summary)."
+                ),
+                handler=self._handle_run_sql,
+            )
+        )
 
     def _handle_file_activity(self, args: dict[str, Any]) -> list[NormalizedEvent]:
         host = str(args.get("host", "")).strip()
         path_substr = str(args.get("path_substr", "")).strip()
-        after_ts = _opt_float(args.get("after_ts"))
+        after_ts = _opt_timestamp(args.get("after_ts"))
         limit = max(5, min(50, int(args.get("limit", 30))))
         return self.store.query_file_activity(host, path_substr, after_ts=after_ts, limit=limit)
 
     def _handle_process_tree(self, args: dict[str, Any]) -> list[NormalizedEvent]:
         host = str(args.get("host", "")).strip()
         pid = str(args.get("pid", "")).strip()
-        anchor = _opt_float(args.get("anchor_ts"))
+        anchor = _opt_timestamp(args.get("anchor_ts"))
         depth = max(1, min(4, int(args.get("max_depth", 3))))
         return self.store.query_process_tree(host, pid, anchor_ts=anchor, max_depth=depth)
 
@@ -165,7 +183,7 @@ class ForensicToolRegistry:
 
     def _handle_host_timeline(self, args: dict[str, Any]) -> list[NormalizedEvent]:
         host = str(args.get("host", "")).strip()
-        center_ts = _opt_float(args.get("center_ts"))
+        center_ts = _opt_timestamp(args.get("center_ts"))
         if not host or center_ts is None:
             return []
         window = max(5.0, min(1800.0, float(args.get("window_seconds", 120.0))))
@@ -184,7 +202,7 @@ class ForensicToolRegistry:
         ip = str(args.get("ip", "")).strip()
         uid = str(args.get("uid", "")).strip()
         port = str(args.get("port", "")).strip()
-        center_ts = _opt_float(args.get("center_ts"))
+        center_ts = _opt_timestamp(args.get("center_ts"))
         window = max(5.0, min(1800.0, float(args.get("window_seconds", 60.0))))
         return self.store.query_network_flow(
             ip=ip,
@@ -202,11 +220,72 @@ class ForensicToolRegistry:
         limit = max(5, min(60, int(args.get("limit", 30))))
         return self.store.search_events(query, host=host, source_type=source_type, limit=limit)
 
+    def _handle_run_sql(self, args: dict[str, Any]) -> PrunedToolResult:
+        query = str(args.get("query", "")).strip()
+        limit = max(1, min(self.pruner.max_rows, int(args.get("limit", self.pruner.max_rows))))
+        cols, rows, sql_truncated = self.store.run_readonly_sql(query, limit=limit)
+        if not rows:
+            return PrunedToolResult(
+                text="(no matching rows)",
+                total_items=0,
+                kept_items=0,
+                observed_ids=[],
+                truncated=False,
+            )
 
-def _opt_float(val: Any) -> float | None:
-    if val is None or val == "":
+        pid_col_idx = next(
+            (i for i, col in enumerate(cols) if col.lower() == "physical_id"),
+            None,
+        )
+        lines: list[str] = []
+        observed_ids: list[str] = []
+        seen_ids: set[str] = set()
+        char_count = 0
+        truncated = sql_truncated
+
+        for row in rows:
+            parts = [
+                f"{col}={val}"
+                for col, val in zip(cols, row, strict=False)
+                if val is not None and val != ""
+            ]
+            line = " | ".join(parts)
+            if len(line) > self.pruner.max_line_chars:
+                line = line[: self.pruner.max_line_chars - 3] + "..."
+            if lines and char_count + len(line) + 1 > self.pruner.max_total_chars:
+                truncated = True
+                break
+            lines.append(line)
+            char_count += len(line) + 1
+            if pid_col_idx is not None:
+                val = row[pid_col_idx]
+                if isinstance(val, str) and val and val not in seen_ids:
+                    seen_ids.add(val)
+                    observed_ids.append(val)
+
+        if truncated:
+            lines.append(f"[truncated: showing {len(lines)} rows]")
+
+        return PrunedToolResult(
+            text="\n".join(lines),
+            total_items=len(rows) + (1 if sql_truncated else 0),
+            kept_items=len(lines) - (1 if truncated else 0),
+            observed_ids=observed_ids,
+            truncated=truncated,
+        )
+
+
+def _opt_timestamp(val: Any) -> float | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        return num / 1000.0 if abs(num) > 1e12 else num
+    text = str(val).strip()
+    if not text:
         return None
     try:
-        return float(val)
-    except (TypeError, ValueError):
-        return None
+        num = float(text)
+        return num / 1000.0 if abs(num) > 1e12 else num
+    except ValueError:
+        return parse_iso_timestamp(text)

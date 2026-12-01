@@ -57,34 +57,57 @@ class ToolResultPruner:
                 truncated=False,
             )
 
-        truncated = False
-        if total > self.max_rows:
-            head_n = self.max_rows // 2 + (self.max_rows % 2)
-            tail_n = self.max_rows - head_n
-            selected = unique[:head_n] + unique[-tail_n:]
-            truncated = True
-            split_idx = head_n
-        else:
-            selected = unique
-            split_idx = -1
+        rendered = [evt.to_prompt_line(max_len=self.max_line_chars) for evt in unique]
+        total_chars = sum(len(line) + 1 for line in rendered)
 
-        lines: list[str] = []
-        observed_ids: list[str] = []
-        char_count = 0
-        for idx, evt in enumerate(selected):
-            if idx == split_idx:
-                omitted = total - len(selected)
-                marker = f"... [{omitted} intermediate events omitted; narrow query to inspect] ..."
-                lines.append(marker)
-                char_count += len(marker) + 1
-            line = evt.to_prompt_line(max_len=self.max_line_chars)
-            if char_count + len(line) + 1 > self.max_total_chars and lines:
-                truncated = True
+        if total <= self.max_rows and total_chars <= self.max_total_chars:
+            return PrunedToolResult(
+                text="\n".join(rendered),
+                total_items=total,
+                kept_items=total,
+                observed_ids=[evt.physical_id for evt in unique],
+                truncated=False,
+            )
+
+        head_limit = self.max_rows // 2 + (self.max_rows % 2)
+        tail_limit = self.max_rows - head_limit
+        marker_reserve = 140
+        avail_chars = max(200, self.max_total_chars - marker_reserve)
+        head_char_budget = avail_chars // 2
+
+        head_indices: list[int] = []
+        head_chars = 0
+        for idx in range(min(head_limit, total)):
+            cost = len(rendered[idx]) + 1
+            if head_indices and head_chars + cost > head_char_budget:
                 break
-            lines.append(line)
-            observed_ids.append(evt.physical_id)
-            char_count += len(line) + 1
+            head_indices.append(idx)
+            head_chars += cost
 
+        tail_char_budget = max(100, avail_chars - head_chars)
+        tail_start_min = head_indices[-1] + 1 if head_indices else 0
+        tail_indices_rev: list[int] = []
+        tail_chars = 0
+        for idx in range(total - 1, tail_start_min - 1, -1):
+            if len(tail_indices_rev) >= tail_limit:
+                break
+            cost = len(rendered[idx]) + 1
+            if tail_indices_rev and tail_chars + cost > tail_char_budget:
+                break
+            tail_indices_rev.append(idx)
+            tail_chars += cost
+        tail_indices = list(reversed(tail_indices_rev))
+
+        omitted = total - len(head_indices) - len(tail_indices)
+        lines: list[str] = [rendered[i] for i in head_indices]
+        if omitted > 0:
+            lines.append(
+                f"... [{omitted} intermediate events omitted; narrow query to inspect] ..."
+            )
+        lines.extend(rendered[i] for i in tail_indices)
+        kept_indices = head_indices + tail_indices
+        observed_ids = [unique[i].physical_id for i in kept_indices]
+        truncated = omitted > 0
         if truncated:
             lines.append(f"[pruned: showing {len(observed_ids)} of {total} total events]")
 

@@ -1,12 +1,12 @@
-"""Versioned prompt templates for attack-chain investigation, verification, and TA mapping."""
-
 from __future__ import annotations
+
+from collections import defaultdict
 
 from submission_agent.schema import AttackChain, NormalizedEvent
 
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
 
-SYSTEM_VERIFIER_PROMPT = """You are a senior Tier-3 SOC / DFIR analyst adjudicating candidate multi-source security telemetry from an isolated enterprise environment.
+SYSTEM_CHAIN_VERIFIER_PROMPT = """You are a senior Tier-3 SOC / DFIR analyst adjudicating candidate multi-source security telemetry from an isolated enterprise environment.
 
 Scoring objective:
 1. High Precision on `confirmed_physical_ids` (P_ID drives 70% of total score: StepScore 50% + F1_ID 20%).
@@ -16,33 +16,75 @@ Scoring objective:
    - KEEP the immediately preceding compromised interactive login (USER_SESSION:LOGIN / WinSec:4624 / syslog:login) that initiated the attack session.
 3. Conservative, high-precision ATT&CK Tactic mapping (`ta_physical_ids`, 30%):
    - Keys MUST match `^TA\\d{4}$`, up to 3 best unique physical IDs per tactic ordered highest-confidence first.
-   - ONLY emit a tactic when directly supported by explicit telemetry. Do NOT speculate TA0003 (Persistence) merely from writing temporary files to AppData/Temp without a persistence mechanism (Run key, scheduled task, service, startup, cron, SSH key); do NOT speculate TA0006 or TA0008 without explicit credential access or lateral movement telemetry.
+   - ONLY emit a tactic when directly supported by explicit telemetry.
 
 Rules:
 - ONLY output physical_ids explicitly present in the provided dossier. Never invent IDs.
 - Reject routine admin automation, scheduled scripts, healthchecks, and normal CDN/update traffic.
-- Keep reasoning ultra-brief (<= 1 sentence) and output STRICT compact JSON only:
+- Output STRICT compact JSON only:
 {"confirmed_physical_ids":["pr-..."],"ta_physical_ids":{"TA0002":["pr-..."]},"brief_reasoning":"..."}
+"""
+
+SYSTEM_VERIFIER_PROMPT = """You are a senior Tier-3 SOC / DFIR precision adjudicator auditing a compressed provenance dossier from an isolated enterprise scenario.
+
+Your sole responsibility is maximizing precision (P_ID) and step completeness on `confirmed_physical_ids`:
+1. The dossier groups telemetry by Host+PID (or Zeek network flow) and collapses cross-source mirrors into single semantic action lines with `ids=[...]`.
+2. When you confirm a malicious action line, INCLUDE ALL `ids` listed on that line (preserving eCAR, Sysmon, WinSec, Syslog, and Zeek mirrors).
+3. For EVERY confirmed malicious PID, KEEP its complete observed lifecycle blocks: PROCESS:CREATE, MODULE:LOAD, FILE:*, FLOW:CONNECT, AND PROCESS:TERMINATE (Sysmon:5 / WinSec:4689). Pay close attention to `[PARTIAL]` and `[CTX]` blocks belonging to confirmed malicious PIDs or flows.
+4. KEEP the immediately preceding compromised interactive login (LOGIN / WinSec:4624 / syslog:login) that initiated the attack session.
+5. DROP unrelated routine admin automation, scheduled scripts, healthchecks, monitoring noise, and normal CDN/update traffic.
+6. NEVER invent physical_ids; output ONLY IDs explicitly present in the dossier.
+
+Output STRICT compact JSON ONLY (no markdown, no tactic mapping):
+{"confirmed_physical_ids":["pr-..."],"storyline_summary":"1-2 concise sentences describing the confirmed attack chain"}
+"""
+
+SYSTEM_TA_MAPPER_PROMPT = """You are a MITRE ATT&CK specialist mapping an ALREADY-CONFIRMED attack chain to high-precision ATT&CK Tactics (`ta_physical_ids`).
+
+Standard ATT&CK Enterprise Tactic Reference:
+- TA0001 (Initial Access): phishing payload/lure execution, public-facing exploit, external valid-account compromise.
+- TA0002 (Execution): command-line/shell interpreters, malicious scripts (PowerShell/VBS/BAT/sh/python), payload binary execution.
+- TA0003 (Persistence): DLL search-order hijacking into application/system dirs, scheduled tasks, Run keys, services, startup items, cron, SSH keys, webshells. (NOT plain temp/AppData file staging alone.)
+- TA0004 (Privilege Escalation): UAC bypass, token/sudo/suid elevation, service or privileged DLL hijack executing under an elevated account.
+- TA0005 (Defense Evasion): masquerading, encoded/hidden execution, artifact/log deletion, DLL sideloading, proxy execution (rundll32/regsvr32/mshta/wscript), disabling controls.
+- TA0006 (Credential Access): LSASS/SAM/NTDS/shadow/keychain/token/password harvesting or brute force.
+- TA0007 (Discovery): system, network, account, process, file, or device/configuration reconnaissance (whoami, ipconfig, net, nltest, ps, uname, id, config/version inspection).
+- TA0008 (Lateral Movement): remote service/task creation, SMB/WinRM/WMI/RDP/SSH pivoting between internal hosts.
+- TA0009 (Collection): staging, archiving, compressing, dumping, or harvesting sensitive files, memory/crash dumps, configs, or emails.
+- TA0010 (Exfiltration): outbound transfer/upload of staged or collected data to an external destination.
+- TA0011 (Command and Control): beaconing, raw-IP or suspicious external HTTP/HTTPS/DNS channels, self-signed IP TLS certs, remote payload staging/retrieval.
+- TA0040 (Impact): ransomware encryption, data/service destruction, defacement, system wipe or shutdown.
+
+Strict Rules:
+1. Review EVERY confirmed event and emit ALL tactics directly evidenced by the telemetry — do not omit clear post-execution tactics (such as Discovery, Defense Evasion, Persistence, Collection, or C2) when evidenced, and NEVER guess tactics without direct evidence.
+2. Keys MUST match `^TA\\d{4}$`. Every physical_id MUST come strictly from the confirmed events provided.
+3. For each tactic, return 1 to 3 UNIQUE highest-confidence physical_ids ordered best-first.
+4. Prefer primary action records (PROCESS:CREATE, MODULE:LOAD, FILE:CREATE/WRITE, FLOW:CONNECT, zeek:conn/ssl/http/x509) over PROCESS:TERMINATE records when ranking Top-3 evidence.
+
+Output STRICT compact JSON ONLY:
+{"ta_physical_ids":{"TA0002":["pr-..."]}}
 """
 
 SYSTEM_INVESTIGATOR_PROMPT = """You are an automated Tier-3 DFIR Investigator analyzing an isolated enterprise log scenario within a strict step budget.
 
 Workflow:
 1. Inspect the scenario rarity overview and initial provenance chains across hosts.
-2. Call read-only forensic tools ONLY when needed to:
-   - Trace full malicious process trees, dropped-file consumer processes (`query_file_activity`), preceding interactive logins (`query_host_timeline`), or host<->Zeek network/TLS flows (`query_network_flow`).
-   - Pull missing cross-source mirrors (`query_cross_source_siblings`) for confirmed malicious actions.
+2. Call read-only forensic tools to build complete evidence before concluding:
+   - Pass timestamps directly as ISO-8601 strings copied from logs (e.g., "2024-01-01T11:30:19Z"); never convert to Unix epoch manually.
+   - If a tool discovers a new consumer PID (e.g., a service loading a dropped DLL/file), suspicious child PID, or suspicious external IP, ALWAYS follow up with `query_process_tree` or `query_network_flow` BEFORE concluding.
+   - Use `query_cross_source_siblings` to pull missing cross-source mirrors and `query_host_timeline` to anchor preceding interactive logins.
+   - Use `run_sql` (always include `physical_id` in SELECT) for targeted filtering across hosts, users, or rare patterns.
    - Verify whether a candidate chain is routine administration (drop if benign).
-3. As soon as the attack storyline is complete (or on the final step), output `action = "conclude"`.
+3. Once all discovered malicious PIDs, dropped-file consumers, and external flows have been traced (or on the final step), output `action = "conclude"`.
 
 Evidence inclusion rules:
 - For confirmed malicious PIDs, INCLUDE their full lifecycle (CREATE, MODULE:LOAD, FILE:*, FLOW:CONNECT, TERMINATE / Sysmon:5 / WinSec:4689), all cross-source mirrors, and the immediately preceding compromised login.
 - NEVER invent physical_ids; cite only IDs observed in the prompt or tool outputs.
-- Be conservative with `ta_physical_ids`: emit only directly evidenced ATT&CK tactics (^TA\\d{4}$), max 3 best unique IDs per tactic; do not guess TA0003/TA0006/TA0008 without direct evidence.
+- Emit only directly evidenced ATT&CK tactics (^TA\\d{4}$), max 3 best unique IDs per tactic.
 
 Return STRICT compact JSON ONLY in one of two formats:
 Format A (up to 3 tool calls):
-{"action":"tool_call","rationale":"short reason","calls":[{"name":"query_file_activity","args":{"host":"web-01","path_substr":"version.dll"}}]}
+{"action":"tool_call","rationale":"short reason","calls":[{"name":"query_file_activity","args":{"host":"host-a","path_substr":"sample.dll"}}]}
 
 Format B (conclude):
 {"action":"conclude","storyline_summary":"1-2 sentences","confirmed_physical_ids":["pr-..."],"ta_physical_ids":{"TA0002":["pr-..."]}}
@@ -88,7 +130,7 @@ def build_chain_verification_messages(
         lines.append("")
 
     return [
-        {"role": "system", "content": SYSTEM_VERIFIER_PROMPT},
+        {"role": "system", "content": SYSTEM_CHAIN_VERIFIER_PROMPT},
         {"role": "user", "content": "\n".join(lines)},
     ]
 
@@ -140,7 +182,9 @@ def build_investigator_initial_messages(
         lines.append("")
 
     if not chains:
-        lines.append("(No high-confidence seeds; inspect overview rare images/IPs with tools if suspicious.)")
+        lines.append(
+            "(No high-confidence seeds; inspect overview rare images/IPs with tools if suspicious.)"
+        )
 
     return [
         {"role": "system", "content": SYSTEM_INVESTIGATOR_PROMPT},
@@ -158,27 +202,282 @@ def build_strong_verifier_messages(
     max_events: int = 80,
 ) -> list[dict[str, str]]:
     draft_set = set(draft_ids)
-    lines: list[str] = [
-        f"Scenario: {scenario_name}",
-        f"Investigator summary: {storyline_summary or '(none)'}",
-        f"Draft count: {len(draft_ids)} | Draft tactics: {sorted(draft_tactics)}",
-        "",
-        "Audit the chronological dossier below:",
-        "- Keep all true attack steps, full lifecycle records (including PROCESS:TERMINATE / Sysmon:5 / WinSec:4689) of confirmed malicious PIDs, cross-source mirrors, and preceding compromised login.",
-        "- Drop unrelated routine administration or benign traffic.",
-        "- Emit ONLY directly evidenced ATT&CK tactics (max 3 best unique IDs per TA). Keep JSON compact.",
-        "",
-        "=== Evidence Dossier ===",
-    ]
     ordered = sorted(
         dossier_events,
         key=lambda e: (e.timestamp if e.timestamp is not None else -1.0, e.physical_id),
-    )
-    for evt in ordered[:max_events]:
-        tag = "[DRAFT]" if evt.physical_id in draft_set else "[CTX]"
-        lines.append(f"{tag} {evt.to_prompt_line(max_len=280)}")
+    )[:max_events]
+
+    compressed_lines = _render_compressed_dossier(ordered, draft_set)
+    lines: list[str] = [
+        f"Scenario: {scenario_name}",
+        f"Investigator summary: {storyline_summary or '(none)'}",
+        f"Draft selected: {len(draft_ids)} of {len(ordered)} dossier events | Draft tactics: {sorted(draft_tactics)}",
+        "",
+        "Audit the entity-grouped, mirror-compressed dossier below and return ONLY true malicious `confirmed_physical_ids` (all IDs from each confirmed action line, full lifecycle of confirmed malicious PIDs, and preceding compromised login).",
+        "",
+        "=== Compressed Evidence Dossier ===",
+        *compressed_lines,
+    ]
 
     return [
         {"role": "system", "content": SYSTEM_VERIFIER_PROMPT},
         {"role": "user", "content": "\n".join(lines)},
     ]
+
+
+def build_ta_mapper_messages(
+    scenario_name: str,
+    confirmed_events: list[NormalizedEvent],
+    storyline_summary: str,
+    *,
+    max_events: int = 40,
+) -> list[dict[str, str]]:
+    ordered = sorted(
+        confirmed_events,
+        key=lambda e: (e.timestamp if e.timestamp is not None else -1.0, e.physical_id),
+    )[:max_events]
+
+    lines: list[str] = [
+        f"Scenario: {scenario_name} | Confirmed malicious events: {len(ordered)}",
+        f"Attack storyline: {storyline_summary or '(none)'}",
+        "",
+        "Map ALL directly evidenced ATT&CK tactics (^TA\\d{4}$) to Top-3 unique physical_ids from the confirmed events below:",
+        "",
+        "=== Confirmed Malicious Events ===",
+    ]
+    for evt in ordered:
+        lines.append(evt.to_prompt_line(max_len=300))
+
+    return [
+        {"role": "system", "content": SYSTEM_TA_MAPPER_PROMPT},
+        {"role": "user", "content": "\n".join(lines)},
+    ]
+
+
+def _render_compressed_dossier(
+    ordered: list[NormalizedEvent],
+    draft_set: set[str],
+) -> list[str]:
+    host_groups: dict[tuple[str, str], list[NormalizedEvent]] = defaultdict(list)
+    zeek_events: list[NormalizedEvent] = []
+
+    for evt in ordered:
+        if evt.source_type.startswith("zeek_"):
+            zeek_events.append(evt)
+        else:
+            host_groups[(evt.host or "-", evt.pid or "")].append(evt)
+
+    sections: list[tuple[float, str, list[str]]] = []
+
+    for (host, pid), evts in host_groups.items():
+        first_ts = min((e.timestamp for e in evts if e.timestamp is not None), default=0.0)
+        if pid:
+            rep = _pick_entity_header_event(evts)
+            header = f"### host={host} | pid={pid}"
+            if rep.ppid:
+                header += f" (ppid={rep.ppid})"
+            if rep.user:
+                header += f" | user={rep.user}"
+            if rep.image_path:
+                header += f" | img={rep.image_path}"
+            if rep.parent_image:
+                header += f" | pimg={rep.parent_image}"
+        else:
+            header = f"### host={host} | session/no-pid"
+
+        blocks = _collapse_host_blocks(evts, merge_by_bucket=bool(pid))
+        block_lines = [_format_action_block(block, draft_set) for block in blocks]
+        sections.append((first_ts, header, block_lines))
+
+    if zeek_events:
+        first_z_ts = min((e.timestamp for e in zeek_events if e.timestamp is not None), default=0.0)
+        z_blocks = _collapse_zeek_blocks(zeek_events)
+        z_lines = [_format_zeek_block(block, draft_set) for block in z_blocks]
+        sections.append((first_z_ts, "### network/zeek", z_lines))
+
+    sections.sort(key=lambda item: (item[0], item[1]))
+    rendered: list[str] = []
+    for _, header, block_lines in sections:
+        rendered.append(header)
+        rendered.extend(block_lines)
+        rendered.append("")
+    return rendered
+
+
+def _pick_entity_header_event(evts: list[NormalizedEvent]) -> NormalizedEvent:
+    best = evts[0]
+    best_score = -1
+    for evt in evts:
+        score = (
+            (3 if evt.image_path else 0)
+            + (2 if evt.ppid else 0)
+            + (1 if evt.user else 0)
+            + (1 if evt.parent_image else 0)
+        )
+        if score > best_score:
+            best = evt
+            best_score = score
+    return best
+
+
+def _collapse_host_blocks(
+    evts: list[NormalizedEvent],
+    *,
+    merge_by_bucket: bool,
+) -> list[list[NormalizedEvent]]:
+    if not merge_by_bucket:
+        return [[evt] for evt in evts]
+
+    blocks: list[list[NormalizedEvent]] = []
+    for evt in evts:
+        bucket = evt.action_bucket()
+        merged = False
+        for block in reversed(blocks):
+            last = block[-1]
+            if last.action_bucket() != bucket:
+                continue
+            if (
+                evt.timestamp is not None
+                and last.timestamp is not None
+                and abs(evt.timestamp - last.timestamp) <= 3.0
+            ):
+                block.append(evt)
+                merged = True
+                break
+        if not merged:
+            blocks.append([evt])
+    return blocks
+
+
+def _collapse_zeek_blocks(evts: list[NormalizedEvent]) -> list[list[NormalizedEvent]]:
+    parent: dict[int, int] = {i: i for i in range(len(evts))}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    key_owner: dict[str, int] = {}
+    for idx, evt in enumerate(evts):
+        keys: list[str] = []
+        if evt.uid:
+            keys.append(evt.uid)
+        if evt.extra:
+            fuid = evt.extra.get("fuid")
+            if isinstance(fuid, str) and fuid:
+                keys.append(fuid)
+            chain = evt.extra.get("cert_chain_fuids")
+            if isinstance(chain, list):
+                keys.extend(str(item) for item in chain if isinstance(item, str) and item)
+        for key in keys:
+            owner = key_owner.get(key)
+            if owner is None:
+                key_owner[key] = idx
+            else:
+                union(owner, idx)
+
+    grouped: dict[int, list[NormalizedEvent]] = defaultdict(list)
+    for idx, evt in enumerate(evts):
+        grouped[find(idx)].append(evt)
+
+    blocks = list(grouped.values())
+    blocks.sort(
+        key=lambda b: (
+            min((e.timestamp for e in b if e.timestamp is not None), default=-1.0),
+            b[0].physical_id,
+        )
+    )
+    return blocks
+
+
+def _block_draft_tag(block: list[NormalizedEvent], draft_set: set[str]) -> str:
+    in_draft = sum(1 for evt in block if evt.physical_id in draft_set)
+    if in_draft == len(block):
+        return "[DRAFT]"
+    if in_draft > 0:
+        return "[PARTIAL]"
+    return "[CTX]"
+
+
+def _format_action_block(block: list[NormalizedEvent], draft_set: set[str]) -> str:
+    tag = _block_draft_tag(block, draft_set)
+    rep = max(
+        block,
+        key=lambda e: (
+            bool(e.command_line),
+            len(e.command_line),
+            bool(e.target_path),
+            bool(e.dst_ip or e.domain),
+            bool(e.summary),
+        ),
+    )
+    sources = ",".join(dict.fromkeys(e.source_type for e in block))
+    bucket = rep.action_bucket()
+    parts: list[str] = [f"  {tag} {rep.ts_iso()} {bucket} ({sources})"]
+
+    if rep.user and not rep.pid:
+        parts.append(f"user={rep.user}")
+    if rep.command_line:
+        parts.append(f"cmd={_clip(rep.command_line, 160)}")
+    if rep.target_path:
+        parts.append(f"target={_clip(rep.target_path, 100)}")
+    if rep.dst_ip or rep.domain:
+        dst = rep.domain or rep.dst_ip
+        if rep.dst_port:
+            dst = f"{dst}:{rep.dst_port}"
+        parts.append(f"dst={dst}")
+    if rep.url:
+        parts.append(f"url={_clip(rep.url, 100)}")
+    if rep.summary and not rep.command_line:
+        parts.append(f"msg={_clip(rep.summary, 100)}")
+
+    ids_text = ", ".join(e.physical_id for e in block)
+    parts.append(f"ids=[{ids_text}]")
+    return " | ".join(parts)
+
+
+def _format_zeek_block(block: list[NormalizedEvent], draft_set: set[str]) -> str:
+    tag = _block_draft_tag(block, draft_set)
+    first = block[0]
+    sources = ",".join(dict.fromkeys(e.source_type for e in block))
+    parts: list[str] = [f"  {tag} {first.ts_iso()} ZEEK_FLOW ({sources})"]
+
+    src_ep = next((f"{e.src_ip}:{e.src_port}" for e in block if e.src_ip), "")
+    dst_ep = next(
+        (
+            f"{e.domain or e.dst_ip}:{e.dst_port}" if e.dst_port else (e.domain or e.dst_ip)
+            for e in block
+            if e.dst_ip or e.domain
+        ),
+        "",
+    )
+    if src_ep or dst_ep:
+        parts.append(f"{src_ep or '-'}->{dst_ep or '-'}")
+
+    url = next((e.url for e in block if e.url), "")
+    if url:
+        parts.append(f"url={_clip(url, 100)}")
+
+    targets = list(dict.fromkeys(e.target_path for e in block if e.target_path))
+    if targets:
+        parts.append(f"cert/target={_clip('; '.join(targets[:2]), 100)}")
+
+    summaries = list(dict.fromkeys(e.summary for e in block if e.summary))
+    if summaries:
+        parts.append(f"msg={_clip('; '.join(summaries[:2]), 110)}")
+
+    ids_text = ", ".join(e.physical_id for e in block)
+    parts.append(f"ids=[{ids_text}]")
+    return " | ".join(parts)
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."

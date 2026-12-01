@@ -55,6 +55,38 @@ class NormalizedEvent:
         except (OverflowError, OSError, ValueError):
             return "-"
 
+    def action_bucket(self) -> str:
+        et = self.event_type.lower()
+        target_name = (
+            self.target_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if self.target_path
+            else ""
+        )
+        short_user = (
+            self.user.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if self.user
+            else ""
+        )
+        if "process:create" in et or et in {"sysmon:1", "winsec:4688"}:
+            return "PROC_CREATE"
+        if "process:terminate" in et or et in {"sysmon:5", "winsec:4689"}:
+            return "PROC_TERM"
+        if "module:load" in et or et == "sysmon:7":
+            return f"MOD_LOAD:{target_name}"
+        if "file:" in et or et in {"sysmon:11", "sysmon:23", "sysmon:26"}:
+            return f"FILE:{target_name}"
+        if "flow:" in et or et == "sysmon:3":
+            return f"FLOW:{self.dst_ip}:{self.dst_port}"
+        if "user_session:login" in et or et in {"winsec:4624", "syslog:login"}:
+            return f"LOGIN:{short_user}"
+        if "user_session:logout" in et or et in {"winsec:4634", "winsec:4647"}:
+            return f"LOGOUT:{short_user}"
+        if "registry:" in et or et in {"sysmon:12", "sysmon:13", "sysmon:14"}:
+            return f"REG:{target_name}"
+        if self.source_type.startswith("zeek_"):
+            return f"ZEEK:{self.uid or self.dst_ip}"
+        return f"{self.event_type or self.source_type}:{target_name or self.dst_ip}"
+
     def searchable_text(self) -> str:
         """Compact lowercased search string covering key forensic fields."""
         parts = [

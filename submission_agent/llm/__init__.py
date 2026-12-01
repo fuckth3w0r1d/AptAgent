@@ -12,11 +12,14 @@ from submission_agent.llm.catalog import (
 from submission_agent.llm.client import LLMResponse, OpenAICompatClient, extract_json_object
 from submission_agent.llm.prompts import (
     PROMPT_VERSION,
+    SYSTEM_CHAIN_VERIFIER_PROMPT,
     SYSTEM_INVESTIGATOR_PROMPT,
+    SYSTEM_TA_MAPPER_PROMPT,
     SYSTEM_VERIFIER_PROMPT,
     build_chain_verification_messages,
     build_investigator_initial_messages,
     build_strong_verifier_messages,
+    build_ta_mapper_messages,
 )
 
 __all__ = [
@@ -26,11 +29,14 @@ __all__ = [
     "ModelSpec",
     "OpenAICompatClient",
     "PROMPT_VERSION",
+    "SYSTEM_CHAIN_VERIFIER_PROMPT",
     "SYSTEM_INVESTIGATOR_PROMPT",
+    "SYSTEM_TA_MAPPER_PROMPT",
     "SYSTEM_VERIFIER_PROMPT",
     "build_chain_verification_messages",
     "build_investigator_initial_messages",
     "build_strong_verifier_messages",
+    "build_ta_mapper_messages",
     "estimate_cost_cny",
     "extract_json_object",
     "get_model_spec",

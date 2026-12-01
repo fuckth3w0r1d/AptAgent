@@ -1,17 +1,3 @@
-"""Tiered bounded investigative agent pipeline (P0 + P1 + P2).
-
-Flow:
-  1. [P0] Open cached or build fresh SQLite ``ForensicStore`` while streaming
-     detectors (rules + scenario rarity anomalies) and ``ProvenanceCorrelator``.
-  2. [P1] Run bounded fast-model investigation loop (max 4 steps) using
-     read-only DFIR tools + deterministic ``ToolResultPruner`` + append-only
-     ``TraceRecorder``.
-  3. [P2] Run strong-model precision verifier & ATT&CK Top-3 TA ranker guarded
-     by ``AgentHarness`` waterfall middleware (budget/time/fallback).
-  4. Seamless deterministic fallback whenever LLM is disabled, unconfigured, or
-     budget-exhausted.
-"""
-
 from __future__ import annotations
 
 import time
@@ -30,6 +16,7 @@ from submission_agent.harness import (
 from submission_agent.llm import (
     build_investigator_initial_messages,
     build_strong_verifier_messages,
+    build_ta_mapper_messages,
 )
 from submission_agent.parsers import iter_normalized_events
 from submission_agent.pipeline.base import AnalyzerRegistry, BaseAnalyzer, ScenarioRunContext
@@ -43,8 +30,6 @@ logger = get_logger("aptagent.pipeline.investigative")
 
 @AnalyzerRegistry.register("investigative")
 class InvestigativeAgentAnalyzer(BaseAnalyzer):
-    """P0 SQLite/Rarity/Provenance + P1 Bounded Tool Agent + P2 Tiered Verifier."""
-
     def analyze(self, ctx: ScenarioRunContext) -> ScenarioPrediction:
         t0 = time.monotonic()
         det_cfg = ctx.config.detectors
@@ -135,11 +120,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     },
                 )
 
-                # Setup P1+P2 harness (pruner + tools + waterfall middlewares)
                 pruner = ToolResultPruner(
-                    max_rows=int(harness_cfg.get("pruner_max_rows", 24)),
+                    max_rows=int(harness_cfg.get("pruner_max_rows", 28)),
                     max_line_chars=int(harness_cfg.get("pruner_max_line_chars", 280)),
-                    max_total_chars=int(harness_cfg.get("pruner_max_total_chars", 5000)),
+                    max_total_chars=int(harness_cfg.get("pruner_max_total_chars", 7000)),
                 )
                 tools = ForensicToolRegistry(store, pruner=pruner)
                 harness = AgentHarness(
@@ -154,9 +138,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 prediction: ScenarioPrediction | None = None
                 llm_steps = 0
                 verifier_used = False
+                ta_mapper_used = False
 
                 if ctx.config.enable_llm and ctx.llm_client is not None and ctx.scenario_budget_cny > 0:
-                    prediction, llm_steps, verifier_used = self._run_tiered_agent(
+                    prediction, llm_steps, verifier_used, ta_mapper_used = self._run_tiered_agent(
                         ctx=ctx,
                         store=store,
                         chains=chains,
@@ -177,6 +162,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                         "chains": len(chains),
                         "llm_steps": llm_steps,
                         "verifier_used": verifier_used,
+                        "ta_mapper_used": ta_mapper_used,
                         "scenario_spent_cny": round(harness.scenario_spent_cny, 6),
                         "elapsed_seconds": round(time.monotonic() - t0, 2),
                     }
@@ -202,13 +188,15 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         harness: AgentHarness,
         harness_cfg: dict[str, Any],
         out_cfg: dict[str, Any],
-    ) -> tuple[ScenarioPrediction | None, int, bool]:
+    ) -> tuple[ScenarioPrediction | None, int, bool, bool]:
         max_steps = max(1, int(harness_cfg.get("max_investigation_steps", 4)))
         max_calls_per_step = max(1, int(harness_cfg.get("max_tool_calls_per_step", 3)))
         enable_verifier = bool(harness_cfg.get("enable_strong_verifier", True))
+        enable_ta_mapper = bool(harness_cfg.get("enable_ta_mapper", True))
 
         inv_role = ctx.config.resolve_llm_role("investigator")
         ver_role = ctx.config.resolve_llm_role("verifier")
+        ta_role = ctx.config.resolve_llm_role("ta_mapper")
 
         selected_chains = _select_diverse_chains(chains, limit=6)
         dossier_ids: list[str] = []
@@ -233,7 +221,9 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         )
 
         inv_budget_cap = (
-            ctx.scenario_budget_cny * 0.55 if enable_verifier else ctx.scenario_budget_cny
+            ctx.scenario_budget_cny * 0.45
+            if (enable_verifier or enable_ta_mapper)
+            else ctx.scenario_budget_cny
         )
 
         draft_ids: list[str] | None = None
@@ -267,7 +257,6 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             payload = resp.raw_json
             action = str(payload.get("action", "")).strip().lower()
 
-            # Accept either explicit "conclude" or direct verifier-style JSON
             if action == "conclude" or (
                 action != "tool_call" and "confirmed_physical_ids" in payload
             ):
@@ -307,18 +296,19 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             else:
                 break
 
-        # If fast investigator didn't conclude cleanly, seed verifier draft from deterministic chains
         if draft_ids is None or draft_tactics is None:
             det_pred = self._emit_deterministic(chains, out_cfg)
             draft_ids = det_pred.physical_id_set
             draft_tactics = det_pred.ta_physical_ids
             if steps_run == 0 and not draft_ids:
-                return None, 0, False
+                return None, 0, False, False
 
-        # Stage 3 (P2): Strong-model precision verifier & TA Top-3 ranker
         verifier_used = False
-        final_ids = draft_ids
-        final_tactics = draft_tactics
+        ta_mapper_used = False
+        final_ids = list(draft_ids)
+        final_tactics = dict(draft_tactics)
+        next_step = steps_run + 1
+        ta_reserve = min(0.025, ctx.scenario_budget_cny * 0.18) if enable_ta_mapper else 0.0
 
         if enable_verifier and seen_dossier and harness.scenario_budget_remaining_cny > 0.0:
             max_verifier_events = ver_role.max_events_in_prompt
@@ -334,6 +324,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     storyline_summary=storyline_summary,
                     max_events=max_verifier_events,
                 )
+                ver_budget = max(
+                    harness.scenario_budget_remaining_cny - ta_reserve,
+                    harness.scenario_budget_remaining_cny * 0.75,
+                )
                 v_resp = harness.call_llm(
                     LLMCallRequest(
                         role=ver_role.role,
@@ -344,23 +338,111 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                         model_reasoning_effort=ver_role.model_reasoning_effort,
                         max_tokens=ver_role.max_tokens,
                         temperature=ver_role.temperature,
-                        scenario_budget_remaining_cny=harness.scenario_budget_remaining_cny,
-                        step=steps_run + 1,
+                        scenario_budget_remaining_cny=ver_budget,
+                        step=next_step,
                     )
                 )
+                next_step += 1
+
+                parsed_ids: list[str] | None = None
+                parsed_tas: dict[str, list[str]] | None = None
+                parsed_summary = ""
                 if v_resp is not None and isinstance(v_resp.raw_json, dict):
-                    parsed_ids, parsed_tas = _parse_prediction_fields(
+                    parsed_ids, parsed_tas, parsed_summary = _parse_verifier_payload(
                         v_resp.raw_json,
                         allowed_ids=set(dossier_map.keys()),
                         out_cfg=out_cfg,
                     )
-                    if parsed_ids is not None and parsed_tas is not None:
-                        final_ids = parsed_ids
-                        final_tactics = parsed_tas
-                        verifier_used = True
 
-        if steps_run == 0 and not verifier_used:
-            return None, 0, False
+                if (
+                    parsed_ids is None
+                    and v_resp is not None
+                    and ver_role.reasoning_effort != "low"
+                    and harness.scenario_budget_remaining_cny > 0.0
+                    and harness.scenario_time_remaining_seconds >= 12.0
+                ):
+                    retry_budget = max(
+                        harness.scenario_budget_remaining_cny - ta_reserve,
+                        harness.scenario_budget_remaining_cny * 0.75,
+                    )
+                    v_retry = harness.call_llm(
+                        LLMCallRequest(
+                            role=ver_role.role,
+                            messages=v_messages,
+                            preferred_models=ver_role.models,
+                            available_models=ctx.runtime_env.openai_models,
+                            reasoning_effort="low",
+                            model_reasoning_effort={},
+                            max_tokens=min(ver_role.max_tokens, 3072),
+                            temperature=ver_role.temperature,
+                            scenario_budget_remaining_cny=retry_budget,
+                            step=next_step,
+                        )
+                    )
+                    next_step += 1
+                    if v_retry is not None and isinstance(v_retry.raw_json, dict):
+                        parsed_ids, parsed_tas, parsed_summary = _parse_verifier_payload(
+                            v_retry.raw_json,
+                            allowed_ids=set(dossier_map.keys()),
+                            out_cfg=out_cfg,
+                        )
+
+                if parsed_ids is not None:
+                    final_ids = parsed_ids
+                    if parsed_tas is not None:
+                        final_tactics = parsed_tas
+                    if parsed_summary:
+                        storyline_summary = parsed_summary
+                    verifier_used = True
+
+        if final_ids and (steps_run > 0 or verifier_used):
+            max_ids = int(out_cfg.get("max_physical_ids", 80))
+            final_ids = _complete_exact_mirrors(store, final_ids, max_ids=max_ids)
+
+        final_id_set = set(final_ids)
+        final_tactics = _filter_tactics_to_allowed(final_tactics, final_id_set, out_cfg=out_cfg)
+
+        if (
+            enable_ta_mapper
+            and final_ids
+            and (steps_run > 0 or verifier_used)
+            and harness.scenario_budget_remaining_cny > 0.0
+        ):
+            confirmed_map = store.get_events_by_ids(final_ids)
+            confirmed_events = [confirmed_map[pid] for pid in final_ids if pid in confirmed_map]
+            if confirmed_events:
+                ta_messages = build_ta_mapper_messages(
+                    scenario_name=ctx.scenario_name,
+                    confirmed_events=confirmed_events,
+                    storyline_summary=storyline_summary,
+                    max_events=ta_role.max_events_in_prompt,
+                )
+                ta_resp = harness.call_llm(
+                    LLMCallRequest(
+                        role=ta_role.role,
+                        messages=ta_messages,
+                        preferred_models=ta_role.models,
+                        available_models=ctx.runtime_env.openai_models,
+                        reasoning_effort=ta_role.reasoning_effort,
+                        model_reasoning_effort=ta_role.model_reasoning_effort,
+                        max_tokens=ta_role.max_tokens,
+                        temperature=ta_role.temperature,
+                        scenario_budget_remaining_cny=harness.scenario_budget_remaining_cny,
+                        step=next_step,
+                    )
+                )
+                if ta_resp is not None and isinstance(ta_resp.raw_json, dict):
+                    mapped_tas = _parse_ta_map(
+                        ta_resp.raw_json,
+                        allowed_ids=final_id_set,
+                        out_cfg=out_cfg,
+                    )
+                    if mapped_tas is not None:
+                        final_tactics = mapped_tas
+                        ta_mapper_used = True
+
+        if steps_run == 0 and not verifier_used and not ta_mapper_used:
+            return None, 0, False, False
 
         return (
             ScenarioPrediction(
@@ -369,6 +451,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
             ),
             steps_run,
             verifier_used,
+            ta_mapper_used,
         )
 
     def _emit_deterministic(
@@ -381,9 +464,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
         max_ids = int(out_cfg.get("max_physical_ids", 80))
 
-        # Precision-first: if there is a dominant high-confidence chain, avoid diluting P_ID with weak tail chains
         top_score = chains[0].score if chains else 0.0
-        adaptive_floor = max(min_chain_score, top_score - 0.10) if top_score >= 0.85 else min_chain_score
+        adaptive_floor = (
+            max(min_chain_score, top_score - 0.10) if top_score >= 0.85 else min_chain_score
+        )
 
         selected_ids: list[str] = []
         seen_ids: set[str] = set()
@@ -447,6 +531,113 @@ def _select_diverse_chains(chains: list[AttackChain], *, limit: int = 6) -> list
     return selected
 
 
+def _complete_exact_mirrors(
+    store: ForensicStore,
+    confirmed_ids: list[str],
+    *,
+    max_ids: int = 80,
+) -> list[str]:
+    if not confirmed_ids or len(confirmed_ids) >= max_ids:
+        return confirmed_ids[:max_ids]
+
+    confirmed_map = store.get_events_by_ids(confirmed_ids)
+    result = list(confirmed_ids)
+    seen = set(result)
+
+    def _add(pid: str) -> bool:
+        if pid in seen or len(result) >= max_ids:
+            return False
+        seen.add(pid)
+        result.append(pid)
+        return True
+
+    for pid in confirmed_ids:
+        if len(result) >= max_ids:
+            break
+        evt = confirmed_map.get(pid)
+        if evt is None:
+            continue
+
+        if evt.source_type.startswith("zeek_"):
+            linked_keys: set[str] = set()
+            if evt.uid:
+                linked_keys.add(evt.uid)
+            _extract_zeek_links(evt, linked_keys)
+            siblings = store.query_cross_source_siblings(evt, window_seconds=3.0, limit=12)
+            _expand_linked_zeek(siblings, linked_keys, _add)
+            continue
+
+        bucket = evt.action_bucket()
+        if bucket.startswith("FLOW:") and evt.dst_ip and evt.timestamp is not None:
+            siblings = store.query_cross_source_siblings(evt, window_seconds=3.0, limit=12)
+            matched_zeek_keys: set[str] = set()
+            for sib in siblings:
+                if (
+                    sib.source_type.startswith("zeek_")
+                    and sib.dst_ip == evt.dst_ip
+                    and (not evt.dst_port or sib.dst_port == evt.dst_port)
+                    and sib.timestamp is not None
+                    and abs(sib.timestamp - evt.timestamp) <= 5.0
+                ):
+                    _add(sib.physical_id)
+                    if sib.uid:
+                        matched_zeek_keys.add(sib.uid)
+                    _extract_zeek_links(sib, matched_zeek_keys)
+            _expand_linked_zeek(siblings, matched_zeek_keys, _add)
+
+        if (
+            evt.host
+            and evt.pid
+            and evt.pid not in {"0", "1", "4"}
+            and evt.timestamp is not None
+            and store.count_host_pid(evt.host, evt.pid) <= 30
+        ):
+            siblings = store.query_cross_source_siblings(evt, window_seconds=2.5, limit=10)
+            for sib in siblings:
+                if (
+                    not sib.source_type.startswith("zeek_")
+                    and sib.source_type != evt.source_type
+                    and sib.host == evt.host
+                    and sib.pid == evt.pid
+                    and sib.timestamp is not None
+                    and abs(sib.timestamp - evt.timestamp) <= 2.5
+                    and sib.action_bucket() == bucket
+                ):
+                    _add(sib.physical_id)
+
+    return result[:max_ids]
+
+
+def _expand_linked_zeek(
+    siblings: list[NormalizedEvent],
+    linked_keys: set[str],
+    add_fn: Any,
+) -> None:
+    if not linked_keys:
+        return
+    for _ in range(2):
+        before = len(linked_keys)
+        for sib in siblings:
+            if sib.source_type.startswith("zeek_") and sib.uid and sib.uid in linked_keys:
+                add_fn(sib.physical_id)
+                _extract_zeek_links(sib, linked_keys)
+        if len(linked_keys) == before:
+            break
+
+
+def _extract_zeek_links(evt: NormalizedEvent, out: set[str]) -> None:
+    if not evt.extra:
+        return
+    fuid = evt.extra.get("fuid")
+    if isinstance(fuid, str) and fuid:
+        out.add(fuid)
+    chain = evt.extra.get("cert_chain_fuids")
+    if isinstance(chain, list):
+        for item in chain:
+            if isinstance(item, str) and item:
+                out.add(item)
+
+
 def _parse_prediction_fields(
     payload: dict[str, Any],
     *,
@@ -458,12 +649,47 @@ def _parse_prediction_fields(
     if not isinstance(raw_confirmed, list) or not isinstance(raw_tactics, dict):
         return None, None
 
-    ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
-    max_ids = int(out_cfg.get("max_physical_ids", 120))
-
+    max_ids = int(out_cfg.get("max_physical_ids", 80))
     confirmed = [pid for pid in raw_confirmed if isinstance(pid, str) and pid in allowed_ids]
     confirmed = list(dict.fromkeys(confirmed))[:max_ids]
 
+    ta_map = _parse_ta_map(payload, allowed_ids=allowed_ids, out_cfg=out_cfg) or {}
+    for ids in ta_map.values():
+        for pid in ids:
+            if pid not in confirmed and len(confirmed) < max_ids:
+                confirmed.append(pid)
+
+    return confirmed, ta_map
+
+
+def _parse_verifier_payload(
+    payload: dict[str, Any],
+    *,
+    allowed_ids: set[str],
+    out_cfg: dict[str, Any],
+) -> tuple[list[str] | None, dict[str, list[str]] | None, str]:
+    raw_confirmed = payload.get("confirmed_physical_ids")
+    if not isinstance(raw_confirmed, list):
+        return None, None, ""
+
+    max_ids = int(out_cfg.get("max_physical_ids", 80))
+    confirmed = [pid for pid in raw_confirmed if isinstance(pid, str) and pid in allowed_ids]
+    confirmed = list(dict.fromkeys(confirmed))[:max_ids]
+    summary = str(payload.get("storyline_summary") or payload.get("brief_reasoning") or "")
+    ta_map = _parse_ta_map(payload, allowed_ids=set(confirmed), out_cfg=out_cfg)
+    return confirmed, ta_map, summary
+
+
+def _parse_ta_map(
+    payload: dict[str, Any],
+    *,
+    allowed_ids: set[str],
+    out_cfg: dict[str, Any],
+) -> dict[str, list[str]] | None:
+    raw_tactics = payload.get("ta_physical_ids")
+    if not isinstance(raw_tactics, dict):
+        return None
+    ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
     ta_map: dict[str, list[str]] = {}
     for ta, ids in raw_tactics.items():
         if not isinstance(ta, str) or not TACTIC_RE.fullmatch(ta):
@@ -473,8 +699,22 @@ def _parse_prediction_fields(
         deduped = list(dict.fromkeys(valid))[:ta_limit]
         if deduped:
             ta_map[ta] = deduped
-            for pid in deduped:
-                if pid not in confirmed and len(confirmed) < max_ids:
-                    confirmed.append(pid)
+    return ta_map
 
-    return confirmed, ta_map
+
+def _filter_tactics_to_allowed(
+    tactics: dict[str, list[str]],
+    allowed_ids: set[str],
+    *,
+    out_cfg: dict[str, Any],
+) -> dict[str, list[str]]:
+    ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
+    cleaned: dict[str, list[str]] = {}
+    for ta, ids in tactics.items():
+        if not TACTIC_RE.fullmatch(ta):
+            continue
+        valid = [pid for pid in ids if pid in allowed_ids]
+        deduped = list(dict.fromkeys(valid))[:ta_limit]
+        if deduped:
+            cleaned[ta] = deduped
+    return cleaned
