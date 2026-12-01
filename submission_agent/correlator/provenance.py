@@ -74,6 +74,7 @@ class ProvenanceCorrelator:
                 timestamps: list[float] = []
                 expanded_pids: set[str] = set()
                 dropped_files: list[tuple[str, float, list[CandidateHit]]] = []
+                consumer_read_files: list[tuple[str, float, str, list[CandidateHit]]] = []
                 first_user_anchor: tuple[float, str] | None = None
 
                 def _track_user(
@@ -165,6 +166,17 @@ class ProvenanceCorrelator:
                                 and tevt.target_path.lower().endswith(_DROPPED_EXEC_EXTS)
                             ):
                                 dropped_files.append((tevt.target_path, tevt.timestamp, pid_hits))
+                            if (
+                                expand_file_consumers
+                                and tevt.target_path
+                                and tevt.timestamp is not None
+                                and _is_file_read_event(tevt)
+                                and evt.timestamp is not None
+                                and abs(tevt.timestamp - evt.timestamp) <= 600.0
+                            ):
+                                consumer_read_files.append(
+                                    (tevt.target_path, tevt.timestamp, tevt.pid or evt.pid, pid_hits)
+                                )
 
                         # Climb interactive Unix shell session ancestors (bash -> login/sshd -> systemd)
                         if _is_unix_shell(evt.parent_image) and evt.ppid:
@@ -177,9 +189,8 @@ class ProvenanceCorrelator:
                                 track_user=lambda e, _b=user_anchor_box: _track_user(e, _b),
                             )
 
-                # File-drop -> consumer process causal stitching (e.g. DLL hijacking / staged payloads)
+                seen_paths: set[str] = set()
                 if expand_file_consumers and dropped_files:
-                    seen_paths: set[str] = set()
                     for path_str, drop_ts, drop_hits in dropped_files:
                         key = path_str.lower()
                         if key in seen_paths:
@@ -212,6 +223,49 @@ class ProvenanceCorrelator:
                                     max_events=30,
                                 ):
                                     _add_member(tevt.physical_id, drop_hits, decay=0.86)
+                                    if (
+                                        tevt.target_path
+                                        and tevt.timestamp is not None
+                                        and _is_file_read_event(tevt)
+                                        and cevt.timestamp is not None
+                                        and abs(tevt.timestamp - cevt.timestamp) <= 600.0
+                                    ):
+                                        consumer_read_files.append(
+                                            (tevt.target_path, tevt.timestamp, cevt.pid, drop_hits)
+                                        )
+
+                if expand_file_consumers and consumer_read_files:
+                    for read_path, read_ts, consumer_pid, drop_hits in consumer_read_files:
+                        rkey = read_path.lower()
+                        if rkey in seen_paths:
+                            continue
+                        seen_paths.add(rkey)
+                        producers = store.query_file_activity(
+                            host,
+                            read_path,
+                            after_ts=read_ts - 3600.0,
+                            limit=15,
+                        )
+                        for pevt in producers:
+                            if (
+                                pevt.timestamp is None
+                                or pevt.timestamp > read_ts
+                                or not _is_file_drop_event(pevt)
+                                or not pevt.pid
+                                or pevt.pid == consumer_pid
+                            ):
+                                continue
+                            _add_member(pevt.physical_id, drop_hits, decay=0.88)
+                            if pevt.pid not in expanded_pids:
+                                expanded_pids.add(pevt.pid)
+                                for ptevt in store.query_process_tree(
+                                    host,
+                                    pevt.pid,
+                                    anchor_ts=pevt.timestamp,
+                                    max_depth=1,
+                                    max_events=20,
+                                ):
+                                    _add_member(ptevt.physical_id, drop_hits, decay=0.86)
 
                 # Attach immediately preceding user login relative to earliest session/chain event
                 if expand_login and max_seed_score >= tree_min_score and user_anchor_box[0] is not None:
@@ -301,6 +355,10 @@ def _is_login_event(event: NormalizedEvent) -> bool:
 def _is_file_drop_event(event: NormalizedEvent) -> bool:
     et = event.event_type.lower()
     return "file:create" in et or "file:write" in et or et == "sysmon:11"
+
+
+def _is_file_read_event(event: NormalizedEvent) -> bool:
+    return "file:read" in event.event_type.lower()
 
 
 def _is_file_consumer_event(event: NormalizedEvent) -> bool:

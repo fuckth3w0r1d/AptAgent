@@ -188,6 +188,9 @@ DEFAULT_RULES: tuple[DetectionRule, ...] = (
             r"\bwinrs(?:\.exe)?\s+-r:",
             r"\benter-pssession\b|\binvoke-command\s+-computername\b",
         ),
+        exclude_patterns=_rx(
+            r"-scriptblock\s*\{\s*(?:get-(?:service|process|eventlog|winevent|computerinfo|hotfix|item|childitem|volume|disk|netadapter|netipaddress|wmiobject|ciminstance|counter|date)|test-(?:connection|netconnection))\b[^;|`]*\}",
+        ),
         tags=("lateral_movement",),
     ),
     # --- TA0011 Command & Control / Reverse Shell ---

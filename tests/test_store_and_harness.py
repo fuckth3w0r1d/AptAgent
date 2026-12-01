@@ -606,6 +606,42 @@ class TestStoreAndHarness(unittest.TestCase):
                 target_path="C:\\Windows\\CustomSvc\\hijack.dll",
             ),
             NormalizedEvent(
+                physical_id="pr-stage-pri-create",
+                filepath="data/WEB-01/ecar.json",
+                linenumber=3,
+                source_type="ecar",
+                timestamp=3100.0,
+                host="web-01",
+                event_type="eCAR:FILE:CREATE",
+                pid="4002",
+                image_path="C:\\Windows\\System32\\cmd.exe",
+                target_path="C:\\Windows\\SystemResources\\staged.dat",
+            ),
+            NormalizedEvent(
+                physical_id="pr-svc-read-staged",
+                filepath="data/WEB-01/ecar.json",
+                linenumber=4,
+                source_type="ecar",
+                timestamp=3320.0,
+                host="web-01",
+                event_type="eCAR:FILE:READ",
+                pid="4999",
+                image_path="C:\\Windows\\CustomSvc\\svc.exe",
+                target_path="C:\\Windows\\SystemResources\\staged.dat",
+            ),
+            NormalizedEvent(
+                physical_id="pr-readonly-winrm",
+                filepath="data/DC-01/ecar.json",
+                linenumber=99,
+                source_type="ecar",
+                timestamp=3500.0,
+                host="dc-01",
+                event_type="eCAR:PROCESS:CREATE",
+                pid="8899",
+                image_path="C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                command_line="powershell.exe -Command \"Invoke-Command -ComputerName 'DC-01' -ScriptBlock { Get-Service }\"",
+            ),
+            NormalizedEvent(
                 physical_id="pr-svc-term",
                 filepath="data/WEB-01/ecar.json",
                 linenumber=2,
@@ -633,6 +669,7 @@ class TestStoreAndHarness(unittest.TestCase):
             hits = rule_det.finalize(det_ctx) + anom_det.finalize(det_ctx)
             hit_ids = {h.physical_id for h in hits}
             self.assertNotIn("pr-admin-0", hit_ids)
+            self.assertNotIn("pr-readonly-winrm", hit_ids)
             self.assertNotIn("pr-flow-cdn", hit_ids)
             self.assertIn("pr-flow-c2", hit_ids)
             self.assertIn("pr-x509-c2", hit_ids)
@@ -641,6 +678,8 @@ class TestStoreAndHarness(unittest.TestCase):
             chains = ProvenanceCorrelator().correlate(hits, store, {"expand_file_consumers": True})
             web_chain = next(c for c in chains if c.host == "web-01")
             self.assertIn("pr-svc-load", web_chain.member_ids)
+            self.assertIn("pr-svc-read-staged", web_chain.member_ids)
+            self.assertIn("pr-stage-pri-create", web_chain.member_ids)
             self.assertIn("pr-svc-term", web_chain.member_ids)
 
             app_chain = next(c for c in chains if c.host == "app-01")

@@ -21,7 +21,7 @@
     "max_tree_events_per_seed": 40
   },
   "harness": {
-    "max_investigation_steps": 4,
+    "max_investigation_steps": 3,
     "max_tool_calls_per_step": 3,
     "pruner_max_rows": 26,
     "pruner_max_line_chars": 280,

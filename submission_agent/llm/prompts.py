@@ -29,10 +29,10 @@ SYSTEM_VERIFIER_PROMPT = """You are a senior Tier-3 SOC / DFIR precision adjudic
 
 Your sole responsibility is maximizing precision (P_ID) and step completeness by selecting malicious action block IDs (`B1`, `B2`, ...):
 1. Each bullet `B<n>` represents a deduplicated semantic action grouping all cross-source mirrors (eCAR, Sysmon, WinSec, Syslog, or linked Zeek conn/ssl/files/x509). Selecting `B<n>` automatically includes ALL underlying mirror records.
-2. For EVERY confirmed malicious PID, KEEP its true attack lifecycle blocks: PROCESS:CREATE, suspicious MODULE:LOAD, FILE:*, FLOW:CONNECT, AND PROCESS:TERMINATE (Sysmon:5 / WinSec:4689). Inspect `[PARTIAL]` and `[CTX]` blocks under confirmed malicious PIDs or flows so you do not miss terminate or mirror steps.
-3. EXCLUDE routine OS DLL loads under standard Windows system directories (`System32\\*.dll`, `SysWOW64\\*.dll`, `WinSxS\\*`, such as kernel32.dll, advapi32.dll, gdi32.dll, msvcrt.dll); keep ONLY suspicious/non-system or hijacked DLL/module loads.
+2. For EVERY confirmed malicious PID, KEEP its true attack lifecycle blocks: PROCESS:CREATE, MODULE:LOAD occurring during the active attack/startup window (within a few minutes of creation or malicious activity), FILE:*, FLOW:CONNECT, AND PROCESS:TERMINATE (Sysmon:5 / WinSec:4689 — keep terminate events even when they happen hours later).
+3. EXCLUDE isolated delayed background OS DLL loads occurring long after the active attack window (e.g., 30+ minutes to hours later with no accompanying malicious action).
 4. KEEP ONLY the immediately preceding interactive login (`LOGIN` / `WinSec:4624` / `syslog:login`) of the SAME compromised user; drop logins belonging to other unrelated users.
-5. DROP routine admin automation, repeated management PowerShell/WinRM scripts, scheduled healthchecks, monitoring noise, and normal CDN/update traffic.
+5. DROP routine admin automation (such as read-only PowerShell `Get-Service`/`Get-Process` checks), scheduled healthchecks, monitoring noise, and normal CDN/update traffic.
 6. NEVER invent block IDs; cite ONLY block IDs (`B1`, `B2`, ...) explicitly present in the dossier.
 
 Keep internal reasoning concise and output STRICT compact JSON ONLY (no markdown, no tactic mapping):
@@ -42,21 +42,21 @@ Keep internal reasoning concise and output STRICT compact JSON ONLY (no markdown
 SYSTEM_TA_MAPPER_PROMPT = """You are a MITRE ATT&CK specialist mapping an ALREADY-CONFIRMED attack chain to high-precision ATT&CK Tactics (`ta_physical_ids`).
 
 Standard ATT&CK Enterprise Tactic Reference:
-- TA0001 (Initial Access): phishing payload/lure execution, public-facing exploit, external valid-account compromise.
+- TA0001 (Initial Access): ONLY when explicit initial entry telemetry exists (phishing email/browser download delivery, public-facing exploit, or external initial valid-account compromise). Do NOT emit TA0001 solely because a user ran a local file from Downloads.
 - TA0002 (Execution): command-line/shell interpreters, malicious scripts (PowerShell/VBS/BAT/sh/python), payload binary execution.
-- TA0003 (Persistence): explicit persistence installation — scheduled tasks/cron, Run/Startup registry keys, service installation/config hijack, startup folder scripts, SSH authorized_keys, webshells, or persistent backdoor/config implants. (Do NOT emit TA0003 merely for temp/AppData file drops or standalone DLL sideloading without explicit persistence setup.)
-- TA0004 (Privilege Escalation): UAC bypass, token/sudo/suid elevation, privileged service/account escalation.
+- TA0003 (Persistence): ONLY when explicit persistence installation is evidenced (scheduled task/cron, Run/Startup registry key, service creation/config hijack, startup folder, SSH authorized_keys, webshell, or persistent system/device backdoor implant). Do NOT emit TA0003 merely for temp/AppData script drops or standalone DLL sideloading.
+- TA0004 (Privilege Escalation): explicit UAC bypass, token/sudo/suid elevation, or privileged service escalation.
 - TA0005 (Defense Evasion): masquerading, encoded/hidden execution, artifact/log deletion, DLL sideloading/search-order hijacking, proxy execution (rundll32/regsvr32/mshta/wscript), disabling controls.
 - TA0006 (Credential Access): LSASS/SAM/NTDS/shadow/keychain/token/password/memory-dump credential harvesting or brute force.
-- TA0007 (Discovery): system, network, account, process, file, or device/configuration reconnaissance (whoami, ipconfig, net, nltest, ps, uname, id, config/version inspection).
-- TA0008 (Lateral Movement): remote service/task creation, SMB/WinRM/WMI/RDP/SSH pivoting between internal hosts.
-- TA0009 (Collection): staging, archiving, compressing, dumping, or harvesting sensitive files, crash/memory dumps, configs, or emails.
+- TA0007 (Discovery): explicit system, network, account, AD, or configuration reconnaissance commands (whoami, ipconfig, net, nltest, ps, uname, id, config/version enumeration).
+- TA0008 (Lateral Movement): remote service/task creation or SMB/WinRM/WMI/RDP/SSH pivoting to another internal host.
+- TA0009 (Collection): explicit staging, archiving, compressing, or dumping of sensitive files, emails, or memory/crash dumps.
 - TA0010 (Exfiltration): outbound transfer/upload of staged or collected data to an external destination.
 - TA0011 (Command and Control): beaconing, raw-IP or suspicious external HTTP/HTTPS/DNS channels, self-signed IP TLS certs, remote payload staging/retrieval.
 - TA0040 (Impact): ransomware encryption, data/service destruction, defacement, system wipe or shutdown.
 
 Strict Rules:
-1. Review EVERY confirmed event (`E1`, `E2`, ...) and emit ALL tactics directly evidenced by the telemetry — do not omit clear post-execution tactics when evidenced, and NEVER speculate without direct evidence.
+1. Precision matters equally with recall (wrong tactics penalize F1_TA heavily): emit ONLY tactics directly evidenced by explicit confirmed telemetry — NEVER speculate TA0001, TA0003, TA0007, TA0008, or TA0009 without direct log evidence.
 2. Keys MUST match `^TA\\d{4}$`. Values MUST cite ONLY event aliases (`E1`, `E2`, ...) from the list below.
 3. For each tactic, return 1 to 3 UNIQUE highest-confidence event aliases ordered best-first.
 4. Prefer primary action records (PROCESS:CREATE, MODULE:LOAD, FILE:CREATE/WRITE, FLOW:CONNECT, zeek:conn/ssl/http/x509) over PROCESS:TERMINATE records when ranking Top-3 evidence.
@@ -69,16 +69,16 @@ SYSTEM_INVESTIGATOR_PROMPT = """You are an automated Tier-3 DFIR Investigator an
 
 Workflow:
 1. Inspect the scenario rarity overview and initial provenance chains across hosts.
-2. Call read-only forensic tools to build complete evidence before concluding:
+2. Call read-only forensic tools selectively to close concrete evidence gaps before concluding:
+   - Prefer structured tools (`query_process_tree`, `query_file_activity`, `query_network_flow`, `query_host_timeline`, `query_cross_source_siblings`) over broad SQL scans.
    - Pass timestamps directly as ISO-8601 strings copied from logs (e.g., "2024-01-01T11:30:19Z"); never convert to Unix epoch manually.
-   - If a tool discovers a new consumer PID (e.g., a service loading a dropped DLL/file), suspicious child PID, or suspicious external IP, ALWAYS follow up with `query_process_tree` or `query_network_flow` BEFORE concluding.
-   - Use `query_cross_source_siblings` to pull missing cross-source mirrors and `query_host_timeline` to anchor the preceding interactive login of the compromised user.
-   - Use `run_sql` (always include `physical_id` in SELECT; note `ts` is Unix epoch float, use `unixepoch('ISO')` for time filters) for targeted filtering across hosts, users, or rare patterns.
+   - If a tool discovers a new consumer PID (e.g., a service loading a dropped DLL/file), suspicious child PID, or suspicious external IP, follow up with `query_process_tree` or `query_network_flow` BEFORE concluding.
+   - Use `run_sql` ONLY for narrow targeted filters (always include `physical_id`, keep `LIMIT <= 25`, and note `ts` is Unix epoch float — use `unixepoch('ISO')` for time bounds).
    - Verify whether a candidate chain is routine administration (drop if benign).
-3. Once all discovered malicious PIDs, dropped-file consumers, and external flows have been traced (or on the final step), output `action = "conclude"`.
+3. As soon as all discovered malicious PIDs, dropped-file consumers, and external flows are traced (or on the final step), output `action = "conclude"`.
 
 Evidence inclusion rules:
-- For confirmed malicious PIDs, INCLUDE their full lifecycle (CREATE, suspicious non-OS MODULE:LOAD, FILE:*, FLOW:CONNECT, TERMINATE / Sysmon:5 / WinSec:4689), all cross-source mirrors, and the immediately preceding compromised login of the same user.
+- For confirmed malicious PIDs, INCLUDE their full active-window lifecycle (CREATE, active-window MODULE:LOAD, FILE:*, FLOW:CONNECT, TERMINATE / Sysmon:5 / WinSec:4689), all cross-source mirrors, and the immediately preceding compromised login of the same user.
 - NEVER invent physical_ids; cite only IDs observed in the prompt or tool outputs.
 - Emit only directly evidenced ATT&CK tactics (^TA\\d{4}$), max 3 best unique IDs per tactic.
 
@@ -213,7 +213,7 @@ def build_strong_verifier_messages(
         f"Investigator summary: {storyline_summary or '(none)'}",
         f"Draft selected: {len(draft_ids)} of {len(ordered)} dossier events ({len(block_id_map)} action blocks) | Draft tactics: {sorted(draft_tactics)}",
         "",
-        "Audit the compressed dossier below and return ONLY true malicious block IDs in `keep_blocks` (excluding routine OS System32 DLL loads, other users' logins, and routine admin noise).",
+        "Audit the compressed dossier below and return ONLY true malicious block IDs in `keep_blocks` (keeping active-window lifecycle & terminate blocks, excluding delayed background DLL noise, other users' logins, and routine admin checks).",
         "",
         "=== Compressed Evidence Dossier ===",
         *compressed_lines,
@@ -440,9 +440,9 @@ def _format_action_block(
     if rep.user and not rep.pid:
         parts.append(f"user={rep.user}")
     if rep.command_line:
-        parts.append(f"cmd={_clip(rep.command_line, 160)}")
+        parts.append(f"cmd={_clip(rep.command_line, 360)}")
     if rep.target_path:
-        parts.append(f"target={_clip(rep.target_path, 100)}")
+        parts.append(f"target={_clip(rep.target_path, 160)}")
     if rep.dst_ip or rep.domain:
         dst = rep.domain or rep.dst_ip
         if rep.dst_port:

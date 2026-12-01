@@ -199,12 +199,14 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         ta_role = ctx.config.resolve_llm_role("ta_mapper")
 
         selected_chains = _select_diverse_chains(chains, limit=6)
+        seed_chain_ids: list[str] = []
         dossier_ids: list[str] = []
         seen_dossier: set[str] = set()
         for chain in selected_chains:
             for pid in chain.member_ids:
                 if pid not in seen_dossier:
                     seen_dossier.add(pid)
+                    seed_chain_ids.append(pid)
                     dossier_ids.append(pid)
 
         seed_events = store.get_events_by_ids(dossier_ids)
@@ -322,7 +324,9 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
 
         if enable_verifier and seen_dossier and harness.scenario_budget_remaining_cny > 0.0:
             max_verifier_events = ver_role.max_events_in_prompt
-            prioritized_ids = list(dict.fromkeys(list(draft_ids) + dossier_ids))[:max_verifier_events]
+            prioritized_ids = list(
+                dict.fromkeys(list(draft_ids) + seed_chain_ids + dossier_ids)
+            )[:max_verifier_events]
             dossier_map = store.get_events_by_ids(prioritized_ids)
             dossier_events = [dossier_map[pid] for pid in prioritized_ids if pid in dossier_map]
             if dossier_events:
