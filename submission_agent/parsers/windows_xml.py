@@ -13,9 +13,12 @@ from submission_agent.parsers.common import (
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
 _EVENT_ID_RE = re.compile(r"<EventID[^>]*>(\d+)</EventID>")
-_SYSTEM_TIME_RE = re.compile(r'SystemTime="([^"]+)"')
+_SYSTEM_TIME_RE = re.compile(r"""SystemTime=['"]([^'"]+)['"]""")
 _COMPUTER_RE = re.compile(r"<Computer>([^<]+)</Computer>")
-_DATA_RE = re.compile(r'<Data\s+Name="([^"]+)"(?:\s*/>|>([^<]*)</Data>)')
+_CHANNEL_RE = re.compile(r"<Channel>([^<]+)</Channel>")
+_EXEC_PID_RE = re.compile(r"""<Execution\b[^>]*ProcessID=['"](\d+)['"]""")
+_DATA_RE = re.compile(r"""<Data\s+Name=['"]([^'"]+)['"](?:\s*/>|>([^<]*)</Data>)""")
+_UNNAMED_DATA_RE = re.compile(r"<Data>([^<]+)</Data>")
 
 
 def parse_windows_xml_record(
@@ -35,6 +38,17 @@ def parse_windows_xml_record(
     comp_m = _COMPUTER_RE.search(xml_text)
     computer = unescape_xml_text(comp_m.group(1)) if comp_m else ""
 
+    chan_m = _CHANNEL_RE.search(xml_text)
+    channel = clean_str(unescape_xml_text(chan_m.group(1))) if chan_m else ""
+    chan_low = channel.lower()
+
+    resolved_source = source_type
+    if resolved_source == "win_xml":
+        if "sysmon" in chan_low:
+            resolved_source = "sysmon"
+        elif chan_low == "security":
+            resolved_source = "win_security"
+
     data: dict[str, str] = {}
     for name, val in _DATA_RE.findall(xml_text):
         if val:
@@ -42,15 +56,36 @@ def parse_windows_xml_record(
             if cleaned:
                 data[name] = cleaned
 
-    prefix = "Sysmon" if source_type == "sysmon" else "WinSec"
+    unnamed_vals: list[str] = []
+    if not data:
+        for val in _UNNAMED_DATA_RE.findall(xml_text):
+            cleaned = clean_str(unescape_xml_text(val))
+            if cleaned and cleaned.lower() != "(null)":
+                unnamed_vals.append(cleaned)
+
+    if resolved_source == "sysmon":
+        prefix = "Sysmon"
+    elif "powershell" in chan_low:
+        prefix = "WinPS"
+    elif chan_low == "system":
+        prefix = "WinSys"
+    else:
+        prefix = "WinSec"
     event_type = f"{prefix}:{event_id}" if event_id else prefix
 
-    if source_type == "win_security" and event_id == "4688":
+    exec_pid_m = _EXEC_PID_RE.search(xml_text)
+    exec_pid = exec_pid_m.group(1) if exec_pid_m and exec_pid_m.group(1) != "0" else ""
+
+    if resolved_source == "win_security" and event_id == "4688":
         pid = _normalize_pid(data.get("NewProcessId", ""))
         ppid = _normalize_pid(data.get("ProcessId", ""))
     else:
         pid = _normalize_pid(
-            data.get("ProcessId") or data.get("ProcessID") or data.get("SourceProcessId") or ""
+            data.get("ProcessId")
+            or data.get("ProcessID")
+            or data.get("SourceProcessId")
+            or exec_pid
+            or ""
         )
         ppid = _normalize_pid(data.get("ParentProcessId") or "")
 
@@ -69,8 +104,15 @@ def parse_windows_xml_record(
         or data.get("ProcessName")
         or data.get("Application")
     )
+    if not image_path and prefix == "WinPS":
+        image_path = "powershell.exe"
     parent_image = clean_str(data.get("ParentImage") or data.get("ParentProcessName"))
-    command_line = clean_str(data.get("CommandLine") or data.get("ParentCommandLine"))
+    script_block = data.get("ScriptBlockText", "")
+    command_line = clean_str(
+        data.get("CommandLine")
+        or data.get("ParentCommandLine")
+        or (script_block[:1200] if script_block else "")
+    )
     target_path = clean_str(
         data.get("TargetFilename")
         or data.get("TargetObject")
@@ -78,8 +120,10 @@ def parse_windows_xml_record(
         or data.get("ImageLoaded")
         or data.get("ObjectName")
         or data.get("ServiceFileName")
+        or data.get("ImagePath")
         or data.get("TaskName")
         or data.get("ServiceName")
+        or (unnamed_vals[0] if unnamed_vals and ("\\" in unnamed_vals[0] or "/" in unnamed_vals[0]) else "")
     )
     src_ip = normalize_ip(data.get("SourceIp") or data.get("SourceAddress") or data.get("IpAddress"))
     src_port = clean_str(data.get("SourcePort") or data.get("IpPort"))
@@ -97,6 +141,10 @@ def parse_windows_xml_record(
     )
 
     extra: dict[str, Any] = {"event_id": event_id}
+    if channel:
+        extra["Channel"] = channel
+    if unnamed_vals:
+        extra["unnamed_data"] = unnamed_vals[:6]
     for key in (
         "LogonType",
         "AuthenticationPackageName",
@@ -118,7 +166,10 @@ def parse_windows_xml_record(
         "Hashes",
         "ServiceName",
         "ServiceFileName",
+        "ImagePath",
         "Details",
+        "Properties",
+        "ObjectType",
         "QueryResults",
         "RuleName",
         "ScriptBlockText",
@@ -146,11 +197,12 @@ def parse_windows_xml_record(
             f"svc={data['ServiceName']}" if "ServiceName" in data and data["ServiceName"] != target_path else "",
             f"details={data['Details']}" if "Details" in data else "",
             f"src={src_ip}" if src_ip and event_id in {"4624", "4625", "4648", "4768", "4769", "4771"} else "",
+            " ".join(unnamed_vals[:3]) if unnamed_vals and not target_path else "",
         )
         if h
     ]
     primary_detail = (
-        command_line
+        command_line[:240]
         or target_path
         or domain
         or (f"{dst_ip}:{dst_port}" if dst_ip else "")
@@ -161,7 +213,7 @@ def parse_windows_xml_record(
         physical_id=ref.physical_id,
         filepath=ref.filepath,
         linenumber=ref.linenumber,
-        source_type=source_type,
+        source_type=resolved_source,
         timestamp=timestamp,
         host=normalize_host(computer, ref.filepath),
         event_type=event_type,

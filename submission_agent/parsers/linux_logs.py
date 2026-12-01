@@ -1,5 +1,3 @@
-"""Parsers for Linux syslog, web access logs, bash history, and fallback text logs."""
-
 from __future__ import annotations
 
 import re
@@ -25,6 +23,9 @@ _RFC3164_RE = re.compile(
 _WEB_LOG_RE = re.compile(
     r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(\S+)\s+[^"]*"\s+(\d{3})\s+(\S+)(?:\s+"([^"]*)"\s+"([^"]*)")?'
 )
+_SQUID_LOG_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\S+)(?:\s+[+-]\d{4})?\s+(\S+)\s+([A-Z_]+)/(\d{3})\s+(\d+)\s+([A-Z]+)\s+(\S+)\s+(\S+)\s+(\S+)"
+)
 _SYSLOG_PAM_USER_RE = re.compile(r"\bsession\s+(?:opened|closed)\s+for\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
 _SYSLOG_LOGIND_USER_RE = re.compile(r"\bNew\s+session\s+(\S+)\s+of\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
 _SYSLOG_SSHD_AUTH_RE = re.compile(
@@ -41,10 +42,109 @@ _SYSLOG_USERMOD_RE = re.compile(
     r"\b(?:new\s+user|add\s+user|changed\s+user)\s*:\s*name=([A-Za-z0-9._-]+)",
     re.IGNORECASE,
 )
+_AUDIT_HEAD_RE = re.compile(r"^type=([A-Z0-9_]+)\s+msg=audit\((\d+(?:\.\d+)?):(\d+)\):\s*(.*)$")
+_AUDIT_KV_RE = re.compile(r'\b([A-Za-z0-9_]+)=("[^"]*"|\S+)')
+_HEX_ARG_RE = re.compile(r"^[0-9A-Fa-f]{4,}$")
+
+
+def _decode_audit_value(raw_val: str, *, allow_hex: bool = False) -> str:
+    if len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"':
+        return raw_val[1:-1]
+    if allow_hex and len(raw_val) % 2 == 0 and _HEX_ARG_RE.fullmatch(raw_val):
+        try:
+            decoded = bytes.fromhex(raw_val).decode("utf-8", errors="replace").replace("\x00", " ").strip()
+            if decoded and sum(c.isprintable() or c.isspace() for c in decoded) / len(decoded) >= 0.85:
+                return " ".join(decoded.split())
+        except ValueError:
+            pass
+    return raw_val
+
+
+def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
+    line = str(raw.get("raw_text", "")).strip()
+    host = normalize_host("", ref.filepath)
+    m = _AUDIT_HEAD_RE.match(line)
+    if not m:
+        return parse_syslog_record(ref, raw)
+
+    rec_type, ts_str, serial, body = m.groups()
+    try:
+        timestamp: float | None = float(ts_str)
+    except ValueError:
+        timestamp = None
+
+    kv: dict[str, str] = {}
+    for k, v in _AUDIT_KV_RE.findall(body):
+        if k not in kv:
+            kv[k] = v
+
+    uid = f"audit:{serial}"
+    pid = clean_str(kv.get("pid", ""))
+    ppid = clean_str(kv.get("ppid", ""))
+    image_path = clean_str(_decode_audit_value(kv["exe"])) if "exe" in kv else ""
+    target_path = clean_str(_decode_audit_value(kv["name"], allow_hex=True)) if "name" in kv else ""
+    src_ip = normalize_ip(_decode_audit_value(kv["addr"])) if "addr" in kv else ""
+    user = clean_str(
+        _decode_audit_value(kv["acct"])
+        if "acct" in kv
+        else (kv.get("AUID") or kv.get("UID") or kv.get("uid") or "")
+    )
+    if user.lower() in {"unset", "4294967295", "?"}:
+        user = ""
+
+    command_line = ""
+    if rec_type == "EXECVE":
+        arg_items: list[tuple[int, str]] = []
+        for k, v in kv.items():
+            if len(k) >= 2 and k[0] == "a" and k[1:].isdigit():
+                arg_items.append((int(k[1:]), _decode_audit_value(v, allow_hex=True)))
+        arg_items.sort(key=lambda item: item[0])
+        if arg_items:
+            command_line = " ".join(val for _, val in arg_items if val)[:1200]
+            if not image_path and arg_items[0][1]:
+                image_path = arg_items[0][1]
+    elif rec_type == "PROCTITLE" and "proctitle" in kv:
+        command_line = _decode_audit_value(kv["proctitle"], allow_hex=True)[:1200]
+    elif "cmd" in kv:
+        command_line = _decode_audit_value(kv["cmd"], allow_hex=True)[:1200]
+
+    extra: dict[str, Any] = {"audit_type": rec_type, "audit_serial": serial}
+    for key in ("syscall", "comm", "success", "exit", "auid", "euid", "key", "cwd", "nametype"):
+        if key in kv:
+            val = clean_str(_decode_audit_value(kv[key], allow_hex=(key in {"cwd", "comm"})))
+            if val and val != "(null)":
+                extra[key] = val
+
+    detail = command_line or target_path or image_path or body[:220]
+    summary = f"auditd:{rec_type} | {detail}" if detail else f"auditd:{rec_type}"
+
+    return NormalizedEvent(
+        physical_id=ref.physical_id,
+        filepath=ref.filepath,
+        linenumber=ref.linenumber,
+        source_type="auditd",
+        timestamp=timestamp,
+        host=host,
+        event_type=f"auditd:{rec_type}",
+        action=rec_type,
+        user=user,
+        pid=pid,
+        ppid=ppid,
+        image_path=image_path,
+        command_line=command_line,
+        target_path=target_path,
+        src_ip=src_ip,
+        uid=uid,
+        summary=summary,
+        extra=extra,
+    )
 
 
 def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     line = str(raw.get("raw_text", ""))
+    if line.startswith("type=") and " msg=audit(" in line:
+        return parse_auditd_record(ref, raw)
+
     timestamp: float | None = None
     host = normalize_host("", ref.filepath)
     program = ""
@@ -127,43 +227,70 @@ def parse_web_access_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
     line = str(raw.get("raw_text", ""))
     host = normalize_host("", ref.filepath)
     m = _WEB_LOG_RE.match(line)
-    if not m:
+    if m:
+        client_ip, user, ts_str, method, uri, status_code, resp_bytes, referer, user_agent = m.groups()
+        timestamp = parse_clf_timestamp(ts_str)
+        extra: dict[str, Any] = {
+            "status_code": status_code,
+            "resp_bytes": resp_bytes,
+        }
+        if referer and referer != "-":
+            extra["referer"] = referer
+        if user_agent and user_agent != "-":
+            extra["user_agent"] = user_agent
+
+        norm_ip = normalize_ip(client_ip)
         return NormalizedEvent(
             physical_id=ref.physical_id,
             filepath=ref.filepath,
             linenumber=ref.linenumber,
             source_type="web_access",
+            timestamp=timestamp,
             host=host,
-            event_type="web_access",
-            summary=line,
+            event_type=f"web:{method}",
+            action=status_code,
+            user=clean_str(user),
+            src_ip=norm_ip,
+            url=uri,
+            summary=f"web:{method} {uri} status={status_code} src={norm_ip} ua={user_agent or '-'}",
+            extra=extra,
         )
 
-    client_ip, user, ts_str, method, uri, status_code, resp_bytes, referer, user_agent = m.groups()
-    timestamp = parse_clf_timestamp(ts_str)
-    extra: dict[str, Any] = {
-        "status_code": status_code,
-        "resp_bytes": resp_bytes,
-    }
-    if referer and referer != "-":
-        extra["referer"] = referer
-    if user_agent and user_agent != "-":
-        extra["user_agent"] = user_agent
+    ms = _SQUID_LOG_RE.match(line)
+    if ms:
+        ts_str, client_ip, cache_res, status_code, resp_bytes, method, target_url, user, peer = ms.groups()
+        timestamp = parse_iso_timestamp(ts_str)
+        norm_src = normalize_ip(client_ip)
+        dst_ip = normalize_ip(peer.split("/", 1)[1]) if "/" in peer else ""
+        domain = target_url.split("://")[-1].split("/", 1)[0].split(":", 1)[0]
+        dst_port = target_url.rsplit(":", 1)[1] if ":" in target_url and target_url.rsplit(":", 1)[1].isdigit() else ""
+        return NormalizedEvent(
+            physical_id=ref.physical_id,
+            filepath=ref.filepath,
+            linenumber=ref.linenumber,
+            source_type="web_access",
+            timestamp=timestamp,
+            host=host,
+            event_type=f"web:{method}",
+            action=status_code,
+            user=clean_str(user),
+            src_ip=norm_src,
+            dst_ip=dst_ip,
+            dst_port=dst_port,
+            domain=clean_str(domain),
+            url=target_url,
+            summary=f"proxy:{method} {target_url} status={status_code} src={norm_src} dst={dst_ip or '-'}",
+            extra={"status_code": status_code, "resp_bytes": resp_bytes, "cache_result": cache_res},
+        )
 
-    norm_ip = normalize_ip(client_ip)
     return NormalizedEvent(
         physical_id=ref.physical_id,
         filepath=ref.filepath,
         linenumber=ref.linenumber,
         source_type="web_access",
-        timestamp=timestamp,
         host=host,
-        event_type=f"web:{method}",
-        action=status_code,
-        user=clean_str(user),
-        src_ip=norm_ip,
-        url=uri,
-        summary=f"web:{method} {uri} status={status_code} src={norm_ip} ua={user_agent or '-'}",
-        extra=extra,
+        event_type="web_access",
+        summary=line,
     )
 
 

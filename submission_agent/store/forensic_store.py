@@ -884,6 +884,46 @@ class ForensicStore:
         ).fetchall()
         return [_row_to_event(r) for r in rows]
 
+    def query_by_host_uid(
+        self,
+        host: str,
+        uid: str,
+        *,
+        limit: int = 12,
+    ) -> list[NormalizedEvent]:
+        if not host or not uid:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE host = ? AND uid = ? ORDER BY ts ASC LIMIT ?",
+            (normalize_host(host), uid, limit),
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
+    def query_host_network_match(
+        self,
+        host: str,
+        remote_ip: str,
+        center_ts: float,
+        *,
+        window_seconds: float = 20.0,
+        limit: int = 12,
+    ) -> list[NormalizedEvent]:
+        host_norm = normalize_host(host)
+        if not host_norm or not remote_ip:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE host = ? AND ts BETWEEN ? AND ? AND (dst_ip = ? OR src_ip = ?) ORDER BY ts ASC LIMIT ?",
+            (
+                host_norm,
+                center_ts - window_seconds,
+                center_ts + window_seconds,
+                remote_ip,
+                remote_ip,
+                limit,
+            ),
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
     def query_file_activity(
         self,
         host: str,

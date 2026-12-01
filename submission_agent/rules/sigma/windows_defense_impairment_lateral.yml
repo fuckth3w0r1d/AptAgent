@@ -83,3 +83,56 @@ detection:
   selection:
     CommandLine|re: '(?i)(\b(?:7z|7za|rar|makecab|compress-archive)(?:\.exe)?\b.*(?:\\temp\\|\\programdata\\|\\public\\|\\appdata\\local\\temp\\).*(?:\.zip|\.7z|\.rar|\.cab|-p\S+))'
   condition: selection
+---
+title: Office or Document Viewer Spawning Script Interpreter
+id: 01a00003-3333-4333-8333-000000000006
+status: stable
+level: high
+tags:
+  - attack.execution
+  - attack.initial_access
+  - attack.t1566.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    ParentImage|endswith:
+      - '\winword.exe'
+      - '\excel.exe'
+      - '\powerpnt.exe'
+      - '\outlook.exe'
+      - '\acrord32.exe'
+      - '\acrobat.exe'
+    Image|endswith:
+      - '\cmd.exe'
+      - '\powershell.exe'
+      - '\pwsh.exe'
+      - '\wscript.exe'
+      - '\cscript.exe'
+      - '\mshta.exe'
+      - '\certutil.exe'
+      - '\rundll32.exe'
+  condition: selection
+---
+title: Suspicious Windows Service Installation or Event Log Cleared
+id: 01a00003-3333-4333-8333-000000000007
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.lateral_movement
+  - attack.defense_impairment
+  - attack.t1543.003
+logsource:
+  category: service_creation
+  product: windows
+detection:
+  selection_svc:
+    EventType:
+      - 'WinSys:7045'
+      - 'WinSec:4697'
+    TargetFilename|re: '(?i)(powershell|cmd\.exe|mshta|rundll32|\\temp\\|\\public\\|\\programdata\\|\\admin\$|-enc\b|comspec)'
+  selection_clear:
+    EventType: 'WinSys:104'
+  condition: selection_svc or selection_clear

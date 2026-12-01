@@ -199,6 +199,8 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         hit_reasons_by_id: dict[str, list[str]] | None = None,
     ) -> tuple[ScenarioPrediction | None, int, bool, bool]:
         max_steps = max(1, int(harness_cfg.get("max_investigation_steps", 4)))
+        if not chains:
+            max_steps = 1
         max_calls_per_step = max(1, int(harness_cfg.get("max_tool_calls_per_step", 3)))
         enable_verifier = bool(harness_cfg.get("enable_strong_verifier", True))
         enable_ta_mapper = bool(harness_cfg.get("enable_ta_mapper", True))
@@ -329,17 +331,22 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         final_ids = list(draft_ids)
         final_tactics = dict(draft_tactics)
         next_step = steps_run + 1
-        ta_reserve = min(0.020, ctx.scenario_budget_cny * 0.15) if enable_ta_mapper else 0.0
+        ta_reserve = min(0.022, ctx.scenario_budget_cny * 0.18) if enable_ta_mapper else 0.0
 
         if enable_verifier and seen_dossier and harness.scenario_budget_remaining_cny > 0.0:
             top_chain_score = chains[0].score if chains else 0.0
             rel_floor = max(0.85, top_chain_score - 0.12) if top_chain_score >= 0.85 else 0.78
             draft_set = set(draft_ids)
+            draft_evts_map = store.get_events_by_ids(draft_ids) if draft_ids else {}
+            draft_hosts = {e.host for e in draft_evts_map.values() if e.host and not e.source_type.startswith("zeek_")}
             relevant_chain_ids: list[str] = []
             for chain in selected_chains:
+                chain_hosts_set = set(chain.hosts or ([chain.host] if chain.host else []))
+                same_compromised_host = bool(draft_hosts.intersection(chain_hosts_set)) and chain.score >= 0.78
                 if (
                     chain.score >= rel_floor
                     or len(chain.hosts) > 1
+                    or same_compromised_host
                     or draft_set.intersection(chain.member_ids)
                 ):
                     relevant_chain_ids.extend(chain.member_ids)
@@ -391,8 +398,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 )
                 ver_budget = max(
                     harness.scenario_budget_remaining_cny - ta_reserve,
-                    harness.scenario_budget_remaining_cny * 0.75,
+                    0.0,
                 )
+                if ver_budget < 0.014:
+                    ver_budget = harness.scenario_budget_remaining_cny * 0.75
                 v_resp = harness.call_llm(
                     LLMCallRequest(
                         role=ver_role.role,
@@ -423,7 +432,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 if (
                     parsed_ids is None
                     and v_resp is not None
-                    and ver_role.reasoning_effort != "low"
+                    and v_resp.reasoning_effort != "low"
                     and harness.scenario_budget_remaining_cny > 0.0
                     and harness.scenario_time_remaining_seconds >= 12.0
                 ):
@@ -483,6 +492,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     confirmed_events=confirmed_events,
                     storyline_summary=storyline_summary,
                     max_events=ta_role.max_events_in_prompt,
+                    hit_reasons_by_id=hit_reasons_by_id,
                 )
                 ta_resp = harness.call_llm(
                     LLMCallRequest(

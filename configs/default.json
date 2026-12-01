@@ -20,7 +20,7 @@
     "expand_cross_host": true,
     "expand_implicit_bridges": true,
     "tree_expansion_min_score": 0.80,
-    "max_tree_events_per_seed": 40
+    "max_tree_events_per_seed": 60
   },
   "harness": {
     "max_investigation_steps": 3,
@@ -46,13 +46,13 @@
       },
       "verifier": {
         "reasoning_effort": "high",
-        "max_tokens": 12288,
+        "max_tokens": 8192,
         "max_events_in_prompt": 80
       },
       "ta_mapper": {
         "reasoning_effort": "low",
         "max_tokens": 4096,
-        "max_events_in_prompt": 40
+        "max_events_in_prompt": 80
       }
     }
   },
@@ -60,6 +60,6 @@
     "ta_evidence_limit": 3,
     "min_physical_id_confidence": 0.78,
     "min_ta_confidence": 0.78,
-    "max_physical_ids": 80
+    "max_physical_ids": 160
   }
 }

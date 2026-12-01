@@ -30,7 +30,10 @@ detection:
   selection_root_shadow:
     User: 'root'
     CommandLine|re: '(?i)\b(?:cat|grep|awk|cp|scp|base64|xxd|python[23]?)\b.*/etc/shadow\b'
-  condition: selection_priv or selection_root_shadow
+  selection_audit_shadow:
+    EventType: 'auditd:EXECVE'
+    CommandLine|re: '(?i)\b(?:cat|grep|awk|cp|scp|base64|xxd|python[23]?)\b.*/etc/shadow\b'
+  condition: selection_priv or selection_root_shadow or selection_audit_shadow
 ---
 title: Linux Security Monitoring or Firewall Impaired
 id: 01a00004-4444-4444-8444-000000000003
@@ -85,3 +88,52 @@ detection:
       - '/tmp/npm-'
       - '/tmp/cargo-'
   condition: selection and not filter_build_cache
+---
+title: Linux Ransomware Encryption or Destructive Disk Wipe
+id: 01a00004-4444-4444-8444-000000000006
+status: stable
+level: critical
+tags:
+  - attack.impact
+  - attack.t1486
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)(\bdonotcry\b|\bencrypt\s+/(?:media|home|var|srv|data)\b|\bopenssl\s+enc\b.*-in\s+/(?:home|var|srv|media|etc)|\bdd\s+if=/dev/(?:zero|urandom)\s+of=/dev/(?:sd|vd|nvme))'
+  condition: selection
+---
+title: Linux Sensitive Data Archive Staging in Temp Directory
+id: 01a00004-4444-4444-8444-000000000007
+status: stable
+level: high
+tags:
+  - attack.collection
+  - attack.t1560.001
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)\btar\b.*-(?:[a-z]*c[a-z]*f|cf|czf|cjf)\s+(?:/tmp/|/var/tmp/|/dev/shm/).*(?:/etc/|/var/www|/home/|/root/)'
+  condition: selection
+---
+title: Linux Systemd Service Enable or Reload Persistence
+id: 01a00004-4444-4444-8444-000000000008
+status: stable
+level: medium
+tags:
+  - attack.persistence
+  - attack.t1543.002
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    EventType:
+      - 'auditd:EXECVE'
+      - 'bash_history'
+      - 'syslog:sudo'
+    CommandLine|re: '(?i)\bsystemctl\b\s+(?:daemon-reload|enable\s+\S+)'
+  condition: selection

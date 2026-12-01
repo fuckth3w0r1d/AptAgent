@@ -172,23 +172,29 @@ class AgentHarness:
                 get_model_spec(m).input_cny_per_million + get_model_spec(m).output_cny_per_million
             ),
         )
-        ordered.extend(fallback_models)
+        unavailable = getattr(self.llm_client, "unavailable_models", ())
+        healthy_preferred = [m for m in ordered if m not in unavailable]
+        candidates = healthy_preferred if healthy_preferred else [
+            m for m in fallback_models if m not in unavailable
+        ]
 
         approx_in = max(100, sum(len(msg.get("content", "")) for msg in req.messages) // 3)
-        expected_out = min(req.max_tokens, 1200)
         base_effort = req.reasoning_effort
         per_model_map = {k.strip().lower(): v for k, v in req.model_reasoning_effort.items()}
 
-        unavailable = getattr(self.llm_client, "unavailable_models", ())
-        for candidate in ordered:
-            if candidate in unavailable:
-                continue
-            est_cost = estimate_cost_cny(candidate, approx_in, expected_out)
-            if est_cost > req.scenario_budget_remaining_cny:
-                continue
+        for candidate in candidates:
             desired = per_model_map.get(candidate, base_effort)
+            eff = safe_reasoning_effort(candidate, desired)
+            effort_out_cap = 4200 if eff in {"high", "max"} else (2400 if eff == "medium" else 1400)
+            est_cost = estimate_cost_cny(candidate, approx_in, min(req.max_tokens, effort_out_cap))
+            if est_cost > req.scenario_budget_remaining_cny:
+                if eff in {"high", "max", "medium"}:
+                    eff = safe_reasoning_effort(candidate, "low")
+                    est_cost = estimate_cost_cny(candidate, approx_in, min(req.max_tokens, 1400))
+                if est_cost > req.scenario_budget_remaining_cny:
+                    continue
             req.selected_model = candidate
-            req.selected_effort = safe_reasoning_effort(candidate, desired)
+            req.selected_effort = eff
             req.max_wait_seconds = self.scenario_time_remaining_seconds
             if req.max_wait_seconds < 8.0:
                 return None

@@ -66,8 +66,9 @@ class BudgetTracker:
         default_per_scenario_cny: float = 0.14,
     ) -> float:
         rem = max(1, remaining_scenarios)
-        fair_share = self.remaining_cny / rem
-        return max(0.0, min(default_per_scenario_cny * 1.5, fair_share))
+        rem_cny = self.remaining_cny
+        fair_share = rem_cny / rem
+        return max(0.0, min(rem_cny, default_per_scenario_cny * 1.65, fair_share * 1.35))
 
     def allocate_scenario_time_seconds(
         self,

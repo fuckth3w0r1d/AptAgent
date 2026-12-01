@@ -1024,7 +1024,7 @@ class TestStoreAndHarness(unittest.TestCase):
             self.assertTrue(meta["s_retry"]["verifier_used"])
             self.assertTrue(meta["s_retry"]["ta_mapper_used"])
             self.assertEqual(fake_client.calls[1]["reasoning_effort"], "high")
-            self.assertEqual(fake_client.calls[1]["max_tokens"], 12288)
+            self.assertEqual(fake_client.calls[1]["max_tokens"], 8192)
             self.assertEqual(fake_client.calls[2]["reasoning_effort"], "low")
             self.assertEqual(fake_client.calls[2]["max_tokens"], 6144)
             self.assertEqual(fake_client.calls[3]["reasoning_effort"], "low")

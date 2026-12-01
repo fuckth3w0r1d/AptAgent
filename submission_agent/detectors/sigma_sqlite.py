@@ -58,6 +58,7 @@ class CompiledSigmaRule:
     tags: tuple[str, ...]
     queries: tuple[str, ...]
     allow_multi_host: bool = False
+    allow_burst: bool = False
 
 
 def _build_forensic_pipeline() -> ProcessingPipeline:
@@ -71,10 +72,13 @@ def _build_forensic_pipeline() -> ProcessingPipeline:
                         "event_type": [
                             "Sysmon:1",
                             "WinSec:4688",
+                            "WinPS:4104",
                             "eCAR:PROCESS:CREATE",
                             "bash_history",
                             "syslog:sudo",
                             "syslog:CRON",
+                            "auditd:EXECVE",
+                            "auditd:USER_CMD",
                         ]
                     }
                 ),
@@ -115,6 +119,7 @@ def _build_forensic_pipeline() -> ProcessingPipeline:
                             "WinSec:4624",
                             "WinSec:4625",
                             "WinSec:4648",
+                            "WinSec:4662",
                             "WinSec:4768",
                             "WinSec:4769",
                             "WinSec:4771",
@@ -127,7 +132,7 @@ def _build_forensic_pipeline() -> ProcessingPipeline:
             ProcessingItem(
                 identifier="logsource_service_creation",
                 transformation=AddConditionTransformation(
-                    {"event_type": ["WinSec:4697", "WinSec:4698", "WinSec:7045"]}
+                    {"event_type": ["WinSec:4697", "WinSec:4698", "WinSec:7045", "WinSys:7045", "WinSys:104"]}
                 ),
                 rule_conditions=[LogsourceCondition(category="service_creation")],
             ),
@@ -223,6 +228,7 @@ def load_compiled_sigma_rules(rules_dir_str: str) -> tuple[CompiledSigmaRule, ..
             raw_id = str(rule.id or rule.title).upper().replace("-", "_").replace(" ", "_")
             rule_id = f"SIGMA_{raw_id[-16:]}" if len(raw_id) > 16 else f"SIGMA_{raw_id}"
             allow_multi_host = "allow_multi_host" in tags
+            allow_burst = "allow_burst" in tags
             compiled.append(
                 CompiledSigmaRule(
                     rule_id=rule_id,
@@ -232,6 +238,7 @@ def load_compiled_sigma_rules(rules_dir_str: str) -> tuple[CompiledSigmaRule, ..
                     tags=tags,
                     queries=queries,
                     allow_multi_host=allow_multi_host,
+                    allow_burst=allow_burst,
                 )
             )
     return tuple(compiled)
@@ -282,12 +289,24 @@ class SigmaSQLiteDetector(BaseDetector):
                         seen_ids.add(row[0])
                         matched_rows.append(row)
 
-            if not matched_rows or len(matched_rows) > max_hits_per_rule:
+            if not matched_rows:
                 continue
 
             distinct_hosts = {r[1] for r in matched_rows if r[1]}
             if not rule.allow_multi_host and len(distinct_hosts) >= max_hosts_per_rule:
                 continue
+
+            if len(matched_rows) > max_hits_per_rule:
+                if rule.allow_burst and len(distinct_hosts) <= 2:
+                    sampled: list[tuple[str, str, str, str]] = []
+                    seen_sampled: set[str] = set()
+                    for row in matched_rows[:4] + matched_rows[-2:]:
+                        if row[0] not in seen_sampled:
+                            seen_sampled.add(row[0])
+                            sampled.append(row)
+                    matched_rows = sampled
+                else:
+                    continue
 
             for physical_id, host, _pid, cmd_line in matched_rows:
                 cmd_tpl = _normalize_cmd_template(cmd_line)

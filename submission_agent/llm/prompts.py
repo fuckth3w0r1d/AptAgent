@@ -264,18 +264,33 @@ def build_ta_mapper_messages(
     confirmed_events: list[NormalizedEvent],
     storyline_summary: str,
     *,
-    max_events: int = 40,
+    max_events: int = 80,
+    hit_reasons_by_id: dict[str, list[str]] | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, str]]:
-    ordered = sorted(
+    ordered_all = sorted(
         confirmed_events,
         key=lambda e: (e.timestamp if e.timestamp is not None else -1.0, e.physical_id),
-    )[:max_events]
+    )
+    if len(ordered_all) > max_events:
+        primary = [
+            e
+            for e in ordered_all
+            if "terminate" not in e.event_type.lower() and e.event_type not in {"Sysmon:5", "WinSec:4689"}
+        ]
+        pool = primary if len(primary) >= max_events else ordered_all
+        if len(pool) > max_events:
+            step = len(pool) / max_events
+            ordered = [pool[int(i * step)] for i in range(max_events)]
+        else:
+            ordered = pool
+    else:
+        ordered = ordered_all
 
     alias_map: dict[str, str] = {}
     hints = retrieve_attack_v19_hints(ordered)
     lines: list[str] = [
-        f"Scenario: {scenario_name} | Confirmed malicious events: {len(ordered)}",
-        f"Attack storyline: {storyline_summary or '(none)'}",
+        f"Scenario: {scenario_name} | Confirmed malicious events: {len(ordered)} (total={len(ordered_all)})",
+        f"Attack storyline: {_sanitize_inline(storyline_summary or '(none)', 260)}",
         "",
     ]
     if hints:
@@ -288,12 +303,19 @@ def build_ta_mapper_messages(
             "Map ALL directly evidenced ATT&CK v19 tactics (^TA\\d{4}$) to Top-3 unique event aliases (`E1`, `E2`, ...) from the confirmed events below:",
             "",
             "=== Confirmed Malicious Events ===",
+            "<TELEMETRY_DATA>",
         ]
     )
+    reasons_map = hit_reasons_by_id or {}
     for idx, evt in enumerate(ordered, start=1):
         alias = f"E{idx}"
         alias_map[alias] = evt.physical_id
-        lines.append(evt.to_prompt_line(max_len=280, alias=alias))
+        base_line = _sanitize_inline(evt.to_prompt_line(max_len=280, alias=alias), 290)
+        sig_list = reasons_map.get(evt.physical_id) or []
+        if sig_list:
+            base_line += f" | signal={_sanitize_inline('; '.join(sig_list[:1]), 110)}"
+        lines.append(base_line)
+    lines.append("</TELEMETRY_DATA>")
 
     messages = [
         {"role": "system", "content": SYSTEM_TA_MAPPER_PROMPT},

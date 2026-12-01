@@ -86,7 +86,8 @@ class OpenAICompatClient:
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
 
         approx_in_tokens = max(100, sum(len(m.get("content", "")) for m in messages) // 3)
-        expected_out_tokens = min(max_tokens, 1200)
+        effort_out_cap = 4200 if safe_effort in {"high", "max"} else (2400 if safe_effort == "medium" else 1400)
+        expected_out_tokens = min(max_tokens, effort_out_cap)
         est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
         if not self.budget.can_spend(est_cost):
             logger.warning(

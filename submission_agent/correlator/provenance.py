@@ -204,6 +204,51 @@ class ProvenanceCorrelator:
                             limit=10,
                         ):
                             _add_member(sib.physical_id, pid_hits, decay=0.94)
+                        if evt.source_type == "auditd" and evt.uid and evt.host:
+                            for asib in store.query_by_host_uid(evt.host, evt.uid, limit=10):
+                                _add_member(asib.physical_id, pid_hits, decay=0.95)
+                        if (
+                            expand_cross_host
+                            and is_high_conf
+                            and evt.source_type.startswith("zeek_")
+                            and evt.timestamp is not None
+                        ):
+                            candidates: list[tuple[str, str]] = []
+                            src_owner = ip_to_host.get(evt.src_ip, "")
+                            dst_owner = ip_to_host.get(evt.dst_ip, "")
+                            if src_owner and src_owner != evt.host and evt.dst_ip:
+                                candidates.append((src_owner, evt.dst_ip))
+                            if dst_owner and dst_owner != evt.host and evt.src_ip:
+                                candidates.append((dst_owner, evt.src_ip))
+                            for victim_h, remote_ip in candidates:
+                                matched_host_evts = store.query_host_network_match(
+                                    victim_h,
+                                    remote_ip,
+                                    evt.timestamp,
+                                    window_seconds=20.0,
+                                    limit=10,
+                                )
+                                if not matched_host_evts:
+                                    continue
+                                _register_host(victim_h)
+                                for mhe in matched_host_evts:
+                                    _add_member(mhe.physical_id, pid_hits, decay=0.90)
+                                    _track_user(mhe)
+                                    if (
+                                        expand_tree
+                                        and mhe.pid
+                                        and (victim_h, mhe.pid) not in expanded_host_pids
+                                    ):
+                                        expanded_host_pids.add((victim_h, mhe.pid))
+                                        for mtevt in store.query_process_tree(
+                                            victim_h,
+                                            mhe.pid,
+                                            anchor_ts=mhe.timestamp,
+                                            max_depth=2,
+                                            max_events=25,
+                                        ):
+                                            _add_member(mtevt.physical_id, pid_hits, decay=0.86)
+                                            _inspect_event_bridges(mtevt, pid_hits, is_high_conf=True)
 
                     if (
                         expand_tree
