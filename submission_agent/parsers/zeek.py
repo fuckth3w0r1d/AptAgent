@@ -48,9 +48,23 @@ def parse_zeek_record(
     )
     uri = clean_str(raw.get("uri"))
     url = f"{domain}{uri}" if (domain and uri) else uri
-    target_path = clean_str(raw.get("filename") or raw.get("certificate.subject"))
+    smb_path = clean_str(raw.get("path"))
+    smb_name = clean_str(raw.get("name"))
+    smb_full = f"{smb_path}\\{smb_name}" if (smb_path and smb_name) else (smb_path or smb_name)
+    target_path = clean_str(
+        raw.get("filename")
+        or raw.get("certificate.subject")
+        or smb_full
+    )
+    rpc_endpoint = clean_str(raw.get("endpoint"))
+    rpc_op = clean_str(raw.get("operation"))
+    cipher = clean_str(raw.get("cipher"))
+    user = clean_str(raw.get("username") or raw.get("client"))
     action = clean_str(
         raw.get("method")
+        or rpc_op
+        or raw.get("action")
+        or raw.get("request_type")
         or raw.get("service")
         or raw.get("conn_state")
         or raw.get("mime_type")
@@ -88,6 +102,13 @@ def parse_zeek_record(
         "mac",
         "is_exe",
         "subsystem",
+        "endpoint",
+        "operation",
+        "cipher",
+        "client",
+        "share_type",
+        "domainname",
+        "success",
     ):
         val = raw.get(key)
         if val not in (None, "", "-", []):
@@ -96,6 +117,16 @@ def parse_zeek_record(
     endpoint = f"{src_ip}:{src_port}->{dst_ip}:{dst_port}" if (src_ip or dst_ip) else ""
     ua = clean_str(raw.get("user_agent"))
     mail_info = clean_str(raw.get("subject") or raw.get("mailfrom"))
+    proto_hints = " ".join(
+        h
+        for h in (
+            f"ep={rpc_endpoint}" if rpc_endpoint else "",
+            f"op={rpc_op}" if rpc_op else "",
+            f"cipher={cipher}" if cipher else "",
+            f"user={user}" if user else "",
+        )
+        if h
+    )
     summary_parts = [
         p
         for p in (
@@ -105,6 +136,7 @@ def parse_zeek_record(
             domain,
             uri,
             target_path,
+            proto_hints,
             f"ua={ua}" if ua else "",
             mail_info,
         )
@@ -120,6 +152,7 @@ def parse_zeek_record(
         host=normalize_host("", ref.filepath),
         event_type=f"zeek:{zeek_stream}",
         action=action,
+        user=user,
         target_path=target_path,
         src_ip=src_ip,
         src_port=src_port,

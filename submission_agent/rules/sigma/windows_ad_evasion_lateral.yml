@@ -1,0 +1,301 @@
+title: Pass-the-Hash NewCredentials Type 9 Logon
+id: 01a00006-6666-4666-8666-000000000001
+status: stable
+level: high
+tags:
+  - attack.lateral_movement
+  - attack.credential_access
+  - attack.t1550.002
+logsource:
+  category: authentication
+  product: windows
+detection:
+  selection:
+    EventType: 'WinSec:4624'
+    LogonType: '9'
+    Details|contains: 'seclogo'
+  condition: selection
+---
+title: Privileged Windows Group Membership Addition
+id: 01a00006-6666-4666-8666-000000000002
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1098
+logsource:
+  category: account_management
+  product: windows
+detection:
+  selection:
+    EventType:
+      - 'WinSec:4728'
+      - 'WinSec:4732'
+      - 'WinSec:4756'
+    Summary|re: '(?i)(administrators|domain admins|enterprise admins|schema admins|remote desktop users)'
+  condition: selection
+---
+title: Local or Domain User Account Creation via Command
+id: 01a00006-6666-4666-8666-000000000003
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.t1136
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|re: '(?i)(\bnet1?(?:\.exe)?\s+user\s+\S+\s+\S+.*\/add\b|\bnet1?(?:\.exe)?\s+localgroup\s+["'']?(?:administrators|remote desktop users)["'']?\s+\S+\s+\/add\b|\bnew-(?:localuser|aduser)\b)'
+  condition: selection
+---
+title: WMI Permanent Event Subscription Persistence
+id: 01a00006-6666-4666-8666-000000000004
+status: stable
+level: critical
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1546.003
+logsource:
+  category: wmi_event
+  product: windows
+detection:
+  selection:
+    EventType:
+      - 'Sysmon:19'
+      - 'Sysmon:20'
+      - 'Sysmon:21'
+  condition: selection
+---
+title: Suspicious Named Pipe Used by C2 or PsExec Lateral Tool
+id: 01a00006-6666-4666-8666-000000000005
+status: stable
+level: critical
+tags:
+  - attack.lateral_movement
+  - attack.command_and_control
+  - attack.t1021.002
+logsource:
+  category: pipe_created
+  product: windows
+detection:
+  selection:
+    TargetFilename|re: '(?i)(\\PSEXESVC|\\paexec|\\remcom|\\csexec|\\msagent_|\\MSSE-|\\postex_|\\status_|\\winexec|\\jaccdpqeholloip)'
+  condition: selection
+---
+title: Windows UAC Bypass via Auto-Elevated Utility
+id: 01a00006-6666-4666-8666-000000000006
+status: stable
+level: critical
+tags:
+  - attack.privilege_escalation
+  - attack.stealth
+  - attack.t1548.002
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    ParentImage|endswith:
+      - '\fodhelper.exe'
+      - '\eventvwr.exe'
+      - '\computerdefaults.exe'
+      - '\sdclt.exe'
+      - '\slui.exe'
+    Image|endswith:
+      - '\cmd.exe'
+      - '\powershell.exe'
+      - '\pwsh.exe'
+      - '\wscript.exe'
+      - '\mshta.exe'
+      - '\rundll32.exe'
+  condition: selection
+---
+title: Webshell Script File Dropped in Web Root Directory
+id: 01a00006-6666-4666-8666-000000000007
+status: stable
+level: critical
+tags:
+  - attack.persistence
+  - attack.initial_access
+  - attack.t1505.003
+logsource:
+  category: file_event
+detection:
+  selection:
+    TargetFilename|re: '(?i)(?:\\inetpub\\wwwroot\\|\\htdocs\\|\\webapps\\|/var/www/|/usr/share/nginx/html/).*\.(?:php|jsp|jspx|asp|aspx|ashx|cfm)$'
+  condition: selection
+---
+title: Executable or Script Dropped in Windows Startup Folder
+id: 01a00006-6666-4666-8666-000000000008
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.t1547.001
+logsource:
+  category: file_event
+  product: windows
+detection:
+  selection:
+    TargetFilename|re: '(?i)\\start menu\\programs\\startup\\.*\.(?:exe|dll|bat|cmd|vbs|vbe|js|jse|ps1|hta|lnk|scr)$'
+  condition: selection
+---
+title: Windows Credential Store Browser DB or Unattend Secret Access
+id: 01a00006-6666-4666-8666-000000000009
+status: stable
+level: high
+tags:
+  - attack.credential_access
+  - attack.t1555
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|re: '(?i)(?:\\google\\chrome\\user data\\.*login data|\\microsoft\\edge\\user data\\.*login data|\\mozilla\\firefox\\profiles\\.*logins\.json|\bvaultcmd\b.*\/listcreds|\bcmdkey(?:\.exe)?\b.*\/list\b|\\panther\\unattend\.xml|\\sysprep\\sysprep\.xml|\.aws\\credentials|\.kdbx\b)'
+  condition: selection
+---
+title: Windows Security Audit Log Cleared Event 1102
+id: 01a00006-6666-4666-8666-000000000010
+status: stable
+level: critical
+tags:
+  - attack.defense_impairment
+  - attack.t1070.001
+logsource:
+  category: authentication
+  product: windows
+detection:
+  selection:
+    EventType: 'WinSec:1102'
+  condition: selection
+---
+title: WMI Provider Host Spawning Command or Script Interpreter
+id: 01a00006-6666-4666-8666-000000000011
+status: stable
+level: high
+tags:
+  - attack.lateral_movement
+  - attack.execution
+  - attack.t1047
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    ParentImage|endswith: '\wmiprvse.exe'
+    Image|endswith:
+      - '\cmd.exe'
+      - '\powershell.exe'
+      - '\pwsh.exe'
+      - '\mshta.exe'
+      - '\wscript.exe'
+      - '\cscript.exe'
+      - '\rundll32.exe'
+      - '\regsvr32.exe'
+  filter_readonly:
+    CommandLine|re: '(?i)(get-wmiobject|get-ciminstance|get-service|get-process|get-hotfix|systeminfo|ipconfig\s*$|whoami\s*$)'
+  condition: selection and not filter_readonly
+---
+title: DCOM Lateral Movement via MMC or ShellWindows
+id: 01a00006-6666-4666-8666-000000000012
+status: stable
+level: high
+tags:
+  - attack.lateral_movement
+  - attack.execution
+  - attack.t1021.003
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    ParentImage|endswith:
+      - '\mmc.exe'
+      - '\dllhost.exe'
+    Image|endswith:
+      - '\cmd.exe'
+      - '\powershell.exe'
+      - '\pwsh.exe'
+      - '\wscript.exe'
+      - '\mshta.exe'
+  condition: selection
+---
+title: Suspicious NTFS Alternate Data Stream Created
+id: 01a00006-6666-4666-8666-000000000013
+status: stable
+level: high
+tags:
+  - attack.stealth
+  - attack.t1564.004
+logsource:
+  category: file_event
+  product: windows
+detection:
+  selection:
+    EventType: 'Sysmon:15'
+  filter_zone:
+    TargetFilename|endswith:
+      - ':Zone.Identifier'
+      - ':SmartScreen'
+      - ':AFP_AfpInfo'
+  condition: selection and not filter_zone
+---
+title: Windows Core System Binary Executed From Non-System Path
+id: 01a00006-6666-4666-8666-000000000014
+status: stable
+level: critical
+tags:
+  - attack.stealth
+  - attack.t1036.005
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    Image|endswith:
+      - '\svchost.exe'
+      - '\lsass.exe'
+      - '\csrss.exe'
+      - '\services.exe'
+      - '\smss.exe'
+      - '\winlogon.exe'
+      - '\taskhostw.exe'
+  filter_sys:
+    Image|re: '(?i)^[a-z]:\\windows\\(?:system32|syswow64|winsxs)\\'
+  condition: selection and not filter_sys
+---
+title: Kerberos Ticket Forging or Impacket Kerberos Toolkit Execution
+id: 01a00006-6666-4666-8666-000000000015
+status: stable
+level: critical
+tags:
+  - attack.credential_access
+  - attack.lateral_movement
+  - attack.t1558
+logsource:
+  category: process_creation
+detection:
+  selection:
+    CommandLine|re: '(?i)(\bkerberos::(?:golden|silver|ptt|list|tgt)\b|\brubeus(?:\.exe)?\b.*(?:asktgt|asktgs|kerberoast|asreproast|ptt|s4u|dump)|\b(?:getuserspns|getnpusers|ticketer|getst|gettgt|raisechild)\.py\b)'
+  condition: selection
+---
+title: Suspicious Scheduled Task Registered in Security Event 4698
+id: 01a00006-6666-4666-8666-000000000016
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.t1053.005
+logsource:
+  category: service_creation
+  product: windows
+detection:
+  selection:
+    EventType: 'WinSec:4698'
+    Details|re: '(?i)(powershell|cmd\.exe|wscript|cscript|mshta|rundll32|\\temp\\|\\programdata\\|\\public\\|-enc\b)'
+  condition: selection

@@ -13,13 +13,19 @@ import json
 import sys
 import traceback
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from submission_agent.config import PipelineConfig, RuntimeEnv
 from submission_agent.llm import BudgetTracker, OpenAICompatClient
-from submission_agent.parsers import iter_raw_records_grouped, load_valid_id_set
+from submission_agent.parsers import (
+    iter_normalized_events,
+    iter_raw_records_grouped,
+    load_valid_id_set,
+)
 from submission_agent.pipeline import AnalyzerRegistry, ScenarioRunContext
+from submission_agent.store import ForensicStore, compute_source_fingerprint
 from submission_agent.utils.logging_utils import get_logger
 from submission_agent.validation import sanitize_prediction, validate_prediction
 
@@ -69,6 +75,21 @@ def mark_done(answer_root: Path) -> None:
     (answer_root / "done.txt").write_text("", encoding="utf-8")
 
 
+def _prepare_scenario_db(
+    scenario_name: str,
+    index_path: Path,
+    data_dir: Path,
+    cache_dir: Path | None,
+) -> tuple[Path, bool, bool]:
+    cache_path = cache_dir / f"{scenario_name}.sqlite" if cache_dir is not None else None
+    return ForensicStore.prepare_db(
+        scenario_name=scenario_name,
+        events_factory=lambda: iter_normalized_events(index_path, data_dir),
+        cache_path=cache_path,
+        source_fingerprint=compute_source_fingerprint(index_path),
+    )
+
+
 def run_scenarios(
     *,
     data_root: Path,
@@ -78,6 +99,7 @@ def run_scenarios(
     scenario_filter: set[str] | None = None,
     cache_dir: Path | None = None,
     trace_dir: Path | None = None,
+    prefetch_next: bool | None = None,
 ) -> tuple[int, dict[str, dict[str, Any]]]:
     """Execute the configured pipeline across discovered scenarios.
 
@@ -134,59 +156,103 @@ def run_scenarios(
     )
 
     total = len(scenarios)
-    for idx, (name, index_path, data_dir) in enumerate(scenarios):
-        target_dir = answer_root / name
-        remaining = total - idx
-        scenario_budget = budget.allocate_scenario_budget(
-            remaining,
-            default_per_scenario_cny=cfg.per_scenario_budget_cny,
+    use_prefetch = (
+        prefetch_next
+        if prefetch_next is not None
+        else bool(
+            total > 1
+            and llm_client is not None
+            and cfg.harness.get("prefetch_next_scenario", True)
         )
-        scenario_time_limit = budget.allocate_scenario_time_seconds(remaining)
-        try:
-            logger.info(
-                "[%d/%d] scenario=%s budget=%.4f CNY time_slice=%.0fs",
-                idx + 1,
-                total,
-                name,
-                scenario_budget,
-                scenario_time_limit,
+    )
+    executor = ThreadPoolExecutor(max_workers=1) if use_prefetch else None
+    prefetched_future: Future[tuple[Path, bool, bool]] | None = None
+
+    try:
+        for idx, (name, index_path, data_dir) in enumerate(scenarios):
+            target_dir = answer_root / name
+            remaining = total - idx
+            scenario_budget = budget.allocate_scenario_budget(
+                remaining,
+                default_per_scenario_cny=cfg.per_scenario_budget_cny,
             )
-            ctx = ScenarioRunContext(
-                scenario_name=name,
-                index_path=index_path,
-                data_dir=data_dir,
-                config=cfg,
-                runtime_env=env,
-                budget=budget,
-                llm_client=llm_client,
-                scenario_budget_cny=scenario_budget,
-                scenario_time_limit_seconds=scenario_time_limit,
-                cache_dir=cache_dir,
-                trace_dir=trace_dir,
-            )
-            result = analyzer.analyze(ctx)
-            valid_ids = load_valid_id_set(index_path)
-            cleaned = sanitize_prediction(
-                result.to_submission_dict(),
-                valid_ids=valid_ids,
-                ta_evidence_limit=ta_limit,
-            )
-            validate_prediction(cleaned, valid_ids=valid_ids)
-            write_prediction_atomic(target_dir / "predict.json", cleaned)
-            run_meta[name] = {
-                **result.metadata,
-                "submitted_ta": len(cleaned["ta_physical_ids"]),
-                "submitted_ids": len(cleaned["physical_id_set"]),
-            }
-        except Exception:
-            failures += 1
-            logger.error("场景 %s 运行失败:\n%s", name, traceback.format_exc())
-            run_meta[name] = {"error": True}
-            with contextlib.suppress(Exception):
-                write_prediction_atomic(
-                    target_dir / "predict.json",
-                    {"ta_physical_ids": {}, "physical_id_set": []},
+            scenario_time_limit = budget.allocate_scenario_time_seconds(remaining)
+            current_future = prefetched_future
+            prefetched_future = None
+            if executor is not None and idx + 1 < total:
+                next_name, next_index, next_data = scenarios[idx + 1]
+                prefetched_future = executor.submit(
+                    _prepare_scenario_db,
+                    next_name,
+                    next_index,
+                    next_data,
+                    cache_dir,
                 )
+
+            prebuilt_path: Path | None = None
+            prebuilt_temporary = False
+            prebuilt_from_cache = False
+            try:
+                if current_future is not None:
+                    prebuilt_path, prebuilt_temporary, prebuilt_from_cache = current_future.result()
+                logger.info(
+                    "[%d/%d] scenario=%s budget=%.4f CNY time_slice=%.0fs",
+                    idx + 1,
+                    total,
+                    name,
+                    scenario_budget,
+                    scenario_time_limit,
+                )
+                ctx = ScenarioRunContext(
+                    scenario_name=name,
+                    index_path=index_path,
+                    data_dir=data_dir,
+                    config=cfg,
+                    runtime_env=env,
+                    budget=budget,
+                    llm_client=llm_client,
+                    scenario_budget_cny=scenario_budget,
+                    scenario_time_limit_seconds=scenario_time_limit,
+                    cache_dir=cache_dir,
+                    trace_dir=trace_dir,
+                    prebuilt_store_path=prebuilt_path,
+                    prebuilt_store_temporary=prebuilt_temporary,
+                    prebuilt_store_from_cache=prebuilt_from_cache,
+                )
+                result = analyzer.analyze(ctx)
+                valid_ids = load_valid_id_set(index_path)
+                cleaned = sanitize_prediction(
+                    result.to_submission_dict(),
+                    valid_ids=valid_ids,
+                    ta_evidence_limit=ta_limit,
+                )
+                validate_prediction(cleaned, valid_ids=valid_ids)
+                write_prediction_atomic(target_dir / "predict.json", cleaned)
+                run_meta[name] = {
+                    **result.metadata,
+                    "submitted_ta": len(cleaned["ta_physical_ids"]),
+                    "submitted_ids": len(cleaned["physical_id_set"]),
+                }
+            except Exception:
+                failures += 1
+                logger.error("场景 %s 运行失败:\n%s", name, traceback.format_exc())
+                run_meta[name] = {"error": True}
+                with contextlib.suppress(Exception):
+                    write_prediction_atomic(
+                        target_dir / "predict.json",
+                        {"ta_physical_ids": {}, "physical_id_set": []},
+                    )
+            finally:
+                if prebuilt_temporary and prebuilt_path is not None:
+                    prebuilt_path.unlink(missing_ok=True)
+    finally:
+        if prefetched_future is not None:
+            with contextlib.suppress(Exception):
+                db_path, temporary, _ = prefetched_future.result()
+                if temporary:
+                    db_path.unlink(missing_ok=True)
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     mark_done(answer_root)
     logger.info("Finished all scenarios. Budget snapshot: %s", budget.snapshot())

@@ -15,7 +15,7 @@ from typing import Any
 from submission_agent.parsers.common import normalize_host
 from submission_agent.schema import NormalizedEvent
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 6
 
 _SQL_FORBIDDEN_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|TRIGGER)\b",
@@ -132,6 +132,8 @@ def _extract_store_columns(evt: NormalizedEvent) -> tuple[str, str, str]:
         "Details",
         "registry_value",
         "value",
+        "LogonProcessName",
+        "AuthenticationPackageName",
         "TicketEncryptionType",
         "PreAuthType",
         "ServiceName",
@@ -218,6 +220,11 @@ INSERT OR REPLACE INTO events (
 """
 
 
+def compute_source_fingerprint(index_path: Path) -> str:
+    stat = index_path.stat()
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
 class ForensicStore:
     def __init__(self, db_path: Path, *, temporary: bool = False) -> None:
         self.db_path = db_path
@@ -227,6 +234,62 @@ class ForensicStore:
         self.conn.create_function("REGEXP", 2, _sqlite_regexp)
         self.conn.execute("PRAGMA temp_store = MEMORY;")
         self.conn.execute("PRAGMA cache_size = -32000;")
+
+    @classmethod
+    def prepare_db(
+        cls,
+        *,
+        scenario_name: str,
+        events_factory,
+        cache_path: Path | None = None,
+        source_fingerprint: str = "",
+    ) -> tuple[Path, bool, bool]:
+        if cache_path is not None and cls._is_valid_cache(
+            cache_path,
+            scenario_name,
+            source_fingerprint=source_fingerprint,
+        ):
+            return cache_path, False, True
+
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_suffix(".sqlite.tmp")
+            if tmp_path.exists():
+                tmp_path.unlink()
+            store = cls(tmp_path, temporary=False)
+            try:
+                store._populate(
+                    scenario_name,
+                    events_factory(),
+                    source_fingerprint=source_fingerprint,
+                )
+                store.conn.close()
+                tmp_path.replace(cache_path)
+            except Exception:
+                store.conn.close()
+                if tmp_path.exists():
+                    tmp_path.unlink()
+                raise
+            return cache_path, False, False
+
+        with tempfile.NamedTemporaryFile(
+            prefix=f"aptagent_{scenario_name}_",
+            suffix=".sqlite",
+            delete=False,
+        ) as fd:
+            db_path = Path(fd.name)
+        store = cls(db_path, temporary=True)
+        try:
+            store._populate(
+                scenario_name,
+                events_factory(),
+                source_fingerprint=source_fingerprint,
+            )
+            store.conn.close()
+        except Exception:
+            store.close()
+            raise
+        return db_path, True, False
 
     @classmethod
     def open_or_build(
@@ -517,6 +580,70 @@ class ForensicStore:
                 """
             ).fetchall()
         ]
+        rare_domains = [
+            {"domain": r["domain"], "count": r["cnt"]}
+            for r in self.conn.execute(
+                """
+                SELECT domain, COUNT(*) AS cnt
+                FROM events
+                WHERE domain != '' AND domain LIKE '%.%'
+                  AND LOWER(domain) NOT LIKE '%.local'
+                  AND LOWER(domain) NOT LIKE '%.internal'
+                  AND LOWER(domain) NOT LIKE '%.corp'
+                  AND LOWER(domain) NOT LIKE '%.arpa'
+                  AND LOWER(domain) NOT LIKE '%microsoft.com'
+                  AND LOWER(domain) NOT LIKE '%windowsupdate.com'
+                  AND LOWER(domain) NOT LIKE '%googleapis.com'
+                  AND LOWER(domain) NOT LIKE '%digicert.com'
+                GROUP BY domain
+                HAVING cnt <= 4
+                ORDER BY cnt ASC
+                LIMIT 10
+                """
+            ).fetchall()
+        ]
+        rare_dropped = [
+            {"host": r["host"], "target_path": r["target_path"], "count": r["cnt"]}
+            for r in self.conn.execute(
+                """
+                SELECT host, target_path, COUNT(*) AS cnt
+                FROM events
+                WHERE target_path != ''
+                  AND event_type IN ('eCAR:FILE:CREATE', 'eCAR:FILE:WRITE', 'Sysmon:11')
+                  AND (
+                    LOWER(target_path) LIKE '%.exe' OR LOWER(target_path) LIKE '%.dll'
+                    OR LOWER(target_path) LIKE '%.ps1' OR LOWER(target_path) LIKE '%.vbs'
+                    OR LOWER(target_path) LIKE '%.bat' OR LOWER(target_path) LIKE '%.sh'
+                    OR LOWER(target_path) LIKE '%.php' OR LOWER(target_path) LIKE '%.jsp'
+                    OR LOWER(target_path) LIKE '%.aspx' OR LOWER(target_path) LIKE '%.jar'
+                  )
+                GROUP BY host, target_path
+                HAVING cnt <= 3
+                ORDER BY cnt ASC
+                LIMIT 10
+                """
+            ).fetchall()
+        ]
+        ext_logins = [
+            {"host": r["host"], "user": r["user"], "src_ip": r["src_ip"], "event_type": r["event_type"], "count": r["cnt"]}
+            for r in self.conn.execute(
+                """
+                SELECT host, user, src_ip, event_type, COUNT(*) AS cnt
+                FROM events
+                WHERE event_type IN ('WinSec:4624', 'syslog:sshd')
+                  AND src_ip != ''
+                  AND src_ip NOT LIKE '10.%'
+                  AND src_ip NOT LIKE '192.168.%'
+                  AND src_ip NOT LIKE '127.%'
+                  AND src_ip NOT LIKE '::%'
+                  AND src_ip NOT LIKE 'fe80:%'
+                  AND user != ''
+                GROUP BY host, user, src_ip, event_type
+                ORDER BY cnt ASC
+                LIMIT 8
+                """
+            ).fetchall()
+        ]
         host_ip_map = self.get_host_ip_map()
         return {
             "total_events": self.total_events(),
@@ -527,6 +654,9 @@ class ForensicStore:
             "sources": sources,
             "rare_process_images": rare_images,
             "rare_external_destinations": rare_ext_ips,
+            "rare_external_domains": rare_domains,
+            "rare_dropped_files": rare_dropped,
+            "external_logins": ext_logins,
         }
 
     def get_scenario_overview_text(self) -> str:
@@ -544,12 +674,24 @@ class ForensicStore:
             lines.append("sources: " + ", ".join(f"{s['source_type']}({s['count']})" for s in ov["sources"][:12]))
         if ov["rare_process_images"]:
             lines.append("rare_images (<=3):")
-            for r in ov["rare_process_images"][:15]:
+            for r in ov["rare_process_images"][:12]:
                 lines.append(f"  - {r['host']}: {r['image_path']} (x{r['count']})")
         if ov["rare_external_destinations"]:
             lines.append("rare_external_ips (<=4):")
-            for d in ov["rare_external_destinations"][:12]:
+            for d in ov["rare_external_destinations"][:10]:
                 lines.append(f"  - {d['dst_ip']}:{d['dst_port']} (x{d['count']})")
+        if ov["rare_external_domains"]:
+            lines.append("rare_external_domains (<=4):")
+            for dm in ov["rare_external_domains"][:8]:
+                lines.append(f"  - {dm['domain']} (x{dm['count']})")
+        if ov["rare_dropped_files"]:
+            lines.append("rare_dropped_files (<=3):")
+            for f in ov["rare_dropped_files"][:8]:
+                lines.append(f"  - {f['host']}: {f['target_path']} (x{f['count']})")
+        if ov["external_logins"]:
+            lines.append("external_logins:")
+            for lg in ov["external_logins"][:6]:
+                lines.append(f"  - {lg['host']} {lg['event_type']} user={lg['user']} src={lg['src_ip']} (x{lg['count']})")
         return "\n".join(lines)
 
     def query_host_time_range(self, host: str) -> tuple[int, float | None, float | None]:
@@ -754,12 +896,19 @@ class ForensicStore:
         port_ph = ",".join("?" * len(_LATERAL_PORTS))
         if peer_ips:
             peer_ph = ",".join("?" * len(peer_ips))
-            _append_rows(
-                self.conn.execute(
-                    f"SELECT * FROM events WHERE host = ? AND event_type IN ('eCAR:FLOW:CONNECT', 'Sysmon:3') AND dst_ip IN ({peer_ph}) AND dst_port IN ({port_ph}){extra_sql} ORDER BY ts ASC LIMIT ?",
-                    [host_norm, *peer_ips, *_LATERAL_PORTS, *extra_params, limit],
-                ).fetchall()
-            )
+            for r in self.conn.execute(
+                f"SELECT * FROM events WHERE host = ? AND event_type IN ('eCAR:FLOW:CONNECT', 'Sysmon:3') AND dst_ip IN ({peer_ph}) AND dst_port IN ({port_ph}){extra_sql} ORDER BY ts ASC LIMIT ?",
+                [host_norm, *peer_ips, *_LATERAL_PORTS, *extra_params, limit],
+            ).fetchall():
+                evt = _row_to_event(r)
+                if (
+                    evt.event_type == "eCAR:FLOW:CONNECT"
+                    and str(evt.extra.get("direction") or "").upper() == "INBOUND"
+                ):
+                    continue
+                if evt.physical_id not in seen:
+                    seen.add(evt.physical_id)
+                    results.append(evt)
             _append_rows(
                 self.conn.execute(
                     f"SELECT * FROM events WHERE host = ? AND ((event_type = 'WinSec:4624' AND logon_type IN ('3', '10')) OR event_type = 'syslog:sshd') AND src_ip IN ({peer_ph}){non_machine_sql}{extra_sql} ORDER BY ts ASC LIMIT ?",
@@ -853,6 +1002,56 @@ class ForensicStore:
                 or pimg_base in {"wsmprovhost.exe", "wmiprvse.exe", "services.exe", "sshd", "psexesvc.exe"}
             )
             if matched_session and matched_remote_host:
+                seen.add(evt.physical_id)
+                results.append(evt)
+
+        return results
+
+    def query_outbound_pivot_source(
+        self,
+        src_host: str,
+        dst_host: str,
+        login_ts: float,
+        *,
+        window_seconds: float = 20.0,
+    ) -> list[NormalizedEvent]:
+        src_norm = normalize_host(src_host)
+        dst_norm = normalize_host(dst_host)
+        if not src_norm or not dst_norm or src_norm == dst_norm:
+            return []
+
+        ip_map = self.get_host_ip_map()
+        dst_ips = list(ip_map.get("host_to_ips", {}).get(dst_norm, []))
+        min_ts = login_ts - max(5.0, window_seconds)
+        max_ts = login_ts + 3.0
+        results: list[NormalizedEvent] = []
+        seen: set[str] = set()
+
+        if dst_ips:
+            ph = ",".join("?" * len(dst_ips))
+            port_ph = ",".join("?" * len(_LATERAL_PORTS))
+            rows = self.conn.execute(
+                f"SELECT * FROM events WHERE host = ? AND ts BETWEEN ? AND ? AND event_type IN ('eCAR:FLOW:CONNECT', 'Sysmon:3') AND dst_ip IN ({ph}) AND dst_port IN ({port_ph}) ORDER BY ts ASC LIMIT 10",
+                [src_norm, min_ts, max_ts, *dst_ips, *_LATERAL_PORTS],
+            ).fetchall()
+            for r in rows:
+                evt = _row_to_event(r)
+                if (
+                    evt.event_type == "eCAR:FLOW:CONNECT"
+                    and str(evt.extra.get("direction") or "").upper() == "INBOUND"
+                ):
+                    continue
+                if evt.physical_id not in seen:
+                    seen.add(evt.physical_id)
+                    results.append(evt)
+
+        cred_rows = self.conn.execute(
+            "SELECT * FROM events WHERE host = ? AND ts BETWEEN ? AND ? AND event_type = 'WinSec:4648' AND LOWER(domain) LIKE ? ORDER BY ts ASC LIMIT 6",
+            (src_norm, min_ts, max_ts, f"%{dst_norm}%"),
+        ).fetchall()
+        for r in cred_rows:
+            evt = _row_to_event(r)
+            if evt.physical_id not in seen:
                 seen.add(evt.physical_id)
                 results.append(evt)
 
@@ -1091,7 +1290,6 @@ class ForensicStore:
         results: list[NormalizedEvent] = []
         seen: set[str] = {seed.physical_id}
 
-        # A. Same Zeek connection UID across conn/dns/http/ssl/files/x509
         if seed.uid and seed.source_type.startswith("zeek_"):
             rows = self.conn.execute(
                 "SELECT * FROM events WHERE uid = ? ORDER BY ts ASC LIMIT ?",
@@ -1103,7 +1301,6 @@ class ForensicStore:
                     seen.add(evt.physical_id)
                     results.append(evt)
 
-        # B. Same (host, pid) within tight timestamp window across different sources
         if (
             seed.host
             and seed.pid
@@ -1133,7 +1330,6 @@ class ForensicStore:
                     seen.add(evt.physical_id)
                     results.append(evt)
 
-        # C. Host FLOW:CONNECT <-> Zeek network stream correlation via dst_ip + dst_port + ts
         if seed.dst_ip and seed.timestamp is not None:
             clauses = ["dst_ip = ?", "ts BETWEEN ? AND ?"]
             params: list[Any] = [
@@ -1149,7 +1345,6 @@ class ForensicStore:
                 f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
                 params,
             ).fetchall()
-            # Also expand any matched Zeek UID / cert_chain_fuids / fuid across conn/ssl/files/x509
             zeek_uids: set[str] = set()
             linked_fuids: set[str] = set()
             for r in rows:
@@ -1343,7 +1538,7 @@ class ForensicStore:
         sql_query: str,
         *,
         limit: int = 300,
-        timeout_seconds: float = 3.0,
+        timeout_seconds: float = 8.0,
     ) -> list[tuple[str, str, str, str]]:
         stripped = sql_query.strip().rstrip(";")
         if not stripped.upper().startswith("SELECT * FROM EVENTS WHERE "):
@@ -1403,8 +1598,13 @@ def _collect_host_ip(evt: NormalizedEvent, out: dict[str, set[str]]) -> None:
         if hname and _is_private_ipv4(evt.src_ip):
             out[hname].add(evt.src_ip)
         return
-    if evt.event_type == "eCAR:FLOW:CONNECT" and evt.host and _is_private_ipv4(evt.src_ip):
-        out[evt.host].add(evt.src_ip)
+    if evt.event_type == "eCAR:FLOW:CONNECT" and evt.host:
+        direction = str(evt.extra.get("direction") or "").upper()
+        if direction == "INBOUND":
+            if _is_private_ipv4(evt.dst_ip):
+                out[evt.host].add(evt.dst_ip)
+        elif _is_private_ipv4(evt.src_ip):
+            out[evt.host].add(evt.src_ip)
         return
     if evt.event_type == "Sysmon:3" and str(evt.extra.get("Initiated", "")).lower() == "true":
         hname = normalize_host(str(evt.extra.get("SourceHostname") or evt.host))
@@ -1415,6 +1615,8 @@ def _collect_host_ip(evt: NormalizedEvent, out: dict[str, set[str]]) -> None:
         ws = normalize_host(str(evt.extra.get("WorkstationName") or ""))
         if ws and ws not in {"-", "localhost"} and _is_private_ipv4(evt.src_ip):
             out[ws].add(evt.src_ip)
+        if evt.host and _is_private_ipv4(evt.dst_ip):
+            out[evt.host].add(evt.dst_ip)
 
 
 def _collect_zeek_fuids(evt: NormalizedEvent, out: set[str]) -> None:

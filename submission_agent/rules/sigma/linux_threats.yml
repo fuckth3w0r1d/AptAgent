@@ -9,9 +9,18 @@ logsource:
   category: process_creation
   product: linux
 detection:
+  prefilter:
+    CommandLine|contains:
+      - '/etc/cron'
+      - '/var/spool/cron'
+      - '/etc/systemd/system/'
+      - '/etc/ld.so.preload'
+      - '.ssh/authorized_keys'
+      - '/etc/rc.local'
+      - 'crontab'
   selection:
-    CommandLine|re: '(?i)((?:>>|>|tee|cp|mv|echo)\b.*(?:/etc/cron|/var/spool/cron|/etc/systemd/system/|/etc/ld\.so\.preload|\.ssh/authorized_keys|/etc/rc\.local)|crontab\s+-(?:e|l.*\|.*crontab))'
-  condition: selection
+    CommandLine|re: '(?i)((?:>>|>|tee|cp|mv|echo)\s+.*(?:/etc/cron|/var/spool/cron|/etc/systemd/system/|/etc/ld\.so\.preload|\.ssh/authorized_keys|/etc/rc\.local)|crontab\s+-(?:e|l.*\|.*crontab))'
+  condition: prefilter and selection
 ---
 title: Linux Privilege Escalation SUID or Sensitive Credential Access
 id: 01a00004-4444-4444-8444-000000000002
@@ -136,4 +145,67 @@ detection:
       - 'bash_history'
       - 'syslog:sudo'
     CommandLine|re: '(?i)\bsystemctl\b\s+(?:daemon-reload|enable\s+\S+)'
+  condition: selection
+---
+title: Linux Multi-Language Reverse Shell Execution
+id: 01a00004-4444-4444-8444-000000000009
+status: stable
+level: critical
+tags:
+  - attack.command_and_control
+  - attack.execution
+  - attack.t1059.004
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)(\bbash\s+-i\s+>&|\bperl\b.*-e.*socket|\bruby\b.*-rsocket|\bphp\b.*-r.*fsockopen|\bopenssl\s+s_client\b.*/bin/(?:ba)?sh|\bmkfifo\s+/tmp/.*\b(?:nc|ncat|sh|bash)\b)'
+  condition: selection
+---
+title: Linux Container Escape or Kernel Module Loading
+id: 01a00004-4444-4444-8444-000000000010
+status: stable
+level: critical
+tags:
+  - attack.privilege_escalation
+  - attack.stealth
+  - attack.t1611
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)(\bnsenter\b.*--target\s+1\b|\binsmod\s+(?:/tmp/|/dev/shm/|/var/tmp/)|\bdocker\s+run\b.*-v\s+/:/)'
+  condition: selection
+---
+title: Linux Private SSH Key or Cloud Credential Access
+id: 01a00004-4444-4444-8444-000000000011
+status: stable
+level: high
+tags:
+  - attack.credential_access
+  - attack.t1552.004
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)\b(?:cat|grep|cp|scp|tar|base64|curl)\b.*(?:\.ssh/id_(?:rsa|ed25519|ecdsa)\b|\.aws/credentials\b|\.kube/config\b|/etc/krb5\.keytab\b)'
+  condition: selection
+---
+title: Linux Lateral Staging via Temp Directory SCP or SSH
+id: 01a00004-4444-4444-8444-000000000012
+status: stable
+level: high
+tags:
+  - attack.lateral_movement
+  - attack.exfiltration
+  - attack.t1021.004
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)(\bscp\b.*(?:/tmp/|/dev/shm/|/var/tmp/).*@|\bssh\b.*-i\s+(?:/tmp/|/dev/shm/)|\bsshpass\b\s+-p\s+\S+\s+(?:ssh|scp)\b)'
   condition: selection

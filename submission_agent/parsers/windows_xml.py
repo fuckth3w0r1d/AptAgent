@@ -147,6 +147,7 @@ def parse_windows_xml_record(
         extra["unnamed_data"] = unnamed_vals[:6]
     for key in (
         "LogonType",
+        "LogonProcessName",
         "AuthenticationPackageName",
         "WorkstationName",
         "TargetServerName",

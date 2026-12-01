@@ -21,7 +21,7 @@ from submission_agent.llm import (
 from submission_agent.parsers import iter_normalized_events
 from submission_agent.pipeline.base import AnalyzerRegistry, BaseAnalyzer, ScenarioRunContext
 from submission_agent.schema import AttackChain, CandidateHit, NormalizedEvent, ScenarioPrediction
-from submission_agent.store import ForensicStore
+from submission_agent.store import ForensicStore, compute_source_fingerprint
 from submission_agent.utils.logging_utils import get_logger
 from submission_agent.validation import TACTIC_RE
 
@@ -66,15 +66,27 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         with TraceRecorder(trace_path, scenario_name=ctx.scenario_name) as trace:
             trace.record("scenario/start", {"profile": ctx.config.profile_name})
 
-            idx_stat = ctx.index_path.stat()
-            source_fp = f"{idx_stat.st_size}:{idx_stat.st_mtime_ns}"
-            store, from_cache = ForensicStore.open_or_build(
-                scenario_name=ctx.scenario_name,
-                events_factory=lambda: iter_normalized_events(ctx.index_path, ctx.data_dir),
-                cache_path=cache_path,
-                source_fingerprint=source_fp,
-                on_event=_on_event,
-            )
+            if ctx.prebuilt_store_path is not None:
+                store = ForensicStore(
+                    ctx.prebuilt_store_path,
+                    temporary=ctx.prebuilt_store_temporary,
+                )
+                from_cache = ctx.prebuilt_store_from_cache
+                try:
+                    for event in store.iter_all_events():
+                        _on_event(event)
+                except Exception:
+                    store.close()
+                    raise
+            else:
+                source_fp = compute_source_fingerprint(ctx.index_path)
+                store, from_cache = ForensicStore.open_or_build(
+                    scenario_name=ctx.scenario_name,
+                    events_factory=lambda: iter_normalized_events(ctx.index_path, ctx.data_dir),
+                    cache_path=cache_path,
+                    source_fingerprint=source_fp,
+                    on_event=_on_event,
+                )
             try:
                 for det in detectors:
                     delayed = det.finalize(det_ctx)
@@ -200,7 +212,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
     ) -> tuple[ScenarioPrediction | None, int, bool, bool]:
         max_steps = max(1, int(harness_cfg.get("max_investigation_steps", 4)))
         if not chains:
-            max_steps = 1
+            max_steps = min(max_steps, 2)
         max_calls_per_step = max(1, int(harness_cfg.get("max_tool_calls_per_step", 3)))
         enable_verifier = bool(harness_cfg.get("enable_strong_verifier", True))
         enable_ta_mapper = bool(harness_cfg.get("enable_ta_mapper", True))
@@ -714,6 +726,43 @@ def _complete_exact_mirrors(
                 ):
                     _add(sib.physical_id)
 
+    completed_pids: set[tuple[str, str]] = set()
+    daemon_images = {
+        "svchost.exe",
+        "services.exe",
+        "explorer.exe",
+        "lsass.exe",
+        "winlogon.exe",
+        "systemd",
+        "sshd",
+        "init",
+        "cron",
+        "crond",
+    }
+    for pid in list(result):
+        if len(result) >= max_ids:
+            break
+        evt = confirmed_map.get(pid)
+        if (
+            evt is None
+            or evt.source_type.startswith("zeek_")
+            or evt.source_type == "auditd"
+            or not evt.host
+            or not evt.pid
+            or evt.pid in {"0", "1", "4"}
+            or (evt.host, evt.pid) in completed_pids
+        ):
+            continue
+        img_base = evt.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower() if evt.image_path else ""
+        if img_base in daemon_images:
+            continue
+        completed_pids.add((evt.host, evt.pid))
+        if store.count_host_pid(evt.host, evt.pid) > 25:
+            continue
+        for pevt in store.query_by_host_pid(evt.host, evt.pid, limit=25):
+            if pevt.action_bucket() in {"PROC_CREATE", "PROC_TERM"}:
+                _add(pevt.physical_id)
+
     return result[:max_ids]
 
 
@@ -823,7 +872,11 @@ def _parse_ta_map(
     for ta, ids in raw_tactics.items():
         if not isinstance(ta, str) or not TACTIC_RE.fullmatch(ta):
             continue
-        items = ids if isinstance(ids, list) else [ids]
+        if isinstance(ids, dict):
+            raw_list = ids.get("ids") or ids.get("evidence") or []
+            items = raw_list if isinstance(raw_list, list) else [raw_list]
+        else:
+            items = ids if isinstance(ids, list) else [ids]
         valid: list[str] = []
         for item in items:
             if not isinstance(item, str):

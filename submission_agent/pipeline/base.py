@@ -27,6 +27,9 @@ class ScenarioRunContext:
     scenario_time_limit_seconds: float | None = None
     cache_dir: Path | None = None
     trace_dir: Path | None = None
+    prebuilt_store_path: Path | None = None
+    prebuilt_store_temporary: bool = False
+    prebuilt_store_from_cache: bool = False
 
 
 class BaseAnalyzer(ABC):

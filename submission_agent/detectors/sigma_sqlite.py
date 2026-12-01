@@ -123,6 +123,7 @@ def _build_forensic_pipeline() -> ProcessingPipeline:
                             "WinSec:4768",
                             "WinSec:4769",
                             "WinSec:4771",
+                            "WinSec:1102",
                             "syslog:sshd",
                         ]
                     }
@@ -137,6 +138,34 @@ def _build_forensic_pipeline() -> ProcessingPipeline:
                 rule_conditions=[LogsourceCondition(category="service_creation")],
             ),
             ProcessingItem(
+                identifier="logsource_account_management",
+                transformation=AddConditionTransformation(
+                    {"event_type": ["WinSec:4720", "WinSec:4728", "WinSec:4732", "WinSec:4756", "WinSec:4738"]}
+                ),
+                rule_conditions=[LogsourceCondition(category="account_management")],
+            ),
+            ProcessingItem(
+                identifier="logsource_pipe_event",
+                transformation=AddConditionTransformation(
+                    {"event_type": ["Sysmon:17", "Sysmon:18"]}
+                ),
+                rule_conditions=[LogsourceCondition(category="pipe_created")],
+            ),
+            ProcessingItem(
+                identifier="logsource_wmi_event",
+                transformation=AddConditionTransformation(
+                    {"event_type": ["Sysmon:19", "Sysmon:20", "Sysmon:21"]}
+                ),
+                rule_conditions=[LogsourceCondition(category="wmi_event")],
+            ),
+            ProcessingItem(
+                identifier="logsource_file_event",
+                transformation=AddConditionTransformation(
+                    {"event_type": ["Sysmon:11", "Sysmon:15", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE"]}
+                ),
+                rule_conditions=[LogsourceCondition(category="file_event")],
+            ),
+            ProcessingItem(
                 identifier="logsource_webserver",
                 transformation=AddConditionTransformation(
                     {"source_type": ["web_access", "zeek_http"]}
@@ -146,7 +175,18 @@ def _build_forensic_pipeline() -> ProcessingPipeline:
             ProcessingItem(
                 identifier="logsource_network_file",
                 transformation=AddConditionTransformation(
-                    {"source_type": ["zeek_files", "zeek_pe", "zeek_smtp"]}
+                    {
+                        "source_type": [
+                            "zeek_files",
+                            "zeek_pe",
+                            "zeek_smtp",
+                            "zeek_smb_files",
+                            "zeek_smb_mapping",
+                            "zeek_dce_rpc",
+                            "zeek_kerberos",
+                            "zeek_ntlm",
+                        ]
+                    }
                 ),
                 rule_conditions=[LogsourceCondition(category="network_file")],
             ),

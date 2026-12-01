@@ -17,6 +17,45 @@ from submission_agent.schema import IndexedRef
 
 BASH_TIMESTAMP_RE = re.compile(r"^#\d+$")
 XML_EVENT_RE = re.compile(r"<Event\b.*?</Event>", flags=re.DOTALL)
+XML_EVENT_START_RE = re.compile(r"<Event(?=[^\w])")
+_XML_EVENT_END = "</Event>"
+
+
+def _iter_xml_event_blocks(path: Path, *, chunk_size: int = 262144) -> Iterator[str]:
+    buf = ""
+    event_start = -1
+    search_from = 0
+    end_len = len(_XML_EVENT_END)
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            eof = not chunk
+            if chunk:
+                buf += chunk
+            pos = 0
+            while True:
+                if event_start < 0:
+                    match = XML_EVENT_START_RE.search(buf, pos)
+                    if match is None:
+                        if not eof:
+                            keep_from = max(pos, len(buf) - 6)
+                            buf = buf[keep_from:]
+                        break
+                    event_start = match.start()
+                    search_from = event_start + 6
+                end = buf.find(_XML_EVENT_END, search_from)
+                if end == -1:
+                    if event_start > 0:
+                        buf = buf[event_start:]
+                        event_start = 0
+                    search_from = max(6, len(buf) - (end_len - 1))
+                    break
+                block_end = end + end_len
+                yield buf[event_start:block_end]
+                event_start = -1
+                pos = block_end
+            if eof:
+                break
 
 
 def load_index_entries(index_path: Path) -> list[IndexedRef]:
@@ -115,14 +154,33 @@ def iter_raw_records_grouped(
         suffix = data_path.suffix.lower()
 
         if suffix == ".xml":
-            text = data_path.read_text(encoding="utf-8", errors="replace")
-            blocks = XML_EVENT_RE.findall(text)
-            del text
+            by_line: dict[int, list[IndexedRef]] = defaultdict(list)
+            max_line = 0
             for ref in file_refs:
-                if ref.linenumber > len(blocks):
-                    raise ValueError(f"{data_path} 第 {ref.linenumber} 个 Event 超出范围")
-                yield ref, {"raw_text": blocks[ref.linenumber - 1]}
-            del blocks
+                by_line[ref.linenumber].append(ref)
+                if ref.linenumber > max_line:
+                    max_line = ref.linenumber
+
+            matched_events = 0
+            actual_events = 0
+            for idx, block in enumerate(_iter_xml_event_blocks(data_path), start=1):
+                actual_events = idx
+                targets = by_line.get(idx)
+                if targets is None:
+                    if idx >= max_line:
+                        break
+                    continue
+                matched_events += 1
+                for ref in targets:
+                    yield ref, {"raw_text": block}
+                if idx >= max_line:
+                    break
+
+            if matched_events < len(by_line):
+                missing = sorted(ln for ln in by_line if ln > actual_events)
+                raise ValueError(
+                    f"{data_path} 第 {missing[0]} 个 Event 超出范围（total={actual_events}）"
+                )
 
         elif suffix == ".bash_history":
             records = parse_bash_history_file(data_path)

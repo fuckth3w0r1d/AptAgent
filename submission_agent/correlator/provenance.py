@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections import defaultdict
 from typing import Any
@@ -86,7 +87,9 @@ class ProvenanceCorrelator:
                 dropped_files: list[tuple[str, str, float, list[CandidateHit]]] = []
                 consumer_read_files: list[tuple[str, str, float, str, list[CandidateHit]]] = []
                 lateral_hops: list[tuple[str, str, float, list[CandidateHit]]] = []
+                inbound_hops: list[tuple[str, str, float, list[CandidateHit]]] = []
                 seen_hops: set[tuple[str, str, int]] = set()
+                seen_inbound_hops: set[tuple[str, str, int]] = set()
                 logon_anchors: list[tuple[str, float]] = []
                 user_anchor_box: list[tuple[float, str] | None] = [None]
 
@@ -143,7 +146,9 @@ class ProvenanceCorrelator:
                     _dropped: list[tuple[str, str, float, list[CandidateHit]]] = dropped_files,
                     _reads: list[tuple[str, str, float, str, list[CandidateHit]]] = consumer_read_files,
                     _hops: list[tuple[str, str, float, list[CandidateHit]]] = lateral_hops,
+                    _in_hops: list[tuple[str, str, float, list[CandidateHit]]] = inbound_hops,
                     _seen_hops: set[tuple[str, str, int]] = seen_hops,
+                    _seen_in_hops: set[tuple[str, str, int]] = seen_inbound_hops,
                     _expanded: set[tuple[str, str]] = expanded_host_pids,
                 ) -> None:
                     if expand_implicit and is_high_conf and evt.host:
@@ -177,6 +182,12 @@ class ProvenanceCorrelator:
                             if hop_key not in _seen_hops and len(_hops) < 4:
                                 _seen_hops.add(hop_key)
                                 _hops.append((evt.host, dst_host, evt.timestamp, evt_hits))
+                        src_peer = _resolve_inbound_lateral_source(evt, ip_to_host)
+                        if src_peer and src_peer != evt.host:
+                            in_key = (src_peer, evt.host, int(evt.timestamp // 15))
+                            if in_key not in _seen_in_hops and len(_in_hops) < 4:
+                                _seen_in_hops.add(in_key)
+                                _in_hops.append((src_peer, evt.host, evt.timestamp, evt_hits))
 
                 for ts, pid in cluster:
                     if ts >= 0:
@@ -469,6 +480,82 @@ class ProvenanceCorrelator:
                         if levt.physical_id not in seen_members:
                             seen_members.add(levt.physical_id)
                             member_ids.insert(0, levt.physical_id)
+                        if expand_cross_host and levt.host and levt.timestamp is not None:
+                            src_peer = _resolve_inbound_lateral_source(levt, ip_to_host)
+                            if src_peer and src_peer != levt.host:
+                                in_key = (src_peer, levt.host, int(levt.timestamp // 15))
+                                if in_key not in seen_inbound_hops and len(inbound_hops) < 4:
+                                    seen_inbound_hops.add(in_key)
+                                    anchor_hits = hits_by_id.get(seed_ids[0], []) if seed_ids else []
+                                    inbound_hops.append((src_peer, levt.host, levt.timestamp, anchor_hits))
+
+                if (
+                    expand_cross_host
+                    and max_seed_score >= tree_min_score
+                    and not inbound_hops
+                    and timestamps
+                    and any(
+                        _is_remote_exec_parent(seed_events[sid])
+                        for sid in seed_ids
+                        if sid in seed_events
+                    )
+                ):
+                    anchor_t = min(timestamps)
+                    nearby_in = store.query_host_timeline(
+                        host,
+                        anchor_t - 30.0,
+                        window_seconds=35.0,
+                        limit=30,
+                    )
+                    for levt in nearby_in:
+                        if levt.timestamp is None or levt.timestamp > anchor_t + 3.0:
+                            continue
+                        src_peer = _resolve_inbound_lateral_source(levt, ip_to_host)
+                        if not src_peer or src_peer == levt.host:
+                            continue
+                        if levt.physical_id not in seen_members:
+                            seen_members.add(levt.physical_id)
+                            member_ids.insert(0, levt.physical_id)
+                        in_key = (src_peer, levt.host, int(levt.timestamp // 15))
+                        if in_key not in seen_inbound_hops and len(inbound_hops) < 4:
+                            seen_inbound_hops.add(in_key)
+                            anchor_hits = hits_by_id.get(seed_ids[0], []) if seed_ids else []
+                            inbound_hops.append((src_peer, levt.host, levt.timestamp, anchor_hits))
+
+                if expand_cross_host and inbound_hops and max_seed_score >= 0.90:
+                    for src_h, dst_h, login_ts, hop_hits in inbound_hops:
+                        src_evts = store.query_outbound_pivot_source(
+                            src_h,
+                            dst_h,
+                            login_ts,
+                            window_seconds=20.0,
+                        )
+                        if not src_evts:
+                            continue
+                        _register_host(src_h)
+                        back_reason = f"Backward lateral traceback: {src_h} -> {dst_h}"
+                        if back_reason not in reasons:
+                            reasons.append(back_reason)
+                        for sevt in src_evts:
+                            _add_member(sevt.physical_id, hop_hits, decay=0.86)
+                            if sevt.timestamp is not None:
+                                timestamps.append(sevt.timestamp)
+                            if (
+                                sevt.pid
+                                and sevt.pid not in {"0", "1", "4"}
+                                and (src_h, sevt.pid) not in expanded_host_pids
+                            ):
+                                expanded_host_pids.add((src_h, sevt.pid))
+                                for stevt in store.query_process_tree(
+                                    src_h,
+                                    sevt.pid,
+                                    anchor_ts=sevt.timestamp,
+                                    max_depth=2,
+                                    max_events=25,
+                                ):
+                                    _add_member(stevt.physical_id, hop_hits, decay=0.84)
+                                    if stevt.timestamp is not None:
+                                        timestamps.append(stevt.timestamp)
 
                 corroboration_bonus = min(0.12, 0.03 * max(0, len(seed_ids) - 1))
                 chain_score = min(1.0, max_seed_score + corroboration_bonus)
@@ -492,7 +579,7 @@ class ProvenanceCorrelator:
                     )
                 )
 
-        chains = _merge_overlapping_chains(raw_chains) if expand_cross_host else raw_chains
+        chains = _merge_overlapping_chains(raw_chains, store) if expand_cross_host else raw_chains
         chains.sort(key=lambda c: (-c.score, -len(c.hosts), -len(c.seed_ids), c.chain_id))
         return chains
 
@@ -523,7 +610,10 @@ class ProvenanceCorrelator:
             cur_pid = next_pid
 
 
-def _merge_overlapping_chains(chains: list[AttackChain]) -> list[AttackChain]:
+def _merge_overlapping_chains(
+    chains: list[AttackChain],
+    store: ForensicStore | None = None,
+) -> list[AttackChain]:
     if len(chains) <= 1:
         return chains
 
@@ -542,6 +632,33 @@ def _merge_overlapping_chains(chains: list[AttackChain]) -> list[AttackChain]:
 
     member_sets = [set(c.member_ids) for c in chains]
     seed_sets = [set(c.seed_ids) for c in chains]
+    ioc_sets: list[set[str]] = [set() for _ in chains]
+    if store is not None:
+        high_seed_ids = {
+            sid
+            for c in chains
+            if c.score >= 0.85
+            for sid in c.seed_ids
+        }
+        if high_seed_ids:
+            seed_evts = store.get_events_by_ids(high_seed_ids)
+            for idx, c in enumerate(chains):
+                if c.score < 0.85:
+                    continue
+                for sid in c.seed_ids:
+                    evt = seed_evts.get(sid)
+                    if evt is None:
+                        continue
+                    if evt.dst_ip and _is_public_ip(evt.dst_ip):
+                        ioc_sets[idx].add(f"ext_ip:{evt.dst_ip}")
+                    if (
+                        evt.target_path
+                        and evt.host
+                        and evt.target_path.lower().endswith(_DROPPED_EXEC_EXTS)
+                        and (_is_file_drop_event(evt) or _is_persistence_config_event(evt))
+                    ):
+                        ioc_sets[idx].add(f"file:{evt.host}:{evt.target_path.lower()}")
+
     for i in range(len(chains)):
         for j in range(i + 1, len(chains)):
             ci, cj = chains[i], chains[j]
@@ -549,6 +666,9 @@ def _merge_overlapping_chains(chains: list[AttackChain]) -> list[AttackChain]:
                 union(i, j)
                 continue
             if (len(ci.hosts) > 1 or len(cj.hosts) > 1) and member_sets[i].intersection(member_sets[j]):
+                union(i, j)
+                continue
+            if ioc_sets[i] and ioc_sets[j] and ioc_sets[i].intersection(ioc_sets[j]):
                 union(i, j)
 
     groups: dict[int, list[AttackChain]] = defaultdict(list)
@@ -622,6 +742,7 @@ def _resolve_lateral_target_host(
 ) -> str:
     if (
         evt.event_type in {"eCAR:FLOW:CONNECT", "Sysmon:3"}
+        and str(evt.extra.get("direction") or "").upper() != "INBOUND"
         and evt.dst_port in _LATERAL_PORTS
         and evt.dst_ip in ip_to_host
     ):
@@ -631,6 +752,54 @@ def _resolve_lateral_target_host(
         if cand in known_hosts:
             return cand
     return ""
+
+
+def _resolve_inbound_lateral_source(
+    evt: NormalizedEvent,
+    ip_to_host: dict[str, str],
+) -> str:
+    if not evt.src_ip or evt.src_ip not in ip_to_host:
+        return ""
+    user_low = evt.user.strip().lower()
+    if not user_low or user_low in {"system", "anonymous logon", "local service", "network service", "-"} or user_low.endswith("$"):
+        return ""
+    if evt.event_type == "WinSec:4624" and str(evt.extra.get("LogonType") or "") in {"3", "10"}:
+        return ip_to_host[evt.src_ip]
+    if evt.event_type == "syslog:sshd" and str(evt.extra.get("auth_outcome") or "").lower() == "accepted":
+        return ip_to_host[evt.src_ip]
+    return ""
+
+
+_PRIVATE_V4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_REMOTE_PARENT_IMAGES = frozenset(
+    {
+        "wsmprovhost.exe",
+        "wmiprvse.exe",
+        "psexesvc.exe",
+        "sshd",
+    }
+)
+
+
+def _is_remote_exec_parent(event: NormalizedEvent) -> bool:
+    pbase = event.parent_image.replace("\\", "/").rsplit("/", 1)[-1].lower() if event.parent_image else ""
+    return pbase in _REMOTE_PARENT_IMAGES
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return not any(ip in net for net in _PRIVATE_V4_NETS)
+    return not ip.is_private
 
 
 def _is_persistence_config_event(event: NormalizedEvent) -> bool:

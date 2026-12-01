@@ -75,8 +75,8 @@ Strict Rules:
 4. For each tactic, return 1 to 3 UNIQUE highest-confidence event aliases ordered best-first. When multiple distinct malicious actions/PIDs support a tactic, spread the Top-3 across DIFFERENT actions/PIDs (rather than 3 mirrors of one action) to maximize hit coverage.
 5. Prefer primary action records (PROCESS:CREATE, MODULE:LOAD, FILE:CREATE/WRITE, REG:*, PROC_OPEN, FLOW:CONNECT, zeek:conn/ssl/http/x509) over PROCESS:TERMINATE records when ranking Top-3 evidence.
 
-Keep internal reasoning concise and output STRICT compact JSON ONLY:
-{"ta_physical_ids":{"TA0002":["E1","E2"]}}
+Keep internal reasoning concise and output STRICT compact JSON ONLY (include a 3-6 word direct log justification in `why` for every tactic; omit any tactic lacking explicit telemetry proof):
+{"ta_physical_ids":{"TA0002":{"ids":["E1","E2"],"why":"powershell download cradle execution"}}}
 """
 
 SYSTEM_INVESTIGATOR_PROMPT = """You are an automated Tier-3 DFIR Investigator analyzing an isolated enterprise log scenario within a strict step budget.
@@ -175,7 +175,10 @@ def build_investigator_initial_messages(
     ]
     emitted = 0
     seen: set[str] = set()
-    for chain in chains:
+    top_score = chains[0].score if chains else 0.0
+    strong_thresh = max(0.90, top_score - 0.06)
+    strong_count = sum(1 for c in chains[:3] if c.score >= strong_thresh)
+    for chain_idx, chain in enumerate(chains):
         if emitted >= max_events:
             break
         ta_hint = ", ".join(sorted(chain.tactic_candidates)) or "none"
@@ -186,18 +189,43 @@ def build_investigator_initial_messages(
         )
         if chain.reasons:
             lines.append("  Reasons: " + _sanitize_inline("; ".join(chain.reasons[:4]), 320))
-        for pid in chain.member_ids:
-            if pid in seen:
-                continue
+        if chain.score >= strong_thresh:
+            chain_cap = (
+                max_events
+                if strong_count <= 1
+                else (max(32, max_events - 16 * (strong_count - 1)) if chain_idx == 0 else 16)
+            )
+        else:
+            chain_cap = 6
+        seed_set = set(chain.seed_ids)
+        unique_members = [pid for pid in chain.member_ids if pid not in seen and pid in events_by_id]
+        if len(unique_members) > chain_cap:
+            picked_set: set[str] = set()
+            for pid in unique_members:
+                if pid in seed_set and len(picked_set) < chain_cap:
+                    picked_set.add(pid)
+            non_seeds = [pid for pid in unique_members if pid not in picked_set]
+            rem = chain_cap - len(picked_set)
+            if rem > 0 and non_seeds:
+                if len(non_seeds) <= rem:
+                    picked_set.update(non_seeds)
+                else:
+                    step = len(non_seeds) / rem
+                    for i in range(rem):
+                        picked_set.add(non_seeds[int(i * step)])
+            selected_members = [pid for pid in unique_members if pid in picked_set]
+        else:
+            selected_members = unique_members
+        for pid in selected_members:
+            if emitted >= max_events:
+                break
             evt = events_by_id.get(pid)
             if evt is None:
                 continue
             seen.add(pid)
-            tag = "[SEED]" if pid in chain.seed_ids else "[PROV]"
+            tag = "[SEED]" if pid in seed_set else "[PROV]"
             lines.append(f"  {tag} {_sanitize_inline(evt.to_prompt_line(max_len=280), 280)}")
             emitted += 1
-            if emitted >= max_events:
-                break
         lines.append("")
 
     if not chains:
