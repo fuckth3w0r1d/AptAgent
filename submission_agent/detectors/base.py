@@ -39,7 +39,9 @@ class BaseDetector(ABC):
         return []
 
     def finalize(self, context: DetectionContext) -> list[CandidateHit]:
-        """Emit any aggregate/statistical hits after all events are observed."""
+        return []
+
+    def evaluate_store(self, store: Any, context: DetectionContext) -> list[CandidateHit]:
         return []
 
     @abstractmethod

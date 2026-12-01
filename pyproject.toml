@@ -5,7 +5,10 @@ description = "DataCon 2026 Multi-source Heterogeneous Log Attack Chain Discover
 readme = "README.md"
 requires-python = ">=3.12"
 # 生产运行时依赖：新增后运行 `make export-req` 自动同步到 requirements.txt 供 Docker 构建
-dependencies = []
+dependencies = [
+    "pysigma>=2.2.0",
+    "pysigma-backend-sqlite>=2.3.0",
+]
 
 [dependency-groups]
 dev = [

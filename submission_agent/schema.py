@@ -71,14 +71,28 @@ class NormalizedEvent:
             return "PROC_CREATE"
         if "process:terminate" in et or et in {"sysmon:5", "winsec:4689"}:
             return "PROC_TERM"
+        if "process:open" in et or et == "sysmon:10":
+            return f"PROC_OPEN:{target_name}"
+        if et == "sysmon:8":
+            return f"REMOTE_THREAD:{target_name}"
         if "module:load" in et or et == "sysmon:7":
             return f"MOD_LOAD:{target_name}"
         if "file:" in et or et in {"sysmon:11", "sysmon:23", "sysmon:26"}:
             return f"FILE:{target_name}"
         if "flow:" in et or et == "sysmon:3":
             return f"FLOW:{self.dst_ip}:{self.dst_port}"
-        if "user_session:login" in et or et in {"winsec:4624", "syslog:login"}:
+        if et == "sysmon:22":
+            return f"DNS:{self.domain.lower()}"
+        if "user_session:login" in et or et == "winsec:4624":
             return f"LOGIN:{short_user}"
+        if self.source_type == "syslog":
+            low_sum = self.summary.lower()
+            if "session opened" in low_sum or "accepted " in low_sum or "new session " in low_sum:
+                return f"LOGIN:{short_user}"
+        if et == "winsec:4625":
+            return f"LOGIN_FAIL:{short_user}"
+        if et in {"winsec:4768", "winsec:4769", "winsec:4771"}:
+            return f"KERBEROS:{target_name or short_user}"
         if "user_session:logout" in et or et in {"winsec:4634", "winsec:4647"}:
             return f"LOGOUT:{short_user}"
         if "registry:" in et or et in {"sysmon:12", "sysmon:13", "sysmon:14"}:

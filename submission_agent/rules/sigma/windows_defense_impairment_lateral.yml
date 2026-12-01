@@ -1,0 +1,85 @@
+title: Windows Security Service or Firewall Disabled via Command
+id: 01a00003-3333-4333-8333-000000000001
+status: stable
+level: critical
+tags:
+  - attack.defense_impairment
+  - attack.t1685
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|re: '(?i)(\b(?:sc|net|stop-service|set-service)\b.*(?:windefend|sysmon|eventlog|mpssvc|sense|wscsvc|securityhealthservice).*(?:stop|disabled|delete)|\bnetsh(?:\.exe)?\b.*advfirewall.*state\s+off|\bset-mppreference\b.*-(?:disable|exclusionpath|exclusionprocess)|\badd-mppreference\b.*-exclusion|\bwevtutil(?:\.exe)?\s+(?:cl|clear-log|sl\s+.*\s+/e:false)\b|\bauditpol(?:\.exe)?\s+/(?:clear|remove)\b)'
+  condition: selection
+---
+title: Shadow Copy or Backup Recovery Deletion
+id: 01a00003-3333-4333-8333-000000000002
+status: stable
+level: critical
+tags:
+  - attack.impact
+  - attack.t1490
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|re: '(?i)(\bvssadmin(?:\.exe)?\b.*delete\s+shadows|\bwmic(?:\.exe)?\b.*shadowcopy\s+delete|\bwbadmin(?:\.exe)?\b.*delete\s+(?:catalog|systemstatebackup)|\bbcdedit(?:\.exe)?\b.*(?:recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures))'
+  condition: selection
+---
+title: Suspicious Signed Binary Proxy Execution LOLBins
+id: 01a00003-3333-4333-8333-000000000003
+status: stable
+level: high
+tags:
+  - attack.stealth
+  - attack.execution
+  - attack.t1218
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|re: '(?i)(\b(?:installutil|regasm|regsvcs|msbuild|cmstp|odbcconf)(?:\.exe)?\b.*(?:\\users\\|\\temp\\|\\programdata\\|\\public\\|/logfile=|/u\s|/s\s|regsvr)|\bmsiexec(?:\.exe)?\b.*(?:/i|/q).*https?://|\bhh(?:\.exe)?\b.*https?://|\bcurl(?:\.exe)?\b.*(?:https?://|\d{1,3}(?:\.\d{1,3}){3}).*(?:\s-o\s|\s-O\b|--output))'
+  condition: selection
+---
+title: Explicit Credential Logon Used by Remote Execution Tool
+id: 01a00003-3333-4333-8333-000000000004
+status: stable
+level: high
+tags:
+  - attack.lateral_movement
+  - attack.credential_access
+  - attack.t1021
+logsource:
+  category: authentication
+  product: windows
+detection:
+  selection:
+    EventType: 'WinSec:4648'
+    Image|endswith:
+      - '\psexec.exe'
+      - '\psexec64.exe'
+      - '\paexec.exe'
+      - '\wmic.exe'
+      - '\winrs.exe'
+      - '\wmiexec.exe'
+  filter_local:
+    QueryName|contains: 'localhost'
+  condition: selection and not filter_local
+---
+title: Suspicious Data Archiving into Staging Directory
+id: 01a00003-3333-4333-8333-000000000005
+status: stable
+level: medium
+tags:
+  - attack.collection
+  - attack.t1560
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|re: '(?i)(\b(?:7z|7za|rar|makecab|compress-archive)(?:\.exe)?\b.*(?:\\temp\\|\\programdata\\|\\public\\|\\appdata\\local\\temp\\).*(?:\.zip|\.7z|\.rar|\.cab|-p\S+))'
+  condition: selection

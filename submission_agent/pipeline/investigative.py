@@ -80,6 +80,9 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     delayed = det.finalize(det_ctx)
                     if delayed:
                         raw_hits.extend(delayed)
+                    store_hits = det.evaluate_store(store, det_ctx)
+                    if store_hits:
+                        raw_hits.extend(store_hits)
 
                 min_hit_score = float(det_cfg.get("min_hit_score", 0.65))
                 max_candidates = int(det_cfg.get("max_candidates_per_scenario", 400))
@@ -141,6 +144,10 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                 ta_mapper_used = False
 
                 if ctx.config.enable_llm and ctx.llm_client is not None and ctx.scenario_budget_cny > 0:
+                    hit_reasons_by_id: dict[str, list[str]] = defaultdict(list)
+                    for hit in filtered_hits:
+                        if hit.reason and hit.reason not in hit_reasons_by_id[hit.physical_id]:
+                            hit_reasons_by_id[hit.physical_id].append(hit.reason)
                     prediction, llm_steps, verifier_used, ta_mapper_used = self._run_tiered_agent(
                         ctx=ctx,
                         store=store,
@@ -148,6 +155,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                         harness=harness,
                         harness_cfg=harness_cfg,
                         out_cfg=out_cfg,
+                        hit_reasons_by_id=hit_reasons_by_id,
                     )
 
                 if prediction is None:
@@ -188,6 +196,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
         harness: AgentHarness,
         harness_cfg: dict[str, Any],
         out_cfg: dict[str, Any],
+        hit_reasons_by_id: dict[str, list[str]] | None = None,
     ) -> tuple[ScenarioPrediction | None, int, bool, bool]:
         max_steps = max(1, int(harness_cfg.get("max_investigation_steps", 4)))
         max_calls_per_step = max(1, int(harness_cfg.get("max_tool_calls_per_step", 3)))
@@ -337,6 +346,7 @@ class InvestigativeAgentAnalyzer(BaseAnalyzer):
                     draft_tactics=draft_tactics,
                     storyline_summary=storyline_summary,
                     max_events=max_verifier_events,
+                    hit_reasons_by_id=hit_reasons_by_id,
                 )
                 ver_budget = max(
                     harness.scenario_budget_remaining_cny - ta_reserve,
@@ -601,6 +611,29 @@ def _complete_exact_mirrors(
                         matched_zeek_keys.add(sib.uid)
                     _extract_zeek_links(sib, matched_zeek_keys)
             _expand_linked_zeek(siblings, matched_zeek_keys, _add)
+
+        if (
+            bucket.startswith("LOGIN:")
+            and evt.host
+            and evt.user
+            and evt.timestamp is not None
+        ):
+            short_user = evt.user.replace("\\", "/").rsplit("/", 1)[-1]
+            nearby = store.query_host_timeline(
+                evt.host,
+                evt.timestamp,
+                window_seconds=4.0,
+                user=short_user,
+                limit=10,
+            )
+            for sib in nearby:
+                if (
+                    sib.source_type != evt.source_type
+                    and sib.timestamp is not None
+                    and abs(sib.timestamp - evt.timestamp) <= 4.0
+                    and sib.action_bucket() == bucket
+                ):
+                    _add(sib.physical_id)
 
         if (
             evt.host

@@ -145,7 +145,8 @@ class ForensicToolRegistry:
                     "Execute a read-only SELECT/WITH SQL query on table 'events' "
                     "(cols: physical_id, source_type, ts [Unix epoch float; use unixepoch('ISO') for time filters], "
                     "host, event_type, action, user, pid, ppid, image_path, parent_image, command_line, "
-                    "target_path, src_ip, src_port, dst_ip, dst_port, domain, url, uid, summary)."
+                    "target_path, src_ip, src_port, dst_ip, dst_port, domain, url, uid, logon_type, "
+                    "granted_access, details, summary)."
                 ),
                 handler=self._handle_run_sql,
             )

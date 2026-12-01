@@ -1,0 +1,87 @@
+title: Linux Persistence via Cron Systemd Preload or SSH Keys
+id: 01a00004-4444-4444-8444-000000000001
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.t1053.003
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)((?:>>|>|tee|cp|mv|echo)\b.*(?:/etc/cron|/var/spool/cron|/etc/systemd/system/|/etc/ld\.so\.preload|\.ssh/authorized_keys|/etc/rc\.local)|crontab\s+-(?:e|l.*\|.*crontab))'
+  condition: selection
+---
+title: Linux Privilege Escalation SUID or Sensitive Credential Access
+id: 01a00004-4444-4444-8444-000000000002
+status: stable
+level: high
+tags:
+  - attack.privilege_escalation
+  - attack.credential_access
+  - attack.t1548
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_priv:
+    CommandLine|re: '(?i)(\bchmod\b\s+(?:u\+s|\+s|4[0-7]{3})\b|\bsudo\b.*(?:/bin/(?:ba)?sh|\bpython[23]?\b.*-c|\bperl\b.*-e|\bawk\b.*system|\bfind\b.*-exec|/etc/shadow\b)|\b(?:mimipenguin|linpeas|pspy|dirtypipe)\b)'
+  selection_root_shadow:
+    User: 'root'
+    CommandLine|re: '(?i)\b(?:cat|grep|awk|cp|scp|base64|xxd|python[23]?)\b.*/etc/shadow\b'
+  condition: selection_priv or selection_root_shadow
+---
+title: Linux Security Monitoring or Firewall Impaired
+id: 01a00004-4444-4444-8444-000000000003
+status: stable
+level: critical
+tags:
+  - attack.defense_impairment
+  - attack.t1685
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)(\b(?:systemctl|service)\b.*(?:stop|disable|mask).*(?:auditd|rsyslog|syslog|ufw|firewalld|iptables|falco|osquery|wazuh)|\biptables\b.*(?:-F\b|--flush|-P\s+\w+\s+ACCEPT)|\bsetenforce\s+0\b|\bauditctl\s+-D\b)'
+  condition: selection
+---
+title: Linux Tunneling Proxy or Exfiltration Activity
+id: 01a00004-4444-4444-8444-000000000004
+status: stable
+level: high
+tags:
+  - attack.command_and_control
+  - attack.exfiltration
+  - attack.t1572
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)(\b(?:chisel|frpc|frps|ligolo|gs-netcat|ngrok|cloudflared|gost)\b|\bsocat\b.*(?:tcp|exec:|pty)|\bssh\b.*(?:\s-[RD]\s+\d+|\s-N\s+.*-L\s+)|\bcurl\b.*(?:-T\s|-F\s|--upload-file|--data-binary).*(?:https?://|\d{1,3}(?:\.\d{1,3}){3}))'
+  condition: selection
+---
+title: Linux Execution or Permission Change in Temporary Directory
+id: 01a00004-4444-4444-8444-000000000005
+status: stable
+level: high
+tags:
+  - attack.execution
+  - attack.stealth
+  - attack.t1059.004
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|re: '(?i)(\bchmod\b.*\+x\s+(?:/tmp/|/dev/shm/|/var/tmp/)|(?:/tmp/|/dev/shm/|/var/tmp/)[A-Za-z0-9._-]+\s*(?:$|&|\||;|-))'
+  filter_build_cache:
+    CommandLine|contains:
+      - '/tmp/go-build'
+      - '/tmp/pytest-'
+      - '/tmp/pip-'
+      - '/tmp/npm-'
+      - '/tmp/cargo-'
+  condition: selection and not filter_build_cache

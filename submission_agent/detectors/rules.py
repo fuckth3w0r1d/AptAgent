@@ -147,20 +147,28 @@ DEFAULT_RULES: tuple[DetectionRule, ...] = (
         ),
         tags=("credential_access",),
     ),
-    # --- TA0005 Defense Evasion (Log clearing / AV tampering) ---
     DetectionRule(
-        rule_id="EVASION_TAMPER_DEFENSES_OR_LOGS",
-        description="Security log clearing, Defender/AMSI disabling, or history wiping",
-        score=0.90,
-        tactics=("TA0005",),
+        rule_id="IMPAIR_DEFENSES_OR_AUDIT_LOGS",
+        description="Security log clearing, Defender/AMSI disabling, or audit policy removal",
+        score=0.92,
+        tactics=("TA0112",),
         patterns=_rx(
             r"\bwevtutil(?:\.exe)?\s+(?:cl|clear-log)\b",
             r"set-mppreference\b.*-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection)",
             r"\bauditpol(?:\.exe)?\s+/clear\b",
+        ),
+        tags=("defense_impairment",),
+    ),
+    DetectionRule(
+        rule_id="STEALTH_HISTORY_OR_LOG_WIPE",
+        description="Shell history clearing or local log artifact deletion",
+        score=0.88,
+        tactics=("TA0005",),
+        patterns=_rx(
             r"\b(?:shred|rm\s+-rf?)\b.*(?:\.bash_history|/var/log/(?:auth|secure|syslog|messages))",
             r"\bhistory\s+-c\b|unset\s+histfile",
         ),
-        tags=("defense_evasion",),
+        tags=("stealth",),
     ),
     # --- TA0003 Persistence ---
     DetectionRule(

@@ -1,10 +1,8 @@
-"""Parser for Zeek network JSONL logs (conn, dns, http, ssl, files, x509, smtp, pe, dhcp, ocsp)."""
-
 from __future__ import annotations
 
 from typing import Any
 
-from submission_agent.parsers.common import clean_str, normalize_host
+from submission_agent.parsers.common import clean_str, normalize_host, normalize_ip
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
 
@@ -17,24 +15,47 @@ def parse_zeek_record(
     ts_val = raw.get("ts")
     timestamp = float(ts_val) if isinstance(ts_val, (int, float)) else None
 
-    src_ip = clean_str(raw.get("id.orig_h") or raw.get("tx_hosts", [""])[0] if isinstance(raw.get("tx_hosts"), list) and raw.get("tx_hosts") else raw.get("id.orig_h"))
+    tx_hosts = raw.get("tx_hosts")
+    rx_hosts = raw.get("rx_hosts")
+    src_ip = normalize_ip(
+        raw.get("id.orig_h")
+        or (tx_hosts[0] if isinstance(tx_hosts, list) and tx_hosts else "")
+        or raw.get("assigned_addr")
+        or raw.get("client_addr")
+    )
     src_port = clean_str(raw.get("id.orig_p"))
-    dst_ip = clean_str(raw.get("id.resp_h") or (raw.get("rx_hosts", [""])[0] if isinstance(raw.get("rx_hosts"), list) and raw.get("rx_hosts") else ""))
+    dst_ip = normalize_ip(
+        raw.get("id.resp_h")
+        or (rx_hosts[0] if isinstance(rx_hosts, list) and rx_hosts else "")
+        or raw.get("server_addr")
+    )
     dst_port = clean_str(raw.get("id.resp_p"))
 
+    conn_uids = raw.get("conn_uids")
+    dhcp_uids = raw.get("uids")
     uid = clean_str(
         raw.get("uid")
-        or (
-            raw.get("conn_uids", [""])[0]
-            if isinstance(raw.get("conn_uids"), list) and raw.get("conn_uids")
-            else (raw.get("fuid") or raw.get("id"))
-        )
+        or (conn_uids[0] if isinstance(conn_uids, list) and conn_uids else "")
+        or (dhcp_uids[0] if isinstance(dhcp_uids, list) and dhcp_uids else "")
+        or raw.get("fuid")
+        or raw.get("id")
     )
-    domain = clean_str(raw.get("query") or raw.get("server_name") or raw.get("host"))
+    domain = clean_str(
+        raw.get("query")
+        or raw.get("server_name")
+        or raw.get("host")
+        or raw.get("host_name")
+    )
     uri = clean_str(raw.get("uri"))
     url = f"{domain}{uri}" if (domain and uri) else uri
     target_path = clean_str(raw.get("filename") or raw.get("certificate.subject"))
-    action = clean_str(raw.get("method") or raw.get("service") or raw.get("conn_state") or raw.get("mime_type"))
+    action = clean_str(
+        raw.get("method")
+        or raw.get("service")
+        or raw.get("conn_state")
+        or raw.get("mime_type")
+        or raw.get("qtype_name")
+    )
 
     extra: dict[str, Any] = {}
     for key in (
@@ -47,6 +68,7 @@ def parse_zeek_record(
         "status_code",
         "answers",
         "rcode_name",
+        "qtype_name",
         "mime_type",
         "md5",
         "sha1",
@@ -60,13 +82,34 @@ def parse_zeek_record(
         "cert_chain_fuids",
         "ja3",
         "ja3s",
+        "host_name",
+        "assigned_addr",
+        "client_addr",
+        "mac",
+        "is_exe",
+        "subsystem",
     ):
         val = raw.get(key)
         if val not in (None, "", "-", []):
             extra[key] = val
 
     endpoint = f"{src_ip}:{src_port}->{dst_ip}:{dst_port}" if (src_ip or dst_ip) else ""
-    summary_parts = [p for p in (f"zeek:{zeek_stream}", endpoint, action, domain, uri, target_path) if p]
+    ua = clean_str(raw.get("user_agent"))
+    mail_info = clean_str(raw.get("subject") or raw.get("mailfrom"))
+    summary_parts = [
+        p
+        for p in (
+            f"zeek:{zeek_stream}",
+            endpoint,
+            action,
+            domain,
+            uri,
+            target_path,
+            f"ua={ua}" if ua else "",
+            mail_info,
+        )
+        if p
+    ]
 
     return NormalizedEvent(
         physical_id=ref.physical_id,

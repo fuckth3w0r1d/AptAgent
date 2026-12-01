@@ -9,8 +9,10 @@ from typing import Any
 from submission_agent.parsers.common import (
     clean_str,
     normalize_host,
+    normalize_ip,
     parse_clf_timestamp,
     parse_iso_timestamp,
+    parse_rfc3164_timestamp,
 )
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
@@ -22,6 +24,22 @@ _RFC3164_RE = re.compile(
 )
 _WEB_LOG_RE = re.compile(
     r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(\S+)\s+[^"]*"\s+(\d{3})\s+(\S+)(?:\s+"([^"]*)"\s+"([^"]*)")?'
+)
+_SYSLOG_PAM_USER_RE = re.compile(r"\bsession\s+(?:opened|closed)\s+for\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
+_SYSLOG_LOGIND_USER_RE = re.compile(r"\bNew\s+session\s+(\S+)\s+of\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
+_SYSLOG_SSHD_AUTH_RE = re.compile(
+    r"\b(Accepted|Failed)\s+\S+\s+for\s+(?:invalid\s+user\s+)?([A-Za-z0-9._-]+)\s+from\s+([^\s]+)(?:\s+port\s+(\d+))?",
+    re.IGNORECASE,
+)
+_SYSLOG_SUDO_RE = re.compile(
+    r"^\s*([A-Za-z0-9._-]+)\s*:\s*.*?(?:USER=([A-Za-z0-9._-]+)\s*;\s*)?COMMAND=(.+)$",
+    re.IGNORECASE,
+)
+_SYSLOG_SU_RE = re.compile(r"\b(?:Successful|FAILED)\s+su\s+for\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
+_SYSLOG_CRON_RE = re.compile(r"^\(([A-Za-z0-9._-]+)\)\s+CMD\s+\((.+)\)\s*$")
+_SYSLOG_USERMOD_RE = re.compile(
+    r"\b(?:new\s+user|add\s+user|changed\s+user)\s*:\s*name=([A-Za-z0-9._-]+)",
+    re.IGNORECASE,
 )
 
 
@@ -44,11 +62,47 @@ def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
     else:
         m3164 = _RFC3164_RE.match(line)
         if m3164:
-            _, raw_host, prog, raw_pid, msg = m3164.groups()
+            ts_str, raw_host, prog, raw_pid, msg = m3164.groups()
+            timestamp = parse_rfc3164_timestamp(ts_str)
             host = normalize_host(raw_host, ref.filepath)
             program = clean_str(prog)
             pid = clean_str(raw_pid)
             message = msg.strip()
+
+    user = ""
+    src_ip = ""
+    src_port = ""
+    command_line = ""
+    extra: dict[str, Any] = {}
+    prog_low = program.lower()
+
+    m_sshd = _SYSLOG_SSHD_AUTH_RE.search(message)
+    if m_sshd:
+        outcome, user, raw_ip, raw_port = m_sshd.groups()
+        src_ip = normalize_ip(raw_ip)
+        src_port = clean_str(raw_port)
+        extra["auth_outcome"] = outcome.lower()
+    elif (m_pam := _SYSLOG_PAM_USER_RE.search(message)) is not None:
+        user = clean_str(m_pam.group(1))
+    elif (m_logind := _SYSLOG_LOGIND_USER_RE.search(message)) is not None:
+        extra["session_id"] = clean_str(m_logind.group(1))
+        user = clean_str(m_logind.group(2)).rstrip(".")
+    elif (m_sudo := _SYSLOG_SUDO_RE.search(message)) is not None:
+        user = clean_str(m_sudo.group(1))
+        target_user = clean_str(m_sudo.group(2))
+        if target_user:
+            extra["target_user"] = target_user
+        command_line = clean_str(m_sudo.group(3))
+    elif (m_cron := _SYSLOG_CRON_RE.search(message)) is not None:
+        user = clean_str(m_cron.group(1))
+        command_line = clean_str(m_cron.group(2))
+    elif (m_su := _SYSLOG_SU_RE.search(message)) is not None:
+        user = clean_str(m_su.group(1))
+    elif (m_umod := _SYSLOG_USERMOD_RE.search(message)) is not None:
+        user = clean_str(m_umod.group(1))
+
+    if not command_line and prog_low in {"sudo", "cron", "bash", "sh", "sshd"}:
+        command_line = message
 
     return NormalizedEvent(
         physical_id=ref.physical_id,
@@ -59,9 +113,13 @@ def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
         host=host,
         event_type=f"syslog:{program}" if program else "syslog",
         action=program,
+        user=user,
         pid=pid,
-        command_line=message if program.lower() in {"sudo", "cron", "bash", "sh", "sshd"} else "",
+        command_line=command_line,
+        src_ip=src_ip,
+        src_port=src_port,
         summary=f"syslog:{program} | {message}" if program else message,
+        extra=extra,
     )
 
 
@@ -91,6 +149,7 @@ def parse_web_access_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
     if user_agent and user_agent != "-":
         extra["user_agent"] = user_agent
 
+    norm_ip = normalize_ip(client_ip)
     return NormalizedEvent(
         physical_id=ref.physical_id,
         filepath=ref.filepath,
@@ -101,9 +160,9 @@ def parse_web_access_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
         event_type=f"web:{method}",
         action=status_code,
         user=clean_str(user),
-        src_ip=clean_str(client_ip),
+        src_ip=norm_ip,
         url=uri,
-        summary=f"web:{method} {uri} status={status_code} src={client_ip} ua={user_agent or '-'}",
+        summary=f"web:{method} {uri} status={status_code} src={norm_ip} ua={user_agent or '-'}",
         extra=extra,
     )
 

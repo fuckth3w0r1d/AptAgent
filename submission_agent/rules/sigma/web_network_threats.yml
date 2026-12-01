@@ -1,0 +1,90 @@
+title: Webshell Access or Web Command Execution Payload
+id: 01a00005-5555-4555-8555-000000000001
+status: stable
+level: critical
+tags:
+  - attack.initial_access
+  - attack.persistence
+  - attack.execution
+  - attack.t1505.003
+logsource:
+  category: webserver
+detection:
+  selection:
+    Uri|re: '(?i)((?:webshell|shell|cmd|c99|r57|b374k|antsword|behinder|godzilla)\.(?:php|jsp|jspx|asp|aspx)\b|\?(?:cmd|exec|command|shell|c)=|(?:;|\||%3b|%7c|\$\()\s*(?:whoami|id|uname|cat\s+/etc/passwd|bash\s+-i|powershell|curl\s+http|wget\s+http))'
+  condition: selection
+---
+title: Web Exploitation Attempt Path Traversal JNDI or SQLi RCE
+id: 01a00005-5555-4555-8555-000000000002
+status: stable
+level: high
+tags:
+  - attack.initial_access
+  - attack.t1190
+logsource:
+  category: webserver
+detection:
+  selection:
+    Uri|re: '(?i)(\.\./\.\./|\.\.%2f\.\.%2f|\$\{jndi:(?:ldap|rmi|dns):|union(?:\+|%20|\s)+select(?:\+|%20|\s)+|xp_cmdshell|runtime\(\)\.exec|processbuilder)'
+  condition: selection
+---
+title: Suspicious Outbound HTTP Binary or Script Payload Staging
+id: 01a00005-5555-4555-8555-000000000003
+status: stable
+level: high
+tags:
+  - attack.command_and_control
+  - attack.execution
+  - attack.t1105
+logsource:
+  category: webserver
+detection:
+  selection_src:
+    SourceType: 'zeek_http'
+    Uri|re: '(?i)\.(?:exe|dll|ps1|sh|elf|hta|vbs|bat|scr|msi|py)(?:\?|$)'
+    Details|re: '(?i)user_agent=(?:powershell|certutil|microsoft bits|curl/|wget/|go-http-client)'
+  filter_internal:
+    DestinationIp|startswith:
+      - '10.'
+      - '192.168.'
+      - '127.'
+      - '172.16.'
+  filter_not_modified:
+    Details|contains: 'status_code=304'
+  filter_vendors:
+    QueryName|endswith:
+      - 'microsoft.com'
+      - 'windowsupdate.com'
+      - 'citrix.com'
+      - 'cloud.com'
+      - 'adobe.com'
+      - 'google.com'
+      - 'mozilla.org'
+      - 'github.com'
+      - 'ubuntu.com'
+      - 'debian.org'
+  condition: selection_src and not filter_internal and not filter_not_modified and not filter_vendors
+---
+title: External Network PE Executable Transfer
+id: 01a00005-5555-4555-8555-000000000004
+status: stable
+level: high
+tags:
+  - attack.command_and_control
+  - attack.t1105
+logsource:
+  category: network_file
+detection:
+  selection:
+    SourceType: 'zeek_files'
+    Action|contains:
+      - 'application/x-dosexec'
+      - 'application/x-executable'
+      - 'application/x-elf'
+  filter_internal:
+    SourceIp|startswith:
+      - '10.'
+      - '192.168.'
+      - '127.'
+      - '172.16.'
+  condition: selection and not filter_internal

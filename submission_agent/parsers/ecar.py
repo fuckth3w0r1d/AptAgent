@@ -1,10 +1,8 @@
-"""Parser for eCAR JSONL host telemetry records."""
-
 from __future__ import annotations
 
 from typing import Any
 
-from submission_agent.parsers.common import clean_str, normalize_host
+from submission_agent.parsers.common import clean_str, normalize_host, normalize_ip
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
 
@@ -27,25 +25,57 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     parent_image = clean_str(props.get("parent_image_path"))
     target_path = clean_str(
         props.get("file_path")
+        or props.get("registry_key")
         or props.get("target_image_path")
         or props.get("key")
         or props.get("module_path")
     )
 
-    src_ip = clean_str(props.get("src_ip") or props.get("local_ip"))
+    src_ip = normalize_ip(props.get("src_ip") or props.get("local_ip"))
     src_port = clean_str(props.get("src_port") or props.get("local_port"))
-    dst_ip = clean_str(props.get("dst_ip") or props.get("dest_ip") or props.get("remote_ip"))
+    dst_ip = normalize_ip(props.get("dst_ip") or props.get("dest_ip") or props.get("remote_ip"))
     dst_port = clean_str(props.get("dst_port") or props.get("dest_port") or props.get("remote_port"))
 
     uid = clean_str(props.get("logon_id") or raw.get("objectID") or raw.get("id"))
     net_summary = f"{src_ip}:{src_port}->{dst_ip}:{dst_port}" if (src_ip or dst_ip) else ""
-    summary_parts = [p for p in (event_type, image_path, command_line or target_path or net_summary) if p]
 
     extra: dict[str, Any] = {}
-    for key in ("logon_id", "session_id", "value", "direction", "protocol", "l4protocol", "access_mask"):
+    for key in (
+        "logon_id",
+        "logon_type",
+        "logon_guid",
+        "outcome",
+        "session_id",
+        "registry_value",
+        "value",
+        "granted_access",
+        "access_mask",
+        "target_pid",
+        "call_trace",
+        "direction",
+        "protocol",
+        "l4protocol",
+    ):
         val = props.get(key)
         if val not in (None, "", "-"):
             extra[key] = val
+
+    granted = clean_str(props.get("granted_access") or props.get("access_mask"))
+    reg_val = clean_str(props.get("registry_value") or props.get("value"))
+    logon_type = clean_str(props.get("logon_type"))
+    detail_parts = [
+        p
+        for p in (
+            command_line,
+            target_path,
+            f"val={reg_val}" if reg_val else "",
+            f"access={granted}" if granted else "",
+            f"logon_type={logon_type}" if logon_type else "",
+            net_summary,
+        )
+        if p
+    ]
+    summary_parts = [p for p in (event_type, image_path, " | ".join(detail_parts[:3])) if p]
 
     return NormalizedEvent(
         physical_id=ref.physical_id,

@@ -1,31 +1,89 @@
-"""Lightweight stdlib SQLite forensic store for a single isolated scenario.
-
-Built in a single streaming pass (~2-4s for 400k events on top of parsing) and
-queried in milliseconds by both deterministic provenance correlators and bounded
-LLM investigation tools. In container runs it lives in ``/tmp`` (deleted on close,
-never touching ``ANSWER_PATH`` or read-only ``DATA_PATH``); in local development
-an optional ``cache_path`` lets teammates skip re-parsing on subsequent runs.
-"""
-
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import sqlite3
 import tempfile
 import time
+from collections import defaultdict
 from collections.abc import Iterable
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from submission_agent.parsers.common import normalize_host
 from submission_agent.schema import NormalizedEvent
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SQL_FORBIDDEN_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|TRIGGER)\b",
     re.IGNORECASE,
 )
+
+
+@lru_cache(maxsize=512)
+def _compile_sqlite_regex(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def _sqlite_regexp(pattern: str | None, value: Any) -> int:
+    if not pattern or value is None:
+        return 0
+    try:
+        return 1 if _compile_sqlite_regex(pattern).search(str(value)) else 0
+    except re.error:
+        return 0
+
+
+def _is_private_ipv4(ip_str: str) -> bool:
+    if not ip_str:
+        return False
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv4Address) and ip.is_private and not ip.is_loopback
+
+
+def _extract_store_columns(evt: NormalizedEvent) -> tuple[str, str, str]:
+    extra = evt.extra or {}
+    logon_type = str(extra.get("LogonType") or extra.get("logon_type") or "")
+    granted_access = str(
+        extra.get("GrantedAccess")
+        or extra.get("granted_access")
+        or extra.get("access_mask")
+        or ""
+    )
+    detail_parts: list[str] = []
+    for key in (
+        "Details",
+        "registry_value",
+        "value",
+        "TicketEncryptionType",
+        "PreAuthType",
+        "ServiceName",
+        "ServiceFileName",
+        "StartFunction",
+        "StartModule",
+        "CallTrace",
+        "user_agent",
+        "status_code",
+        "rcode_name",
+        "auth_outcome",
+        "mailfrom",
+        "subject",
+        "TaskContent",
+        "ScriptBlockText",
+        "PrivilegeList",
+    ):
+        val = extra.get(key)
+        if val not in (None, "", "-"):
+            detail_parts.append(f"{key}={val}")
+    details = " | ".join(detail_parts)[:1000]
+    return logon_type, granted_access, details
+
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -56,6 +114,9 @@ CREATE TABLE IF NOT EXISTS events (
     domain TEXT NOT NULL,
     url TEXT NOT NULL,
     uid TEXT NOT NULL,
+    logon_type TEXT NOT NULL,
+    granted_access TEXT NOT NULL,
+    details TEXT NOT NULL,
     summary TEXT NOT NULL,
     extra_json TEXT NOT NULL
 );
@@ -71,6 +132,9 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_events_src_ip ON events(src_ip, ts);",
     "CREATE INDEX IF NOT EXISTS idx_events_image ON events(image_path);",
     "CREATE INDEX IF NOT EXISTS idx_events_target ON events(target_path);",
+    "CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type);",
+    "CREATE INDEX IF NOT EXISTS idx_events_source_type ON events(source_type);",
+    "CREATE INDEX IF NOT EXISTS idx_events_domain ON events(domain);",
 )
 
 _INSERT_SQL = """
@@ -78,19 +142,18 @@ INSERT OR REPLACE INTO events (
     physical_id, filepath, linenumber, source_type, ts, host, event_type,
     action, user, pid, ppid, image_path, parent_image, command_line,
     target_path, src_ip, src_port, dst_ip, dst_port, domain, url, uid,
-    summary, extra_json
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    logon_type, granted_access, details, summary, extra_json
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 """
 
 
 class ForensicStore:
-    """Fast read-only forensic query engine backed by a temporary or cached SQLite DB."""
-
     def __init__(self, db_path: Path, *, temporary: bool = False) -> None:
         self.db_path = db_path
         self._temporary = temporary
         self.conn = sqlite3.connect(str(db_path))
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("REGEXP", 2, _sqlite_regexp)
         self.conn.execute("PRAGMA temp_store = MEMORY;")
         self.conn.execute("PRAGMA cache_size = -32000;")
 
@@ -192,10 +255,13 @@ class ForensicStore:
 
         batch: list[tuple[Any, ...]] = []
         total = 0
+        host_ips: dict[str, set[str]] = defaultdict(set)
         for evt in events:
             total += 1
             if on_event is not None:
                 on_event(evt)
+            logon_type, granted_access, details = _extract_store_columns(evt)
+            _collect_host_ip(evt, host_ips)
             batch.append(
                 (
                     evt.physical_id,
@@ -220,6 +286,9 @@ class ForensicStore:
                     evt.domain,
                     evt.url,
                     evt.uid,
+                    logon_type,
+                    granted_access,
+                    details,
                     evt.summary,
                     json.dumps(evt.extra, ensure_ascii=False) if evt.extra else "{}",
                 )
@@ -234,6 +303,12 @@ class ForensicStore:
         for stmt in _INDEXES:
             self.conn.execute(stmt)
 
+        host_to_ips = {h: sorted(ips) for h, ips in sorted(host_ips.items()) if ips}
+        ip_to_host: dict[str, str] = {}
+        for h, ips in host_to_ips.items():
+            for ip in ips:
+                ip_to_host.setdefault(ip, h)
+
         self.conn.executemany(
             "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
             [
@@ -241,6 +316,13 @@ class ForensicStore:
                 ("scenario_name", scenario_name),
                 ("source_fingerprint", source_fingerprint),
                 ("total_events", str(total)),
+                (
+                    "host_ip_map",
+                    json.dumps(
+                        {"host_to_ips": host_to_ips, "ip_to_host": ip_to_host},
+                        ensure_ascii=False,
+                    ),
+                ),
                 ("ready", "1"),
             ],
         )
@@ -300,6 +382,17 @@ class ForensicStore:
     # Forensic queries (used by correlator and investigative LLM tools)
     # ------------------------------------------------------------------
 
+    def get_host_ip_map(self) -> dict[str, Any]:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = 'host_ip_map'").fetchone()
+        if row is not None:
+            try:
+                data = json.loads(row["value"])
+                if isinstance(data, dict):
+                    return data
+            except json.JSONDecodeError:
+                pass
+        return {"host_to_ips": {}, "ip_to_host": {}}
+
     def get_scenario_overview(self) -> dict[str, Any]:
         hosts = [
             {"host": r["host"], "count": r["cnt"]}
@@ -353,11 +446,13 @@ class ForensicStore:
                 """
             ).fetchall()
         ]
+        host_ip_map = self.get_host_ip_map()
         return {
             "total_events": self.total_events(),
             "min_ts": ts_row["min_ts"] if ts_row else None,
             "max_ts": ts_row["max_ts"] if ts_row else None,
             "hosts": hosts,
+            "host_to_ips": host_ip_map.get("host_to_ips", {}),
             "sources": sources,
             "rare_process_images": rare_images,
             "rare_external_destinations": rare_ext_ips,
@@ -366,8 +461,14 @@ class ForensicStore:
     def get_scenario_overview_text(self) -> str:
         ov = self.get_scenario_overview()
         lines = [f"total_events={ov['total_events']}"]
+        host_to_ips = ov.get("host_to_ips", {})
         if ov["hosts"]:
-            lines.append("hosts: " + ", ".join(f"{h['host']}({h['count']})" for h in ov["hosts"][:12]))
+            host_parts: list[str] = []
+            for h in ov["hosts"][:12]:
+                ips = host_to_ips.get(h["host"], [])
+                ip_tag = f"[{','.join(ips[:2])}]" if ips else ""
+                host_parts.append(f"{h['host']}{ip_tag}({h['count']})")
+            lines.append("hosts: " + ", ".join(host_parts))
         if ov["sources"]:
             lines.append("sources: " + ", ".join(f"{s['source_type']}({s['count']})" for s in ov["sources"][:12]))
         if ov["rare_process_images"]:
@@ -794,6 +895,35 @@ class ForensicStore:
             self.conn.set_progress_handler(None, 0)
             self.conn.execute("PRAGMA query_only = OFF;")
 
+    def run_sigma_sql(
+        self,
+        sql_query: str,
+        *,
+        limit: int = 300,
+        timeout_seconds: float = 3.0,
+    ) -> list[tuple[str, str, str, str]]:
+        stripped = sql_query.strip().rstrip(";")
+        if not stripped.upper().startswith("SELECT * FROM EVENTS WHERE "):
+            raise ValueError(f"unsupported sigma SQL shape: {stripped[:80]}")
+        where_clause = stripped[len("SELECT * FROM events WHERE ") :]
+        projected = (
+            f"SELECT physical_id, host, pid, command_line FROM events "
+            f"WHERE {where_clause} LIMIT {max(1, int(limit))}"
+        )
+        deadline = time.monotonic() + max(0.5, float(timeout_seconds))
+
+        def _check_timeout() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        self.conn.execute("PRAGMA query_only = ON;")
+        self.conn.set_progress_handler(_check_timeout, 10000)
+        try:
+            rows = self.conn.execute(projected).fetchall()
+            return [(str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in rows]
+        finally:
+            self.conn.set_progress_handler(None, 0)
+            self.conn.execute("PRAGMA query_only = OFF;")
+
     def search_events(
         self,
         query: str,
@@ -822,6 +952,26 @@ class ForensicStore:
             params,
         ).fetchall()
         return [_row_to_event(r) for r in rows]
+
+
+def _collect_host_ip(evt: NormalizedEvent, out: dict[str, set[str]]) -> None:
+    if evt.source_type == "zeek_dhcp":
+        hname = normalize_host(str(evt.extra.get("host_name") or evt.domain))
+        if hname and _is_private_ipv4(evt.src_ip):
+            out[hname].add(evt.src_ip)
+        return
+    if evt.event_type == "eCAR:FLOW:CONNECT" and evt.host and _is_private_ipv4(evt.src_ip):
+        out[evt.host].add(evt.src_ip)
+        return
+    if evt.event_type == "Sysmon:3" and str(evt.extra.get("Initiated", "")).lower() == "true":
+        hname = normalize_host(str(evt.extra.get("SourceHostname") or evt.host))
+        if hname and _is_private_ipv4(evt.src_ip):
+            out[hname].add(evt.src_ip)
+        return
+    if evt.event_type == "WinSec:4624":
+        ws = normalize_host(str(evt.extra.get("WorkstationName") or ""))
+        if ws and ws not in {"-", "localhost"} and _is_private_ipv4(evt.src_ip):
+            out[ws].add(evt.src_ip)
 
 
 def _collect_zeek_fuids(evt: NormalizedEvent, out: set[str]) -> None:

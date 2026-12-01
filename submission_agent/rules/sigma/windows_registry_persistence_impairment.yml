@@ -1,0 +1,176 @@
+title: Suspicious Registry Run Key Persistence
+id: 01a00002-2222-4222-8222-000000000001
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.t1547.001
+logsource:
+  category: registry_set
+  product: windows
+detection:
+  selection_key:
+    TargetObject|contains:
+      - '\CurrentVersion\Run\'
+      - '\CurrentVersion\RunOnce\'
+      - '\CurrentVersion\RunServices\'
+  selection_payload:
+    Details|contains:
+      - '\Users\'
+      - '\Temp\'
+      - '\ProgramData\'
+      - '\Public\'
+      - 'powershell'
+      - 'cmd.exe'
+      - 'wscript'
+      - 'cscript'
+      - 'mshta'
+      - 'rundll32'
+      - 'regsvr32'
+  condition: selection_key and selection_payload
+---
+title: IFEO Debugger or SilentProcessExit Persistence Hijack
+id: 01a00002-2222-4222-8222-000000000002
+status: stable
+level: critical
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1546.012
+logsource:
+  category: registry_set
+  product: windows
+detection:
+  selection:
+    TargetObject|contains:
+      - '\Image File Execution Options\'
+      - '\SilentProcessExit\'
+    TargetObject|endswith:
+      - '\Debugger'
+      - '\MonitorProcess'
+  condition: selection
+---
+title: WDigest Cleartext Credential Caching Enabled
+id: 01a00002-2222-4222-8222-000000000003
+status: stable
+level: critical
+tags:
+  - attack.credential_access
+  - attack.defense_impairment
+  - attack.t1003
+logsource:
+  category: registry_set
+  product: windows
+detection:
+  selection:
+    TargetObject|contains: '\Control\SecurityProviders\WDigest\UseLogonCredential'
+    Details|contains:
+      - '=1'
+      - '0x00000001'
+  condition: selection
+---
+title: Security Control or Monitoring Impaired via Registry
+id: 01a00002-2222-4222-8222-000000000004
+status: stable
+level: critical
+tags:
+  - attack.defense_impairment
+  - attack.t1685
+logsource:
+  category: registry_set
+  product: windows
+detection:
+  selection_defender:
+    TargetObject|contains:
+      - '\Windows Defender\DisableAntiSpyware'
+      - '\Windows Defender\Real-Time Protection\DisableRealtimeMonitoring'
+      - '\Windows Defender\Real-Time Protection\DisableBehaviorMonitoring'
+      - '\Windows Defender\Real-Time Protection\DisableIOAVProtection'
+      - '\Windows Defender\Real-Time Protection\DisableScriptScanning'
+      - '\Windows Defender\Features\TamperProtection'
+    Details|contains:
+      - '=1'
+      - '0x00000001'
+      - '=0'
+  selection_amsi_fw:
+    TargetObject|contains:
+      - '\AmsiEnable'
+      - '\FirewallPolicy\StandardProfile\EnableFirewall'
+      - '\FirewallPolicy\DomainProfile\EnableFirewall'
+      - '\FirewallPolicy\PublicProfile\EnableFirewall'
+    Details|contains:
+      - '=0'
+      - '0x00000000'
+  condition: selection_defender or selection_amsi_fw
+---
+title: Suspicious Service ImagePath or ServiceDll Registry Modification
+id: 01a00002-2222-4222-8222-000000000005
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1543.003
+logsource:
+  category: registry_set
+  product: windows
+detection:
+  selection_key:
+    TargetObject|contains: '\Services\'
+    TargetObject|endswith:
+      - '\ImagePath'
+      - '\ServiceDll'
+  selection_payload:
+    Details|contains:
+      - '\Users\'
+      - '\Temp\'
+      - '\ProgramData\'
+      - '\Public\'
+      - 'powershell'
+      - 'cmd.exe'
+      - 'mshta'
+      - 'rundll32'
+  condition: selection_key and selection_payload
+---
+title: Winlogon Helper or AppInit DLL Persistence
+id: 01a00002-2222-4222-8222-000000000006
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.t1547.004
+logsource:
+  category: registry_set
+  product: windows
+detection:
+  selection_key:
+    TargetObject|contains:
+      - '\Winlogon\Shell'
+      - '\Winlogon\Userinit'
+      - '\Windows\AppInit_DLLs'
+      - '\Windows\LoadAppInit_DLLs'
+  selection_payload:
+    Details|contains:
+      - '\Users\'
+      - '\Temp\'
+      - '\ProgramData\'
+      - '.dll'
+      - 'powershell'
+      - 'cmd.exe'
+  condition: selection_key and selection_payload
+---
+title: Suspicious Windows Service or Scheduled Task Registered
+id: 01a00002-2222-4222-8222-000000000007
+status: stable
+level: high
+tags:
+  - attack.persistence
+  - attack.execution
+  - attack.t1543.003
+logsource:
+  category: service_creation
+  product: windows
+detection:
+  selection:
+    Summary|re: '(?i)(powershell|cmd\.exe|wscript|cscript|mshta|rundll32|\\temp\\|\\users\\|\\programdata\\|\\public\\|comspec)'
+  condition: selection

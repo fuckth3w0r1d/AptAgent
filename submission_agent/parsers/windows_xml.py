@@ -1,5 +1,3 @@
-"""High-throughput parser for Windows Sysmon and Windows Security XML events."""
-
 from __future__ import annotations
 
 import re
@@ -8,6 +6,7 @@ from typing import Any
 from submission_agent.parsers.common import (
     clean_str,
     normalize_host,
+    normalize_ip,
     parse_iso_timestamp,
     unescape_xml_text,
 )
@@ -46,24 +45,28 @@ def parse_windows_xml_record(
     prefix = "Sysmon" if source_type == "sysmon" else "WinSec"
     event_type = f"{prefix}:{event_id}" if event_id else prefix
 
-    # Normalize PID/PPID across Sysmon (ProcessId/ParentProcessId) & Security (NewProcessId/ProcessId)
     if source_type == "win_security" and event_id == "4688":
         pid = _normalize_pid(data.get("NewProcessId", ""))
         ppid = _normalize_pid(data.get("ProcessId", ""))
     else:
-        pid = _normalize_pid(data.get("ProcessId") or data.get("ProcessID") or data.get("SourceProcessId") or "")
+        pid = _normalize_pid(
+            data.get("ProcessId") or data.get("ProcessID") or data.get("SourceProcessId") or ""
+        )
         ppid = _normalize_pid(data.get("ParentProcessId") or "")
 
     user = clean_str(
         data.get("User")
+        or data.get("SourceUser")
         or data.get("TargetUserName")
         or data.get("SubjectUserName")
         or data.get("AccountName")
+        or data.get("TargetUser")
     )
     image_path = clean_str(
         data.get("Image")
         or data.get("NewProcessName")
         or data.get("SourceImage")
+        or data.get("ProcessName")
         or data.get("Application")
     )
     parent_image = clean_str(data.get("ParentImage") or data.get("ParentProcessName"))
@@ -76,14 +79,18 @@ def parse_windows_xml_record(
         or data.get("ObjectName")
         or data.get("ServiceFileName")
         or data.get("TaskName")
+        or data.get("ServiceName")
     )
-    src_ip = clean_str(data.get("SourceIp") or data.get("SourceAddress") or data.get("IpAddress"))
+    src_ip = normalize_ip(data.get("SourceIp") or data.get("SourceAddress") or data.get("IpAddress"))
     src_port = clean_str(data.get("SourcePort") or data.get("IpPort"))
-    dst_ip = clean_str(data.get("DestinationIp") or data.get("DestAddress"))
+    dst_ip = normalize_ip(data.get("DestinationIp") or data.get("DestAddress"))
     dst_port = clean_str(data.get("DestinationPort") or data.get("DestPort"))
-    domain = clean_str(data.get("QueryName") or data.get("DestinationHostname"))
+    domain = clean_str(
+        data.get("QueryName") or data.get("DestinationHostname") or data.get("TargetServerName")
+    )
     uid = clean_str(
         data.get("ProcessGuid")
+        or data.get("SourceProcessGUID")
         or data.get("TargetLogonId")
         or data.get("SubjectLogonId")
         or data.get("LogonGuid")
@@ -92,28 +99,63 @@ def parse_windows_xml_record(
     extra: dict[str, Any] = {"event_id": event_id}
     for key in (
         "LogonType",
+        "AuthenticationPackageName",
+        "WorkstationName",
+        "TargetServerName",
+        "TargetLogonId",
+        "SubjectLogonId",
+        "TicketEncryptionType",
+        "TicketOptions",
+        "PreAuthType",
+        "FailureCode",
+        "SubStatus",
+        "Status",
         "GrantedAccess",
         "CallTrace",
+        "StartAddress",
+        "StartModule",
+        "StartFunction",
         "Hashes",
         "ServiceName",
+        "ServiceFileName",
         "Details",
         "QueryResults",
         "RuleName",
         "ScriptBlockText",
-        "Status",
+        "TaskName",
+        "TaskContent",
+        "PrivilegeList",
+        "Initiated",
+        "SourceHostname",
+        "DestinationHostname",
+        "TargetUser",
     ):
         if key in data:
             extra[key] = data[key]
 
-    summary_parts = [
-        p
-        for p in (
-            event_type,
-            image_path,
-            command_line or target_path or domain or (f"{dst_ip}:{dst_port}" if dst_ip else ""),
+    target_pid = _normalize_pid(data.get("TargetProcessId", ""))
+    if target_pid:
+        extra["target_pid"] = target_pid
+
+    meta_hints = [
+        h
+        for h in (
+            f"logon_type={data['LogonType']}" if "LogonType" in data else "",
+            f"access={data['GrantedAccess']}" if "GrantedAccess" in data else "",
+            f"enc={data['TicketEncryptionType']}" if "TicketEncryptionType" in data else "",
+            f"svc={data['ServiceName']}" if "ServiceName" in data and data["ServiceName"] != target_path else "",
+            f"details={data['Details']}" if "Details" in data else "",
+            f"src={src_ip}" if src_ip and event_id in {"4624", "4625", "4648", "4768", "4769", "4771"} else "",
         )
-        if p
+        if h
     ]
+    primary_detail = (
+        command_line
+        or target_path
+        or domain
+        or (f"{dst_ip}:{dst_port}" if dst_ip else "")
+    )
+    summary_parts = [p for p in (event_type, image_path, primary_detail, " ".join(meta_hints[:3])) if p]
 
     return NormalizedEvent(
         physical_id=ref.physical_id,

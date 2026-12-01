@@ -283,11 +283,11 @@ class ProvenanceCorrelator:
                         for e in nearby
                         if (
                             e.timestamp is not None
-                            and e.timestamp <= first_ts + 2.0
+                            and e.timestamp <= first_ts + 3.0
                             and _is_login_event(e)
                         )
                     ]
-                    for levt in login_events[-3:]:
+                    for levt in login_events[-6:]:
                         if levt.physical_id not in seen_members:
                             seen_members.add(levt.physical_id)
                             member_ids.insert(0, levt.physical_id)
@@ -347,9 +347,10 @@ def _is_login_event(event: NormalizedEvent) -> bool:
     et = event.event_type.lower()
     if "user_session:login" in et or et == "winsec:4624":
         return True
-    return event.source_type == "syslog" and (
-        "session opened" in event.summary.lower() or "accepted " in event.summary.lower()
-    )
+    if event.source_type == "syslog":
+        low = event.summary.lower()
+        return "session opened" in low or "accepted " in low or "new session " in low
+    return False
 
 
 def _is_file_drop_event(event: NormalizedEvent) -> bool:

@@ -6,7 +6,7 @@
   "per_scenario_budget_cny": 0.14,
   "total_time_limit_seconds": 3300,
   "detectors": {
-    "enabled": ["rules", "anomaly"],
+    "enabled": ["rules", "sigma", "anomaly"],
     "min_hit_score": 0.65,
     "max_rare_count": 4,
     "max_candidates_per_scenario": 400

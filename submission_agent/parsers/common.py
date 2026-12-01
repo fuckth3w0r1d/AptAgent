@@ -9,6 +9,27 @@ from pathlib import Path
 
 _ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$")
 _CLF_TIME_FMT = "%d/%b/%Y:%H:%M:%S %z"
+_RFC3164_TIME_FMT = "%Y %b %d %H:%M:%S"
+
+
+def normalize_ip(value: str | None) -> str:
+    text = clean_str(value)
+    if not text:
+        return ""
+    if text.lower().startswith("::ffff:"):
+        return text[7:]
+    return text
+
+
+def parse_rfc3164_timestamp(value: str | None, *, default_year: int = 2024) -> float | None:
+    if not value:
+        return None
+    normalized = " ".join(value.strip().split())
+    try:
+        dt = datetime.strptime(f"{default_year} {normalized}", _RFC3164_TIME_FMT).replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return None
 
 
 def normalize_host(raw_host: str | None, fallback_filepath: str = "") -> str:
