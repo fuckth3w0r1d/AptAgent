@@ -14,6 +14,8 @@ from submission_agent.novelty.templates import ip_class
 
 _LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _CLUSTER_NUM_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
+_SHOWN_ALIAS_RE = re.compile(r"\[E(\d+)\]")
+_SHOWN_CLUSTER_RE = re.compile(r"\bC0*(\d+)\b")
 _HIGH_VALUE_TIMELINE_TYPES = frozenset(
     {
         "eCAR:PROCESS:CREATE",
@@ -96,6 +98,7 @@ class ForensicToolbox:
     def __init__(self, graph: ScenarioEntityGraph, basket: EvidenceBasket) -> None:
         self.graph = graph
         self.basket = basket
+        self.query_cache: dict[str, str] = {}
         self.events_by_host: dict[str, list[tuple[float, str]]] = defaultdict(list)
         self.host_timestamps: dict[str, list[float]] = {}
         self.pid_to_clusters: dict[str, list[str]] = defaultdict(list)
@@ -501,6 +504,18 @@ class ForensicToolbox:
         new_ev = len(self.basket.alias_to_pid) - before_ev
         return "\n".join(lines), new_c, new_ev
 
+    def _canonical_cache_key(self, tool_name: str, raw_args: dict[str, Any]) -> str:
+        norm_args: dict[str, Any] = {}
+        for k, v in raw_args.items():
+            key = str(k).strip().lower()
+            if tool_name == "inspect_cluster" and key in {"cluster_id", "id"}:
+                norm_args["cluster_id"] = _normalize_cluster_id(v)
+            elif isinstance(v, str):
+                norm_args[key] = v.strip().lower()
+            else:
+                norm_args[key] = v
+        return f"{tool_name}:{json.dumps(norm_args, sort_keys=True, ensure_ascii=False, default=str)}"
+
     def execute_batch(
         self,
         calls: Any,
@@ -508,10 +523,12 @@ class ForensicToolbox:
         allowed_tools: set[str] | None = None,
         max_calls: int = 4,
         max_total_chars: int = 9000,
+        query_cache: dict[str, str] | None = None,
     ) -> ToolBatchResult:
         if not isinstance(calls, list) or not calls:
             return ToolBatchResult("No valid tool calls provided.", 0, 0, 0, 0)
 
+        cache = self.query_cache if query_cache is None else query_cache
         blocks: list[str] = []
         total_chars = 0
         executed = 0
@@ -531,28 +548,64 @@ class ForensicToolbox:
                 blocks.append(f"[Call {idx}: {tool_name}] error: tool not permitted in this stage.")
                 continue
 
-            cache_key = f"{tool_name}:{json.dumps(raw_args, sort_keys=True, ensure_ascii=False, default=str)}"
-            if cache_key in self.basket.query_cache:
+            remaining_budget = max_total_chars - total_chars
+            if remaining_budget <= 120:
+                blocks.append(f"[Call {idx}: {tool_name}] omitted due to turn output budget ({max_total_chars} chars).")
+                break
+
+            cache_key = self._canonical_cache_key(tool_name, raw_args)
+            if cache_key in cache:
                 cached += 1
                 blocks.append(f"[Call {idx}: {tool_name}] DUPLICATE QUERY SKIPPED (already returned earlier).")
                 continue
+
+            prev_disc_c = set(self.basket.discovered_cluster_ids)
+            prev_disc_e = set(self.basket.discovered_event_ids)
+            prev_vis_c = set(self.basket.visible_cluster_ids)
+            prev_insp_c = set(self.basket.inspected_cluster_ids)
+            prev_pids = set(self.basket.pid_to_alias.keys())
 
             try:
                 out_text, add_c, add_e = self._dispatch(tool_name, raw_args)
             except Exception as err:
                 out_text, add_c, add_e = f"{tool_name} error: {err}", 0, 0
 
-            self.basket.query_cache[cache_key] = out_text
             executed += 1
+            if len(out_text) > remaining_budget:
+                cut_limit = max(40, remaining_budget - 44)
+                nl_pos = out_text.rfind("\n", 0, cut_limit)
+                shown_prefix = out_text[:nl_pos] if nl_pos > 40 else out_text[:cut_limit]
+                shown_aliases = {f"E{int(m)}" for m in _SHOWN_ALIAS_RE.findall(shown_prefix)}
+                shown_pids = {
+                    self.basket.alias_to_pid[a]
+                    for a in shown_aliases
+                    if a in self.basket.alias_to_pid
+                }
+                shown_cids = {f"C{int(m):03d}" for m in _SHOWN_CLUSTER_RE.findall(shown_prefix)}
+                for pid in list(self.basket.pid_to_alias.keys()):
+                    if pid not in prev_pids and pid not in shown_pids:
+                        alias = self.basket.pid_to_alias.pop(pid, None)
+                        if alias is not None:
+                            self.basket.alias_to_pid.pop(alias, None)
+                        self.basket.discovered_event_ids.discard(pid)
+                for pid in list(self.basket.discovered_event_ids - prev_disc_e):
+                    if pid not in shown_pids:
+                        self.basket.discovered_event_ids.discard(pid)
+                for cid in list(self.basket.discovered_cluster_ids - prev_disc_c):
+                    if cid not in shown_cids:
+                        self.basket.discovered_cluster_ids.discard(cid)
+                        if cid not in prev_vis_c:
+                            self.basket.visible_cluster_ids.discard(cid)
+                for cid in list(self.basket.inspected_cluster_ids - prev_insp_c):
+                    self.basket.inspected_cluster_ids.discard(cid)
+                add_c = len(self.basket.discovered_cluster_ids - prev_disc_c)
+                add_e = len(self.basket.discovered_event_ids - prev_disc_e)
+                out_text = shown_prefix + "\n  ... [truncated at batch char limit]"
+            else:
+                cache[cache_key] = out_text
+
             new_clusters += add_c
             new_events += add_e
-
-            remaining_budget = max_total_chars - total_chars
-            if remaining_budget <= 120:
-                blocks.append(f"[Call {idx}: {tool_name}] omitted due to turn output budget ({max_total_chars} chars).")
-                break
-            if len(out_text) > remaining_budget:
-                out_text = out_text[: remaining_budget - 40] + "\n  ... [truncated at batch char limit]"
             blocks.append(f"[Call {idx}]\n{out_text}")
             total_chars += len(out_text)
 

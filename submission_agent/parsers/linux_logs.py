@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,11 +45,34 @@ _SYSLOG_USERMOD_RE = re.compile(
 )
 
 
+def _resolve_rfc3164_timestamp(
+    ts_str: str,
+    *,
+    default_year: int,
+    reference_ts: float | None,
+) -> float | None:
+    if reference_ts is None:
+        return parse_rfc3164_timestamp(ts_str, default_year=default_year)
+    ref_year = datetime.fromtimestamp(reference_ts, tz=UTC).year
+    best_ts: float | None = None
+    best_diff = float("inf")
+    for cand_year in (ref_year - 1, ref_year, ref_year + 1):
+        cand_ts = parse_rfc3164_timestamp(ts_str, default_year=cand_year)
+        if cand_ts is None:
+            continue
+        diff = abs(cand_ts - reference_ts)
+        if diff < best_diff:
+            best_diff = diff
+            best_ts = cand_ts
+    return best_ts
+
+
 def parse_syslog_record(
     ref: IndexedRef,
     raw: dict[str, Any],
     *,
     default_year: int = 2024,
+    reference_ts: float | None = None,
 ) -> NormalizedEvent:
     line = str(raw.get("raw_text", ""))
     timestamp: float | None = None
@@ -69,7 +93,11 @@ def parse_syslog_record(
         m3164 = _RFC3164_RE.match(line)
         if m3164:
             ts_str, raw_host, prog, raw_pid, msg = m3164.groups()
-            timestamp = parse_rfc3164_timestamp(ts_str, default_year=default_year)
+            timestamp = _resolve_rfc3164_timestamp(
+                ts_str,
+                default_year=default_year,
+                reference_ts=reference_ts,
+            )
             host = normalize_host(raw_host, ref.filepath)
             program = clean_str(prog)
             pid = clean_str(raw_pid)

@@ -171,12 +171,16 @@ class TestParsers(unittest.TestCase):
 
             idx_oob = root / "Label_Index_oob.json"
             idx_oob.write_text(
-                json.dumps({"pr-oob": {"filepath": "data/H1/ecar.json", "linenumber": 5}}),
+                json.dumps(
+                    {
+                        "pr-ok": {"filepath": "data/H1/ecar.json", "linenumber": 1},
+                        "pr-oob": {"filepath": "data/H1/ecar.json", "linenumber": 5},
+                    }
+                ),
                 encoding="utf-8",
             )
-            with self.assertRaises(ValueError) as ctx:
-                list(iter_normalized_events(idx_oob, data_dir))
-            self.assertIn("missing=[5]", str(ctx.exception))
+            oob_events = list(iter_normalized_events(idx_oob, data_dir))
+            self.assertEqual([e.physical_id for e in oob_events], ["pr-ok"])
 
     def test_rfc5424_structured_data_and_rfc3164_year_inference(self) -> None:
         from datetime import UTC, datetime

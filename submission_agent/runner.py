@@ -181,11 +181,21 @@ def run_scenarios(
     use_prior = bool(cfg.detectors.get("use_a_board_prior", True))
     max_workers_raw = cfg.detectors.get("baseline_workers")
     max_workers = int(max_workers_raw) if max_workers_raw is not None else None
-    baseline = CrossScenarioBaseline.build(
-        scenarios,
-        use_prior=use_prior,
-        max_workers=max_workers,
-    )
+    try:
+        baseline = CrossScenarioBaseline.build(
+            scenarios,
+            use_prior=use_prior,
+            max_workers=max_workers,
+        )
+    except Exception as err:
+        logger.error("跨场景基线构建异常，降级为空基线: %s", err)
+        prior_n, prior_df, prior_img_df = CrossScenarioBaseline.load_prior() if use_prior else (0, {}, {})
+        baseline = CrossScenarioBaseline(
+            num_online_scenarios=0,
+            num_prior_scenarios=prior_n,
+            prior_df=prior_df,
+            prior_image_df=prior_img_df,
+        )
     logger.info(
         "Cross-scenario baseline ready: online=%d prior=%d templates=%d elapsed=%.2fs",
         baseline.num_online_scenarios,
@@ -241,6 +251,14 @@ def run_scenarios(
                 remaining_scenarios=remaining,
             )
             result = analyzer.analyze(ctx)
+            if result.metadata.get("mode") == "graph_build_failed":
+                empty_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
+                write_prediction_atomic(target_dir / "predict.json", empty_pred)
+                return name, True, {
+                    **result.metadata,
+                    "submitted_ta": 0,
+                    "submitted_ids": 0,
+                }
             valid_ids = load_valid_id_set(index_path)
             cleaned = sanitize_prediction(
                 result.to_submission_dict(),
@@ -255,10 +273,11 @@ def run_scenarios(
                 "submitted_ids": len(cleaned["physical_id_set"]),
             }
             return name, False, meta
-        except Exception:
-            logger.error("场景 %s 运行失败，尝试确定性回退:\n%s", name, traceback.format_exc())
+        except Exception as err:
+            logger.error("场景 %s 运行失败:\n%s", name, traceback.format_exc())
             fallback_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
-            if budget.remaining_seconds >= max(20.0, 4.0 * remaining):
+            can_retry = not isinstance(err, (ValueError, json.JSONDecodeError, OSError))
+            if can_retry and budget.remaining_seconds >= max(20.0, 4.0 * remaining):
                 with contextlib.suppress(Exception):
                     fallback_pred = _fallback_deterministic(
                         scenario_name=name,

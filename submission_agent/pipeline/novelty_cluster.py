@@ -76,13 +76,26 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             15.0,
             min(rem_s - 5.0, (ctx.scenario_time_limit_seconds or rem_s) * 0.65),
         )
-        graph = ScenarioEntityGraph.build(
-            scenario_name=ctx.scenario_name,
-            index_path=ctx.index_path,
-            data_dir=ctx.data_dir,
-            baseline=baseline,
-            deadline=time.monotonic() + graph_budget_s,
-        )
+        try:
+            graph = ScenarioEntityGraph.build(
+                scenario_name=ctx.scenario_name,
+                index_path=ctx.index_path,
+                data_dir=ctx.data_dir,
+                baseline=baseline,
+                deadline=time.monotonic() + graph_budget_s,
+            )
+        except Exception as err:
+            logger.error("[%s] 场景解析或构图失败，输出空预测: %s", ctx.scenario_name, err)
+            return ScenarioPrediction(
+                ta_physical_ids={},
+                physical_id_set=[],
+                metadata={
+                    "analyzer": self.name,
+                    "mode": "graph_build_failed",
+                    "error": f"{type(err).__name__}: {err}",
+                    "elapsed_seconds": round(time.monotonic() - t0, 2),
+                },
+            )
         t_graph = time.monotonic() - t0
         logger.info(
             "[%s] scanned=%d clusters=%d graph_s=%.2f",

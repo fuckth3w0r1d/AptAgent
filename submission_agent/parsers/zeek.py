@@ -2,8 +2,29 @@ from __future__ import annotations
 
 from typing import Any
 
-from submission_agent.parsers.common import clean_str, normalize_host, normalize_ip
+from submission_agent.parsers.common import (
+    clean_str,
+    normalize_host,
+    normalize_ip,
+    parse_iso_timestamp,
+)
 from submission_agent.schema import IndexedRef, NormalizedEvent
+
+
+def _parse_zeek_timestamp(ts_val: Any) -> float | None:
+    if isinstance(ts_val, bool) or ts_val is None:
+        return None
+    if isinstance(ts_val, (int, float)):
+        return float(ts_val)
+    if isinstance(ts_val, str):
+        text = ts_val.strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return parse_iso_timestamp(text)
+    return None
 
 
 def parse_zeek_record(
@@ -12,8 +33,7 @@ def parse_zeek_record(
     *,
     zeek_stream: str,
 ) -> NormalizedEvent:
-    ts_val = raw.get("ts")
-    timestamp = float(ts_val) if isinstance(ts_val, (int, float)) else None
+    timestamp = _parse_zeek_timestamp(raw.get("ts"))
 
     tx_hosts = raw.get("tx_hosts")
     rx_hosts = raw.get("rx_hosts")

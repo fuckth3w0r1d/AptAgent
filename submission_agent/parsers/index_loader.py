@@ -1,9 +1,3 @@
-"""Memory-efficient, file-grouped loader for ``Label_Index.json`` and raw log files.
-
-Reading grouped by ``filepath`` opens and releases one log file at a time instead
-of retaining all 200k-400k raw lines across 35-40 files simultaneously in memory.
-"""
-
 from __future__ import annotations
 
 import json
@@ -14,6 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from submission_agent.schema import IndexedRef
+from submission_agent.utils.logging_utils import get_logger
+
+logger = get_logger("aptagent.parsers.index_loader")
 
 BASH_TIMESTAMP_RE = re.compile(r"^#\d+$")
 XML_EVENT_RE = re.compile(r"<Event\b.*?</Event>", flags=re.DOTALL)
@@ -59,26 +56,30 @@ def _iter_xml_event_blocks(path: Path, *, chunk_size: int = 262144) -> Iterator[
 
 
 def load_index_entries(index_path: Path) -> list[IndexedRef]:
-    """Load ``Label_Index.json`` into validated ``IndexedRef`` objects."""
     data = json.loads(index_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{index_path} 不是以 physical_record_id 为键的 JSON 对象")
     refs: list[IndexedRef] = []
+    skipped = 0
     for physical_id, entry in data.items():
         if not isinstance(entry, dict):
-            raise ValueError(f"{index_path} 存在非对象的索引值: {physical_id!r}")
+            skipped += 1
+            continue
         filepath = entry.get("filepath")
         linenumber = entry.get("linenumber")
         if not isinstance(filepath, str) or not filepath.strip():
-            raise ValueError(f"索引 {physical_id!r} 缺少有效 filepath")
+            skipped += 1
+            continue
         if isinstance(linenumber, bool) or not isinstance(linenumber, int) or linenumber < 1:
-            raise ValueError(f"索引 {physical_id!r} 的 linenumber 无效: {linenumber!r}")
+            skipped += 1
+            continue
         refs.append(IndexedRef(physical_id=physical_id, filepath=filepath, linenumber=linenumber))
+    if skipped:
+        logger.warning("%s 跳过 %d 条无效索引记录", index_path, skipped)
     return refs
 
 
 def load_valid_id_set(index_path: Path) -> set[str]:
-    """Return the set of all valid ``physical_record_id`` keys in ``Label_Index.json``."""
     data = json.loads(index_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{index_path} 不是 JSON 对象")
@@ -86,7 +87,6 @@ def load_valid_id_set(index_path: Path) -> set[str]:
 
 
 def resolve_data_path(raw_filepath: str, data_dir: Path) -> Path:
-    """Safely resolve a ``data/...`` relative filepath under ``data_dir``."""
     relative = Path(raw_filepath)
     if relative.parts and relative.parts[0] == "data":
         relative = Path(*relative.parts[1:])
@@ -136,11 +136,6 @@ def iter_raw_records_grouped(
     *,
     only_ids: set[str] | None = None,
 ) -> Iterator[tuple[IndexedRef, dict[str, Any]]]:
-    """Stream ``(IndexedRef, raw_record_dict)`` grouped by file to keep peak RAM low.
-
-    When ``only_ids`` is given, only files containing at least one requested ID
-    are opened and only those records are yielded.
-    """
     refs = load_index_entries(index_path)
     grouped: dict[str, list[IndexedRef]] = defaultdict(list)
     for ref in refs:
@@ -165,7 +160,14 @@ def iter_raw_records_grouped(
         ),
     ):
         file_refs = grouped[raw_filepath]
-        data_path = resolve_data_path(raw_filepath, data_dir)
+        try:
+            data_path = resolve_data_path(raw_filepath, data_dir)
+        except ValueError as err:
+            logger.warning("跳过不安全路径 %s (%d 条索引): %s", raw_filepath, len(file_refs), err)
+            continue
+        if not data_path.is_file():
+            logger.warning("跳过缺失数据文件 %s (%d 条索引)", data_path, len(file_refs))
+            continue
         suffix = data_path.suffix.lower()
 
         if suffix == ".xml":
@@ -178,39 +180,60 @@ def iter_raw_records_grouped(
 
             matched_events = 0
             actual_events = 0
-            for idx, block in enumerate(_iter_xml_event_blocks(data_path), start=1):
-                actual_events = idx
-                targets = by_line.get(idx)
-                if targets is None:
+            try:
+                for idx, block in enumerate(_iter_xml_event_blocks(data_path), start=1):
+                    actual_events = idx
+                    targets = by_line.get(idx)
+                    if targets is None:
+                        if idx >= max_line:
+                            break
+                        continue
+                    matched_events += 1
+                    for ref in targets:
+                        yield ref, {"raw_text": block}
                     if idx >= max_line:
                         break
-                    continue
-                matched_events += 1
-                for ref in targets:
-                    yield ref, {"raw_text": block}
-                if idx >= max_line:
-                    break
+            except OSError as err:
+                logger.warning("读取 XML 文件失败 %s: %s", data_path, err)
+                continue
 
             if matched_events < len(by_line):
                 missing = sorted(ln for ln in by_line if ln > actual_events)
-                raise ValueError(
-                    f"{data_path} 第 {missing[0]} 个 Event 超出范围（total={actual_events}）"
+                logger.warning(
+                    "跳过 %s 越界 Event 索引（total=%d, missing=%s, count=%d）",
+                    data_path,
+                    actual_events,
+                    missing[:3],
+                    len(missing),
                 )
 
         elif suffix == ".bash_history":
-            records = parse_bash_history_file(data_path)
+            try:
+                records = parse_bash_history_file(data_path)
+            except OSError as err:
+                logger.warning("读取 bash_history 文件失败 %s: %s", data_path, err)
+                continue
+            oob_lines: list[int] = []
             for ref in file_refs:
                 if ref.linenumber > len(records):
-                    raise ValueError(f"{data_path} 第 {ref.linenumber} 条记录超出范围")
+                    oob_lines.append(ref.linenumber)
+                    continue
                 rec = records[ref.linenumber - 1]
                 yield ref, {
                     "raw_text": "\n".join(rec["command_lines"]),
                     "timestamp": rec["timestamp"],
                 }
+            if oob_lines:
+                logger.warning(
+                    "跳过 %s 越界记录（total=%d, missing=%s, count=%d）",
+                    data_path,
+                    len(records),
+                    sorted(oob_lines)[:3],
+                    len(oob_lines),
+                )
             del records
 
         else:
-            # Stream JSONL and single-line text logs without holding entire file in RAM
             by_line: dict[int, list[IndexedRef]] = defaultdict(list)
             max_line = 0
             for ref in file_refs:
@@ -220,34 +243,42 @@ def iter_raw_records_grouped(
 
             matched_lines = 0
             actual_lines = 0
-            with data_path.open("r", encoding="utf-8", errors="replace") as handle:
-                for idx, raw_line in enumerate(handle, start=1):
-                    actual_lines = idx
-                    targets = by_line.get(idx)
-                    if targets is None:
-                        if idx >= max_line:
-                            break
-                        continue
-                    matched_lines += 1
-                    if suffix == ".json":
-                        if raw_line.strip():
-                            try:
-                                parsed = json.loads(raw_line)
-                            except json.JSONDecodeError:
+            try:
+                with data_path.open("r", encoding="utf-8", errors="replace") as handle:
+                    for idx, raw_line in enumerate(handle, start=1):
+                        actual_lines = idx
+                        targets = by_line.get(idx)
+                        if targets is None:
+                            if idx >= max_line:
+                                break
+                            continue
+                        matched_lines += 1
+                        if suffix == ".json":
+                            if raw_line.strip():
+                                try:
+                                    parsed = json.loads(raw_line)
+                                except json.JSONDecodeError:
+                                    parsed = {"raw_text": raw_line.rstrip("\r\n")}
+                            else:
+                                parsed = {"raw_text": raw_line}
+                            if not isinstance(parsed, dict):
                                 parsed = {"raw_text": raw_line.rstrip("\r\n")}
                         else:
-                            parsed = {"raw_text": raw_line}
-                        if not isinstance(parsed, dict):
                             parsed = {"raw_text": raw_line.rstrip("\r\n")}
-                    else:
-                        parsed = {"raw_text": raw_line.rstrip("\r\n")}
-                    for ref in targets:
-                        yield ref, parsed
-                    if idx >= max_line:
-                        break
+                        for ref in targets:
+                            yield ref, parsed
+                        if idx >= max_line:
+                            break
+            except OSError as err:
+                logger.warning("读取日志文件失败 %s: %s", data_path, err)
+                continue
 
             if matched_lines < len(by_line):
                 missing = sorted(ln for ln in by_line if ln > actual_lines)
-                raise ValueError(
-                    f"{data_path} 存在越界行号（file_lines={actual_lines}, missing={missing[:3]}）"
+                logger.warning(
+                    "跳过 %s 越界行号（file_lines=%d, missing=%s, count=%d）",
+                    data_path,
+                    actual_lines,
+                    missing[:3],
+                    len(missing),
                 )

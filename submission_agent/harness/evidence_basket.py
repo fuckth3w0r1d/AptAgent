@@ -20,7 +20,6 @@ class EvidenceBasket:
         self.inspected_cluster_ids: set[str] = set()
         self.discovered_cluster_ids: set[str] = set()
         self.discovered_event_ids: set[str] = set()
-        self.query_cache: dict[str, str] = {}
         self._counter = 0
 
     def register_visible_clusters(

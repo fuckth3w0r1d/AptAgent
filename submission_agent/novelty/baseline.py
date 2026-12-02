@@ -10,24 +10,30 @@ from pathlib import Path
 
 from submission_agent.novelty.templates import build_image_key, build_template_key, hash_template
 from submission_agent.parsers import iter_normalized_events
+from submission_agent.utils.logging_utils import get_logger
+
+logger = get_logger("aptagent.novelty.baseline")
 
 DEFAULT_PRIOR_PATH = Path(__file__).resolve().parent / "a_board_bg_templates.json.gz"
 
 
-def _scan_scenario_templates(args: tuple[str, str, str]) -> tuple[str, dict[str, int], set[str]]:
+def _scan_scenario_templates(args: tuple[str, str, str]) -> tuple[str, dict[str, int], set[str], str]:
     name, index_str, data_str = args
     counts: Counter[str] = Counter()
     images: set[str] = set()
-    for ev in iter_normalized_events(Path(index_str), Path(data_str)):
-        tpl = build_template_key(ev)
-        if tpl is not None:
-            h = hash_template(tpl)
-            if counts[h] < 100:
-                counts[h] += 1
-        img_k = build_image_key(ev)
-        if img_k is not None:
-            images.add(hash_template(img_k))
-    return name, dict(counts), images
+    try:
+        for ev in iter_normalized_events(Path(index_str), Path(data_str)):
+            tpl = build_template_key(ev)
+            if tpl is not None:
+                h = hash_template(tpl)
+                if counts[h] < 100:
+                    counts[h] += 1
+            img_k = build_image_key(ev)
+            if img_k is not None:
+                images.add(hash_template(img_k))
+    except Exception as err:
+        return name, {}, set(), f"{type(err).__name__}: {err}"
+    return name, dict(counts), images, ""
 
 
 @dataclass(slots=True)
@@ -67,7 +73,7 @@ class CrossScenarioBaseline:
     ) -> CrossScenarioBaseline:
         prior_n, prior_df, prior_img_df = cls.load_prior(prior_path) if use_prior else (0, {}, {})
         baseline = cls(
-            num_online_scenarios=len(scenarios),
+            num_online_scenarios=0,
             num_prior_scenarios=prior_n,
             prior_df=prior_df,
             prior_image_df=prior_img_df,
@@ -77,13 +83,27 @@ class CrossScenarioBaseline:
 
         tasks = [(name, str(idx_p), str(data_p)) for name, idx_p, data_p in scenarios]
         workers = max_workers if max_workers is not None else min(len(tasks), max(1, min(os.cpu_count() or 2, 4)))
+        results: list[tuple[str, dict[str, int], set[str], str]] = []
         if workers > 1 and len(tasks) > 1:
             with ProcessPoolExecutor(max_workers=workers) as pool:
-                results = list(pool.map(_scan_scenario_templates, tasks))
+                futures = [(task[0], pool.submit(_scan_scenario_templates, task)) for task in tasks]
+                for sc_name, fut in futures:
+                    try:
+                        results.append(fut.result())
+                    except Exception as err:
+                        logger.warning("基线扫描场景 %s 进程异常，跳过该场景: %s", sc_name, err)
         else:
-            results = [_scan_scenario_templates(t) for t in tasks]
+            for task in tasks:
+                try:
+                    results.append(_scan_scenario_templates(task))
+                except Exception as err:
+                    logger.warning("基线扫描场景 %s 异常，跳过该场景: %s", task[0], err)
 
-        for name, counts, images in results:
+        for name, counts, images, err_msg in results:
+            if err_msg:
+                logger.warning("基线扫描场景 %s 失败，不计入文档频率: %s", name, err_msg)
+                continue
+            baseline.num_online_scenarios += 1
             baseline.per_scenario_counts[name] = counts
             baseline.per_scenario_images[name] = images
             for h, cnt in counts.items():

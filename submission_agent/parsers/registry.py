@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -110,16 +109,6 @@ class ParserRegistry:
         return parse_text_fallback
 
 
-_SCENARIO_YEAR_RE = re.compile(r"(?:^|\D)(20[1-3]\d)(?:\D|$)")
-
-
-def _infer_year_from_path(path: Path) -> int | None:
-    m = _SCENARIO_YEAR_RE.search(path.parent.name)
-    if m:
-        return int(m.group(1))
-    return None
-
-
 def iter_normalized_events(
     index_path: Path,
     data_dir: Path,
@@ -128,20 +117,31 @@ def iter_normalized_events(
 ) -> Iterator[NormalizedEvent]:
     last_filepath = ""
     parser: RecordParser = parse_text_fallback
-    inferred_year: int | None = _infer_year_from_path(index_path)
+    inferred_year: int | None = None
+    anchor_ts: float | None = None
+    last_syslog_ts: float | None = None
     for ref, raw in iter_raw_records_grouped(index_path, data_dir, only_ids=only_ids):
         if ref.filepath != last_filepath:
             last_filepath = ref.filepath
             parser = ParserRegistry.resolve(ref.filepath)
+            last_syslog_ts = anchor_ts
         if parser is parse_syslog_record:
-            event = parse_syslog_record(ref, raw, default_year=inferred_year or 2024)
+            event = parse_syslog_record(
+                ref,
+                raw,
+                default_year=inferred_year or 2024,
+                reference_ts=last_syslog_ts,
+            )
+            if event.timestamp is not None:
+                last_syslog_ts = event.timestamp
         else:
             event = parser(ref, raw)
-            if inferred_year is None and event.timestamp is not None:
+            if anchor_ts is None and event.timestamp is not None:
                 try:
                     yr = datetime.fromtimestamp(event.timestamp, tz=UTC).year
                     if 2000 <= yr <= 2035:
                         inferred_year = yr
+                        anchor_ts = event.timestamp
                 except (OverflowError, OSError, ValueError):
                     pass
         yield event

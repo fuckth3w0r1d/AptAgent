@@ -779,6 +779,7 @@ class HarnessRunner:
                 allowed_tools=set(_VERIFIER_ALLOWED_TOOLS),
                 max_calls=3,
                 max_total_chars=6000,
+                query_cache={},
             )
             verifier_obs = batch.rendered_text
             v_msgs.append({"role": "assistant", "content": v_resp.content[:600]})

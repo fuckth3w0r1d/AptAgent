@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import re
 import time
 from collections import Counter, defaultdict
@@ -362,12 +363,84 @@ class ScenarioEntityGraph:
         self.clusters: list[EntityCluster] = []
         self.cluster_by_id: dict[str, EntityCluster] = {}
         self.cross_cluster_links: list[dict[str, Any]] = []
+        self.scenario_min_ts: float | None = None
+        self.scenario_max_ts: float | None = None
+        self._lateral_pair_timestamps: dict[tuple[str, str], list[float]] | None = None
 
     def is_sensor_host(self, host: str) -> bool:
         if not host:
             return False
         low = host.strip().lower()
         return low in self.sensor_hosts or low.startswith("sensor-")
+
+    def _event_lateral_pair(self, ev: NormalizedEvent) -> tuple[str, str] | None:
+        ev_host = (ev.host or "").strip().lower()
+        src_h = self.ip_to_host.get(ev.src_ip, "") if ev.src_ip else ""
+        dst_h = ""
+        et_low = ev.event_type.lower()
+        if ev.dst_ip and ev.dst_port in _LATERAL_PORTS:
+            dst_h = self.ip_to_host.get(ev.dst_ip, "")
+            if not src_h and ev_host and not self.is_sensor_host(ev_host) and (
+                (ev.event_type == "eCAR:FLOW:CONNECT" and str(ev.extra.get("direction", "")).upper() != "INBOUND")
+                or (ev.event_type == "Sysmon:3" and str(ev.extra.get("Initiated", "")).strip().lower() != "false")
+            ):
+                src_h = ev_host
+            if not dst_h and ev_host and not self.is_sensor_host(ev_host) and (
+                (ev.event_type == "eCAR:FLOW:CONNECT" and str(ev.extra.get("direction", "")).upper() == "INBOUND")
+                or (ev.event_type == "Sysmon:3" and str(ev.extra.get("Initiated", "")).strip().lower() == "false")
+            ):
+                dst_h = ev_host
+        elif ev.event_type == "WinSec:4624" and ev_host and not self.is_sensor_host(ev_host):
+            if not src_h:
+                ws = str(ev.extra.get("WorkstationName", "")).strip().lower().split(".", 1)[0]
+                if ws and ws != "-":
+                    src_h = ws
+            dst_h = ev_host
+        elif ev.event_type == "WinSec:4648" and ev_host and not self.is_sensor_host(ev_host):
+            target_h = self.ip_to_host.get(ev.dst_ip, "") if ev.dst_ip else ""
+            if not target_h:
+                raw_target = str(ev.extra.get("TargetServerName") or ev.domain or "").strip().lower()
+                if raw_target and raw_target not in {"-", "localhost", "127.0.0.1", "::1"}:
+                    target_h = self.ip_to_host.get(raw_target, raw_target.split(".", 1)[0])
+            if target_h and target_h != ev_host:
+                src_h, dst_h = ev_host, target_h
+            elif src_h and src_h != ev_host:
+                dst_h = ev_host
+        elif (
+            ev.src_ip
+            and ev_host
+            and not self.is_sensor_host(ev_host)
+            and (
+                "login" in et_low
+                or (
+                    ev.source_type == "syslog"
+                    and ev.action.lower() == "sshd"
+                    and (ev.extra.get("auth_outcome") == "accepted" or "accepted " in ev.summary.lower())
+                )
+            )
+        ):
+            dst_h = ev_host
+        else:
+            return None
+        if not src_h or not dst_h or src_h == dst_h:
+            return None
+        if self.is_sensor_host(src_h) or self.is_sensor_host(dst_h):
+            return None
+        return src_h, dst_h
+
+    def _build_lateral_pair_index(self) -> dict[tuple[str, str], list[float]]:
+        pair_records: dict[tuple[str, str], list[float]] = defaultdict(list)
+        for ev in self.events.values():
+            if ev.timestamp is None:
+                continue
+            pair = self._event_lateral_pair(ev)
+            if pair is not None:
+                key = (pair[0], pair[1]) if pair[0] < pair[1] else (pair[1], pair[0])
+                pair_records[key].append(ev.timestamp)
+        for stamps in pair_records.values():
+            stamps.sort()
+        self._lateral_pair_timestamps = dict(pair_records)
+        return self._lateral_pair_timestamps
 
     def host_cohesion_filter(
         self,
@@ -377,6 +450,7 @@ class ScenarioEntityGraph:
         window_before_s: float = 1800.0,
         window_after_s: float = 60.0,
         max_routine_pair_records: int = 8,
+        burst_rate_ratio: float = 3.0,
     ) -> tuple[list[str], set[str]]:
         host_events: dict[str, list[NormalizedEvent]] = defaultdict(list)
         for pid in pids:
@@ -424,38 +498,69 @@ class ScenarioEntityGraph:
 
         candidates = set(host_events)
 
-        def _lateral_pair(ev: NormalizedEvent) -> tuple[str, str] | None:
-            src_h = self.ip_to_host.get(ev.src_ip, "") if ev.src_ip else ""
-            if ev.dst_ip and ev.dst_port in _LATERAL_PORTS:
-                dst_h = self.ip_to_host.get(ev.dst_ip, "")
-            elif ev.src_ip and "login" in ev.event_type.lower() and not self.is_sensor_host(ev.host):
-                dst_h = ev.host
-            else:
-                return None
-            if not src_h or not dst_h or src_h == dst_h or src_h not in candidates or dst_h not in candidates:
-                return None
-            return src_h, dst_h
-
         for pid in pids:
             ev = self.events.get(pid)
-            pair = _lateral_pair(ev) if ev is not None else None
-            if pair:
+            pair = self._event_lateral_pair(ev) if ev is not None else None
+            if pair and pair[0] in candidates and pair[1] in candidates:
                 link_pairs.add(pair)
                 link_pairs.add((pair[1], pair[0]))
 
-        pair_records: dict[tuple[str, str], list[float]] = defaultdict(list)
-        for ev in self.events.values():
-            pair = _lateral_pair(ev)
-            if pair and ev.timestamp is not None:
-                pair_records[(min(pair), max(pair))].append(ev.timestamp)
-        for (ha, hb), stamps in pair_records.items():
-            if len(stamps) > max_routine_pair_records:
-                continue
-            for ts in stamps:
-                if any(windows.get(h) and windows[h][0] <= ts <= windows[h][1] for h in (ha, hb)):
+        pair_index = (
+            self._lateral_pair_timestamps
+            if self._lateral_pair_timestamps is not None
+            else self._build_lateral_pair_index()
+        )
+        if self.scenario_min_ts is not None and self.scenario_max_ts is not None:
+            scenario_span = max(0.0, self.scenario_max_ts - self.scenario_min_ts)
+        else:
+            all_ts = [ev.timestamp for ev in self.events.values() if ev.timestamp is not None]
+            scenario_span = max(0.0, max(all_ts) - min(all_ts)) if len(all_ts) >= 2 else 0.0
+
+        cand_list = sorted(candidates)
+        for idx_a in range(len(cand_list)):
+            ha = cand_list[idx_a]
+            for idx_b in range(idx_a + 1, len(cand_list)):
+                hb = cand_list[idx_b]
+                if (ha, hb) in link_pairs:
+                    continue
+                stamps = pair_index.get((ha, hb))
+                if not stamps:
+                    continue
+                intervals = [windows[h] for h in (ha, hb) if h in windows]
+                if not intervals:
+                    continue
+                intervals.sort()
+                merged: list[tuple[float, float]] = []
+                for lo, hi in intervals:
+                    if not merged or lo > merged[-1][1]:
+                        merged.append((lo, hi))
+                    else:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+                win_cnt = sum(
+                    bisect.bisect_right(stamps, hi) - bisect.bisect_left(stamps, lo)
+                    for lo, hi in merged
+                )
+                if win_cnt == 0:
+                    continue
+                total_cnt = len(stamps)
+                if total_cnt <= max_routine_pair_records:
                     link_pairs.add((ha, hb))
                     link_pairs.add((hb, ha))
-                    break
+                    continue
+                win_span = sum(max(0.0, hi - lo) for lo, hi in merged)
+                total_span = max(scenario_span, stamps[-1] - stamps[0])
+                bg_span = max(0.0, total_span - win_span)
+                bg_cnt = max(0, total_cnt - win_cnt)
+                if win_cnt >= 2 and bg_span >= 600.0:
+                    if bg_cnt == 0:
+                        link_pairs.add((ha, hb))
+                        link_pairs.add((hb, ha))
+                    else:
+                        win_rate = win_cnt / max(win_span, 60.0)
+                        bg_rate = bg_cnt / bg_span
+                        if win_rate >= burst_rate_ratio * bg_rate:
+                            link_pairs.add((ha, hb))
+                            link_pairs.add((hb, ha))
 
         changed = True
         while changed:
@@ -513,6 +618,11 @@ class ScenarioEntityGraph:
         for ev in iter_normalized_events(index_path, data_dir):
             graph.total_events += 1
             graph.source_counts[ev.source_type] += 1
+            if ev.timestamp is not None:
+                if graph.scenario_min_ts is None or ev.timestamp < graph.scenario_min_ts:
+                    graph.scenario_min_ts = ev.timestamp
+                if graph.scenario_max_ts is None or ev.timestamp > graph.scenario_max_ts:
+                    graph.scenario_max_ts = ev.timestamp
             if ev.host:
                 if ev.source_type.startswith("zeek_"):
                     zeek_hosts.add(ev.host.lower())
@@ -674,6 +784,7 @@ class ScenarioEntityGraph:
         graph._wire_process_tree()
         graph._mark_process_signals()
         graph._build_clusters()
+        graph._build_lateral_pair_index()
         return graph
 
     def _refine_kerberoast_hits(

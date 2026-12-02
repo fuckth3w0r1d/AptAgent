@@ -30,6 +30,8 @@ _EXPECTED_JSON_KEYS = frozenset(
         "tactics",
         "draft_tactics",
         "objections",
+        "confirmed_physical_ids",
+        "ta_physical_ids",
     }
 )
 _UNSUPPORTED_MODEL_RE = re.compile(
@@ -574,6 +576,10 @@ def _scan_balanced_json_dicts(text: str) -> list[dict[str, Any]]:
     return found
 
 
+def _has_expected_json_key(obj: dict[str, Any]) -> bool:
+    return any(k in obj for k in _EXPECTED_JSON_KEYS)
+
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
     if not text:
         return None
@@ -581,28 +587,25 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     if not stripped:
         return None
     direct = _try_parse_json_dict(stripped)
-    if direct is not None:
+    if direct is not None and _has_expected_json_key(direct):
         return direct
 
     for match in _JSON_BLOCK_RE.finditer(stripped):
         parsed = _try_parse_json_dict(match.group(1))
-        if parsed is not None:
+        if parsed is not None and _has_expected_json_key(parsed):
             return parsed
 
-    fallback_dict: dict[str, Any] | None = None
     for candidate_text in (stripped, _TRAILING_COMMA_RE.sub(r"\1", stripped)):
         dicts = _scan_balanced_json_dicts(candidate_text)
         if dicts:
             for obj in reversed(dicts):
-                if any(k in obj for k in _EXPECTED_JSON_KEYS):
+                if _has_expected_json_key(obj):
                     return obj
-            if fallback_dict is None:
-                fallback_dict = dicts[-1]
-    if fallback_dict is not None:
-        return fallback_dict
 
     start = stripped.find("{")
     end = stripped.rfind("}")
     if start != -1 and end > start:
-        return _try_parse_json_dict(stripped[start : end + 1])
+        sliced = _try_parse_json_dict(stripped[start : end + 1])
+        if sliced is not None and _has_expected_json_key(sliced):
+            return sliced
     return None
