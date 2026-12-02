@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import math
+import re
 from collections import defaultdict
 from typing import Any
 
 from submission_agent.novelty.templates import ip_class
 from submission_agent.schema import CandidateHit, NormalizedEvent
 from submission_agent.validation import TACTIC_RE
+
+_TA_ALIAS_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
 
 HIGH_PRIOR_TACTICS = frozenset({"TA0002", "TA0005"})
 VALID_ATTACK_V19_TACTICS = frozenset(
@@ -199,28 +203,36 @@ def select_diverse_evidence(
     fallback_pool: list[str] | None = None,
     limit: int = 3,
 ) -> list[str]:
-    deduped: list[str] = []
+    primary: list[str] = []
     seen: set[str] = set()
     for pid in ranked_ids:
         if pid and pid not in seen and pid in events_by_id:
             seen.add(pid)
-            deduped.append(pid)
+            primary.append(pid)
 
-    if fallback_pool and len(deduped) < limit:
+    extras: list[str] = []
+    if fallback_pool and len(primary) < limit:
         for pid in fallback_pool:
             if pid and pid not in seen and pid in events_by_id:
                 seen.add(pid)
-                deduped.append(pid)
-                if len(deduped) >= limit * 2:
+                extras.append(pid)
+                if len(primary) + len(extras) >= limit * 2:
                     break
 
-    if len(deduped) <= 1:
-        return deduped[:limit]
+    if not primary:
+        primary = extras
+        extras = []
 
-    selected: list[str] = [deduped[0]]
-    used_steps = {_step_bucket(events_by_id[deduped[0]])}
-    used_sources = {events_by_id[deduped[0]].source_type}
-    remaining = deduped[1:]
+    if len(primary) <= limit:
+        selected = list(primary)
+        used_steps = {_step_bucket(events_by_id[pid]) for pid in selected}
+        used_sources = {events_by_id[pid].source_type for pid in selected}
+        remaining = list(extras)
+    else:
+        selected = [primary[0]]
+        used_steps = {_step_bucket(events_by_id[primary[0]])}
+        used_sources = {events_by_id[primary[0]].source_type}
+        remaining = primary[1:]
 
     while len(selected) < limit and remaining:
         best_idx = 0
@@ -243,6 +255,111 @@ def select_diverse_evidence(
         used_sources.add(events_by_id[chosen].source_type)
 
     return selected
+
+
+def _resolve_alias_token(
+    tok: Any,
+    alias_to_pid: dict[str, str],
+    confirmed_set: set[str],
+) -> str:
+    s = str(tok or "").strip()
+    if not s:
+        return ""
+    pid = alias_to_pid.get(s) or alias_to_pid.get(s.upper())
+    if not pid:
+        m = _TA_ALIAS_RE.fullmatch(s)
+        if m:
+            pid = alias_to_pid.get(f"E{int(m.group(1))}")
+    if not pid and s in confirmed_set:
+        pid = s
+    if pid and pid in confirmed_set:
+        return pid
+    return ""
+
+
+def _parse_raw_tactics_entries(
+    raw_tactics: Any,
+    *,
+    alias_to_pid: dict[str, str],
+    confirmed_set: set[str],
+) -> dict[str, tuple[float, list[str]]]:
+    merged: dict[str, tuple[float, list[str]]] = {}
+
+    def _merge(ta: str, conf: float, cands: list[str]) -> None:
+        if ta in merged:
+            prev_conf, prev_cands = merged[ta]
+            combined = list(prev_cands)
+            seen = set(combined)
+            for pid in cands:
+                if pid not in seen:
+                    seen.add(pid)
+                    combined.append(pid)
+            merged[ta] = (max(prev_conf, conf), combined)
+        else:
+            merged[ta] = (conf, list(cands))
+
+    if isinstance(raw_tactics, list):
+        for item in raw_tactics:
+            if not isinstance(item, dict):
+                continue
+            ta = str(item.get("ta") or item.get("tactic") or "").strip().upper()
+            if not TACTIC_RE.fullmatch(ta) or ta not in VALID_ATTACK_V19_TACTICS:
+                continue
+            try:
+                conf = float(item.get("confidence", 0.8))
+            except (TypeError, ValueError):
+                conf = 0.8
+            raw_aliases = item.get("evidence_aliases") or item.get("evidence_ids") or []
+            if isinstance(raw_aliases, str):
+                raw_aliases = [raw_aliases]
+            cands: list[str] = []
+            if isinstance(raw_aliases, list):
+                for tok in raw_aliases:
+                    pid = _resolve_alias_token(tok, alias_to_pid, confirmed_set)
+                    if pid and pid not in cands:
+                        cands.append(pid)
+            _merge(ta, conf, cands)
+    elif isinstance(raw_tactics, dict):
+        for raw_ta, raw_aliases in raw_tactics.items():
+            ta = str(raw_ta).strip().upper()
+            if not TACTIC_RE.fullmatch(ta) or ta not in VALID_ATTACK_V19_TACTICS:
+                continue
+            items = raw_aliases if isinstance(raw_aliases, list) else [raw_aliases]
+            cands = []
+            for tok in items:
+                pid = _resolve_alias_token(tok, alias_to_pid, confirmed_set)
+                if pid and pid not in cands:
+                    cands.append(pid)
+            _merge(ta, 0.85, cands)
+    return merged
+
+
+def _fallback_tactics(
+    *,
+    rule_tactics: dict[str, list[str]],
+    semantic_pool: dict[str, list[str]],
+    non_term_confirmed: list[str],
+    events_by_id: dict[str, NormalizedEvent],
+    ta_evidence_limit: int,
+) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for ta, pids in rule_tactics.items():
+        picked = select_diverse_evidence(
+            pids,
+            events_by_id=events_by_id,
+            fallback_pool=semantic_pool.get(ta) or non_term_confirmed,
+            limit=ta_evidence_limit,
+        )
+        if picked:
+            out[ta] = picked
+    if not out and semantic_pool.get("TA0002"):
+        out["TA0002"] = select_diverse_evidence(
+            semantic_pool["TA0002"],
+            events_by_id=events_by_id,
+            fallback_pool=non_term_confirmed,
+            limit=ta_evidence_limit,
+        )
+    return out
 
 
 def calibrate_llm_tactics(
@@ -273,43 +390,11 @@ def calibrate_llm_tactics(
         events_by_id=events_by_id,
         rule_hits_by_id=rule_hits_by_id,
     )
-
-    parsed_entries: list[tuple[str, float, list[str]]] = []
-    if isinstance(raw_tactics, list):
-        for item in raw_tactics:
-            if not isinstance(item, dict):
-                continue
-            ta = str(item.get("ta") or item.get("tactic") or "").strip().upper()
-            if not TACTIC_RE.fullmatch(ta) or ta not in VALID_ATTACK_V19_TACTICS:
-                continue
-            try:
-                conf = float(item.get("confidence", 0.8))
-            except (TypeError, ValueError):
-                conf = 0.8
-            raw_aliases = item.get("evidence_aliases") or item.get("evidence_ids") or []
-            if isinstance(raw_aliases, str):
-                raw_aliases = [raw_aliases]
-            cands: list[str] = []
-            if isinstance(raw_aliases, list):
-                for tok in raw_aliases:
-                    s = str(tok).strip()
-                    pid = alias_to_pid.get(s) or alias_to_pid.get(s.upper()) or (s if s in confirmed_set else "")
-                    if pid and pid in confirmed_set and pid not in cands:
-                        cands.append(pid)
-            parsed_entries.append((ta, conf, cands))
-    elif isinstance(raw_tactics, dict):
-        for raw_ta, raw_aliases in raw_tactics.items():
-            ta = str(raw_ta).strip().upper()
-            if not TACTIC_RE.fullmatch(ta) or ta not in VALID_ATTACK_V19_TACTICS:
-                continue
-            items = raw_aliases if isinstance(raw_aliases, list) else [raw_aliases]
-            cands = []
-            for tok in items:
-                s = str(tok).strip()
-                pid = alias_to_pid.get(s) or alias_to_pid.get(s.upper()) or (s if s in confirmed_set else "")
-                if pid and pid in confirmed_set and pid not in cands:
-                    cands.append(pid)
-            parsed_entries.append((ta, 0.85, cands))
+    parsed_map = _parse_raw_tactics_entries(
+        raw_tactics,
+        alias_to_pid=alias_to_pid,
+        confirmed_set=confirmed_set,
+    )
 
     non_term_confirmed = [
         pid
@@ -318,7 +403,7 @@ def calibrate_llm_tactics(
     ] or confirmed_ids
 
     out: dict[str, list[str]] = {}
-    for ta, conf, llm_cands in parsed_entries:
+    for ta, (conf, llm_cands) in parsed_map.items():
         has_rule_support = ta in rule_tactics
         has_sem_support = bool(semantic_pool.get(ta))
         if ta in HIGH_PRIOR_TACTICS or has_rule_support:
@@ -335,10 +420,8 @@ def calibrate_llm_tactics(
                 merged_cands.append(rpid)
         sem_cands = semantic_pool.get(ta, [])
         if not merged_cands:
-            if sem_cands:
-                merged_cands = list(sem_cands[: ta_evidence_limit * 2])
-            elif ta in HIGH_PRIOR_TACTICS:
-                merged_cands = list(non_term_confirmed[: ta_evidence_limit * 2])
+            if ta in HIGH_PRIOR_TACTICS:
+                merged_cands = list(sem_cands[: ta_evidence_limit * 2]) or list(non_term_confirmed[: ta_evidence_limit * 2])
             else:
                 continue
         fallback = list(sem_cands)
@@ -354,21 +437,137 @@ def calibrate_llm_tactics(
             out[ta] = picked
 
     if not out:
-        for ta, pids in rule_tactics.items():
-            picked = select_diverse_evidence(
-                pids,
-                events_by_id=events_by_id,
-                fallback_pool=semantic_pool.get(ta) or non_term_confirmed,
-                limit=ta_evidence_limit,
-            )
-            if picked:
-                out[ta] = picked
-    if not out and semantic_pool.get("TA0002"):
-        out["TA0002"] = select_diverse_evidence(
-            semantic_pool["TA0002"],
+        out = _fallback_tactics(
+            rule_tactics=rule_tactics,
+            semantic_pool=semantic_pool,
+            non_term_confirmed=non_term_confirmed,
             events_by_id=events_by_id,
-            fallback_pool=non_term_confirmed,
+            ta_evidence_limit=ta_evidence_limit,
+        )
+    return out
+
+
+def aggregate_voted_tactics(
+    sample_outputs: list[Any],
+    *,
+    alias_to_pid: dict[str, str],
+    confirmed_ids: list[str],
+    events_by_id: dict[str, NormalizedEvent],
+    rule_hits_by_id: dict[str, list[CandidateHit]],
+    ta_evidence_limit: int = 3,
+    min_high_prior_conf: float = 0.60,
+    min_general_conf: float = 0.72,
+    min_unanchored_conf: float = 0.78,
+) -> dict[str, list[str]]:
+    confirmed_set = set(confirmed_ids)
+    if not confirmed_set:
+        return {}
+    if not sample_outputs:
+        return build_deterministic_tactics(
+            confirmed_ids,
+            events_by_id=events_by_id,
+            rule_hits_by_id=rule_hits_by_id,
+            ta_evidence_limit=ta_evidence_limit,
+        )
+    if len(sample_outputs) == 1:
+        return calibrate_llm_tactics(
+            sample_outputs[0],
+            alias_to_pid=alias_to_pid,
+            confirmed_ids=confirmed_ids,
+            events_by_id=events_by_id,
+            rule_hits_by_id=rule_hits_by_id,
+            ta_evidence_limit=ta_evidence_limit,
+            min_high_prior_conf=min_high_prior_conf,
+            min_general_conf=min_general_conf,
+            min_unanchored_conf=min_unanchored_conf,
+        )
+
+    rule_tactics: dict[str, list[str]] = defaultdict(list)
+    for pid in confirmed_ids:
+        for hit in rule_hits_by_id.get(pid, ()):
+            for ta in hit.tactics:
+                if ta in VALID_ATTACK_V19_TACTICS and pid not in rule_tactics[ta]:
+                    rule_tactics[ta].append(pid)
+
+    semantic_pool = build_semantic_ta_pool(
+        confirmed_ids,
+        events_by_id=events_by_id,
+        rule_hits_by_id=rule_hits_by_id,
+    )
+    non_term_confirmed = [
+        pid
+        for pid in confirmed_ids
+        if pid in events_by_id and events_by_id[pid].event_type not in _TERM_EVENT_TYPES
+    ] or confirmed_ids
+
+    n_samples = len(sample_outputs)
+    ta_votes: dict[str, int] = defaultdict(int)
+    borda_scores: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    pid_mentions: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+
+    for raw in sample_outputs:
+        parsed_map = _parse_raw_tactics_entries(
+            raw,
+            alias_to_pid=alias_to_pid,
+            confirmed_set=confirmed_set,
+        )
+        for ta, (conf, llm_cands) in parsed_map.items():
+            has_rule_support = ta in rule_tactics
+            if ta not in HIGH_PRIOR_TACTICS and not llm_cands and not has_rule_support:
+                continue
+            if conf < min_high_prior_conf and not has_rule_support:
+                continue
+            ta_votes[ta] += 1
+            for rank, pid in enumerate(llm_cands):
+                weight = 3.0 if rank == 0 else (2.0 if rank == 1 else (1.0 if rank == 2 else 0.5))
+                borda_scores[ta][pid] += weight
+                pid_mentions[ta][pid] += 1
+
+    rule_vote_thresh = 1 if n_samples == 2 else max(2, math.ceil(n_samples * 0.4))
+    general_vote_thresh = 2 if n_samples == 2 else math.ceil(n_samples * 0.6)
+
+    out: dict[str, list[str]] = {}
+    for ta, votes in sorted(ta_votes.items(), key=lambda item: (-item[1], item[0])):
+        has_rule_support = ta in rule_tactics
+        required = rule_vote_thresh if has_rule_support else general_vote_thresh
+        if votes < required:
+            continue
+        rule_set = set(rule_tactics.get(ta, ()))
+        scores_map = borda_scores[ta]
+        mentions_map = pid_mentions[ta]
+        ranked_llm = sorted(
+            scores_map.keys(),
+            key=lambda pid: (-scores_map[pid], -mentions_map[pid], 0 if pid in rule_set else 1, pid),
+        )
+        merged_cands = list(ranked_llm)
+        for rpid in rule_tactics.get(ta, ()):
+            if rpid not in merged_cands:
+                merged_cands.append(rpid)
+        sem_cands = semantic_pool.get(ta, [])
+        if not merged_cands:
+            if ta in HIGH_PRIOR_TACTICS:
+                merged_cands = list(sem_cands[: ta_evidence_limit * 2]) or list(non_term_confirmed[: ta_evidence_limit * 2])
+            else:
+                continue
+        fallback = list(sem_cands)
+        if ta in HIGH_PRIOR_TACTICS:
+            fallback.extend(non_term_confirmed)
+        picked = select_diverse_evidence(
+            merged_cands,
+            events_by_id=events_by_id,
+            fallback_pool=fallback,
             limit=ta_evidence_limit,
+        )
+        if picked:
+            out[ta] = picked
+
+    if not out:
+        out = _fallback_tactics(
+            rule_tactics=rule_tactics,
+            semantic_pool=semantic_pool,
+            non_term_confirmed=non_term_confirmed,
+            events_by_id=events_by_id,
+            ta_evidence_limit=ta_evidence_limit,
         )
     return out
 

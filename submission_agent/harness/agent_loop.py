@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import math
+import threading
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,14 +14,17 @@ from submission_agent.harness.forensic_tools import ForensicToolbox
 from submission_agent.llm.catalog import select_available_model
 from submission_agent.llm.client import CallOutcome, LLMResponse
 from submission_agent.llm.cluster_prompts import (
-    build_arbiter_messages,
+    build_initial_vote_messages,
     build_investigator_initial_messages,
     build_ta_specialist_messages,
     build_verifier_messages,
 )
 from submission_agent.pipeline.base import ScenarioRunContext
 from submission_agent.pipeline.id_selection import cap_physical_ids
-from submission_agent.pipeline.ta_calibrator import calibrate_llm_tactics
+from submission_agent.pipeline.ta_calibrator import (
+    aggregate_voted_tactics,
+    calibrate_llm_tactics,
+)
 from submission_agent.schema import ScenarioPrediction
 from submission_agent.utils.logging_utils import get_logger
 
@@ -28,13 +35,6 @@ _JSON_REPAIR_PROMPT = (
     "Return ONLY a single valid JSON object matching the required schema, "
     "with no markdown fences, commentary, or trailing commas."
 )
-_BENIGN_RECHECK_PROMPT = (
-    "Double-check carefully: at least one candidate cluster has strong behavioral rule hits "
-    "corroborated by novel-binary, multi-source, or cross-host telemetry. "
-    "Either inspect the suspicious cluster(s) with tools or provide concrete evidence why they are benign enterprise administration/development noise, "
-    "then return ONLY a valid JSON object."
-)
-_VERIFIER_ALLOWED_TOOLS = frozenset({"search_indicator", "search_host_timeline", "inspect_cluster"})
 
 
 @dataclass(slots=True)
@@ -46,9 +46,19 @@ class InvestigationProposal:
     attack_summary: str = ""
     confidence: float = 0.8
     draft_tactics: list[dict[str, Any]] = field(default_factory=list)
-    used_high_effort: bool = False
     tool_turns: int = 0
-    was_triaged: bool = False
+
+
+@dataclass(slots=True)
+class InitialVoteOutcome:
+    status: str
+    attack_votes: int = 0
+    benign_votes: int = 0
+    total_valid: int = 0
+    consensus_clusters: list[EntityCluster] = field(default_factory=list)
+    lead_cluster_ids: list[str] = field(default_factory=list)
+    summary: str = ""
+    confidence: float = 0.8
 
 
 class HarnessRunner:
@@ -74,8 +84,8 @@ class HarnessRunner:
         self.max_events = max_events
         self.min_time_for_llm = min_time_for_llm
         self.scenario_deadline = scenario_deadline
+        self._state_lock = threading.Lock()
         self.llm_calls = 0
-        self.high_calls_used = 0
         self.spent_cny = 0.0
         self.rem_budget = max(0.0, float(ctx.scenario_budget_cny))
         self.basket = EvidenceBasket(graph)
@@ -88,36 +98,50 @@ class HarnessRunner:
             return rem_global
         return max(0.0, min(rem_global, self.scenario_deadline - time.monotonic()))
 
-    def _can_use_high_effort(self, *, min_scenario_seconds: float = 180.0, max_high_per_scenario: int = 2) -> bool:
-        if self.tier != 1:
-            return False
-        if self.high_calls_used >= max_high_per_scenario:
-            return False
-        if self.rem_budget < 0.06:
-            return False
-        if self.ctx.budget.remaining_seconds < max(self.min_time_for_llm + 45.0, min_scenario_seconds):
-            return False
-        return self._remaining_scenario_seconds() >= min_scenario_seconds
+    def _current_rem_budget(self) -> float:
+        with self._state_lock:
+            return self.rem_budget
+
+    def _record_outcome_cost(self, outcome: CallOutcome) -> None:
+        charged = outcome.charged_cny
+        if charged <= 0.0 and outcome.response is not None:
+            charged = outcome.response.cost_cny
+        with self._state_lock:
+            if outcome.response is not None:
+                self.llm_calls += 1
+            if charged > 0.0:
+                self.spent_cny += charged
+                self.rem_budget = max(0.0, self.rem_budget - charged)
 
     def _call_role(
         self,
         *,
         role_name: str,
         messages: list[dict[str, str]],
-        escalate: bool = False,
-        effort_override: str | None = None,
+        effort_override: str | None = "low",
+        temperature_override: float | None = None,
+        max_tokens_override: int | None = None,
+        call_timeout_seconds: float | None = None,
+        stage_deadline: float | None = None,
+        max_attempts: int = 4,
     ) -> CallOutcome:
         client = self.ctx.llm_client
         if client is None:
             return CallOutcome(response=None, error="no_client")
         role = self.ctx.config.resolve_llm_role(role_name)
-        preferred = list(role.models if escalate else (role.routine_models or role.models))
+        preferred = list(role.models)
         tried: set[str] = set()
         downgraded_models: set[str] = set()
         cur_effort = effort_override
+        max_tokens = max_tokens_override if max_tokens_override is not None else role.max_tokens
+        temperature = temperature_override if temperature_override is not None else role.temperature
 
-        for _ in range(4):
+        for _ in range(max(1, int(max_attempts))):
             call_wait = self._remaining_scenario_seconds()
+            if stage_deadline is not None:
+                call_wait = min(call_wait, max(0.0, stage_deadline - time.monotonic()))
+            if call_timeout_seconds is not None:
+                call_wait = min(call_wait, call_timeout_seconds)
             if call_wait <= 8.0:
                 return CallOutcome(response=None, error="deadline_reached")
             available = [
@@ -138,17 +162,13 @@ class HarnessRunner:
                 model=model,
                 messages=messages,
                 reasoning_effort=effort,
-                max_tokens=role.max_tokens,
-                temperature=role.temperature,
-                scenario_budget_remaining_cny=self.rem_budget,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                scenario_budget_remaining_cny=self._current_rem_budget(),
                 max_wait_seconds=call_wait,
             )
+            self._record_outcome_cost(outcome)
             if outcome.response is not None:
-                self.llm_calls += 1
-                if outcome.response.reasoning_effort in {"high", "max"}:
-                    self.high_calls_used += 1
-                self.spent_cny += outcome.response.cost_cny
-                self.rem_budget = max(0.0, self.rem_budget - outcome.response.cost_cny)
                 return outcome
             if outcome.timed_out and effort in {"high", "max"} and model_low not in downgraded_models:
                 downgraded_models.add(model_low)
@@ -164,14 +184,22 @@ class HarnessRunner:
         *,
         role_name: str,
         messages: list[dict[str, str]],
-        escalate: bool = False,
-        effort_override: str | None = None,
+        effort_override: str | None = "low",
+        temperature_override: float | None = None,
+        max_tokens_override: int | None = None,
+        call_timeout_seconds: float | None = None,
+        stage_deadline: float | None = None,
+        max_attempts: int = 4,
     ) -> tuple[LLMResponse | None, dict[str, Any] | None]:
         outcome = self._call_role(
             role_name=role_name,
             messages=messages,
-            escalate=escalate,
             effort_override=effort_override,
+            temperature_override=temperature_override,
+            max_tokens_override=max_tokens_override,
+            call_timeout_seconds=call_timeout_seconds,
+            stage_deadline=stage_deadline,
+            max_attempts=max_attempts,
         )
         resp = outcome.response
         if resp is None:
@@ -179,7 +207,10 @@ class HarnessRunner:
         if isinstance(resp.raw_json, dict) and resp.raw_json:
             return resp, resp.raw_json
 
-        if self.rem_budget < 0.006 or self._remaining_scenario_seconds() < 20.0:
+        rem_s = self._remaining_scenario_seconds()
+        if stage_deadline is not None:
+            rem_s = min(rem_s, max(0.0, stage_deadline - time.monotonic()))
+        if self._current_rem_budget() < 0.006 or rem_s < 20.0:
             return resp, None
 
         repair_msgs = [
@@ -190,8 +221,11 @@ class HarnessRunner:
         retry = self._call_role(
             role_name=role_name,
             messages=repair_msgs,
-            escalate=False,
             effort_override="low",
+            max_tokens_override=max_tokens_override,
+            call_timeout_seconds=call_timeout_seconds,
+            stage_deadline=stage_deadline,
+            max_attempts=min(2, max_attempts),
         )
         if retry.response is None:
             return resp, None
@@ -199,8 +233,149 @@ class HarnessRunner:
             return retry.response, retry.response.raw_json
         return retry.response, None
 
+    def _run_parallel_json_calls(
+        self,
+        *,
+        role_name: str,
+        message_batches: list[list[dict[str, str]]],
+        effort_override: str = "low",
+        temperature_override: float | None = None,
+        max_tokens_override: int | None = None,
+        call_timeout_seconds: float | None = None,
+        stage_timeout_seconds: float | None = None,
+        max_attempts: int = 2,
+    ) -> list[tuple[LLMResponse | None, dict[str, Any] | None]]:
+        if not message_batches:
+            return []
+        stage_deadline = (
+            time.monotonic() + stage_timeout_seconds
+            if stage_timeout_seconds is not None
+            else None
+        )
+        if len(message_batches) == 1:
+            return [
+                self._call_json_role(
+                    role_name=role_name,
+                    messages=message_batches[0],
+                    effort_override=effort_override,
+                    temperature_override=temperature_override,
+                    max_tokens_override=max_tokens_override,
+                    call_timeout_seconds=call_timeout_seconds,
+                    stage_deadline=stage_deadline,
+                    max_attempts=max_attempts,
+                )
+            ]
+        with ThreadPoolExecutor(max_workers=len(message_batches)) as pool:
+            futures = [
+                pool.submit(
+                    self._call_json_role,
+                    role_name=role_name,
+                    messages=msgs,
+                    effort_override=effort_override,
+                    temperature_override=temperature_override,
+                    max_tokens_override=max_tokens_override,
+                    call_timeout_seconds=call_timeout_seconds,
+                    stage_deadline=stage_deadline,
+                    max_attempts=max_attempts,
+                )
+                for msgs in message_batches
+            ]
+            out: list[tuple[LLMResponse | None, dict[str, Any] | None]] = []
+            for fut in futures:
+                try:
+                    out.append(fut.result())
+                except Exception:
+                    out.append((None, None))
+            return out
+
     def run(self) -> tuple[ScenarioPrediction | None, int, float]:
-        proposal = self._run_investigation_loop()
+        total_events_in_clusters = sum(len(c.event_ids) for c in self.graph.clusters)
+        is_compact = len(self.graph.clusters) <= 4 and total_events_in_clusters <= self.max_events
+        initial_clusters = (
+            list(self.graph.clusters)
+            if is_compact
+            else self.graph.select_stratified_clusters(max_clusters=self.max_clusters)
+        )
+        self.strong_signal_clusters = [
+            c
+            for c in initial_clusters[:10]
+            if c.max_rule_score >= 0.90 and (c.has_novel_image or len(c.modalities) >= 2 or len(c.hosts) >= 2)
+        ]
+        hint_ids = [str(lk[k]) for lk in self.graph.cross_cluster_links[:10] for k in ("src", "dst")]
+        self.basket.register_visible_clusters([c.cluster_id for c in initial_clusters] + hint_ids, is_initial=True)
+
+        vote = self._run_initial_vote(initial_clusters=initial_clusters, is_compact=is_compact)
+        logger.info(
+            "[%s] InitialVote status=%s attack=%d/%d consensus=%s leads=%s",
+            self.graph.scenario_name,
+            vote.status,
+            vote.attack_votes,
+            vote.total_valid,
+            [c.cluster_id for c in vote.consensus_clusters],
+            vote.lead_cluster_ids[:6],
+        )
+
+        if vote.status == "benign":
+            return (
+                ScenarioPrediction(
+                    ta_physical_ids={},
+                    physical_id_set=[],
+                    metadata={
+                        "mode": "harness_vote_benign",
+                        "tier": self.tier,
+                        "initial_vote": f"{vote.attack_votes}/{vote.total_valid}",
+                        "confidence": vote.confidence,
+                    },
+                ),
+                self.llm_calls,
+                self.spent_cny,
+            )
+
+        vote_guidance = ""
+        initial_best_attack: InvestigationProposal | None = None
+        require_tool_before_benign = False
+
+        if vote.status == "attack":
+            consensus_ids = [c.cluster_id for c in vote.consensus_clusters]
+            lead_note = (
+                f" Secondary low-vote/suspect leads to inspect with tools: {vote.lead_cluster_ids[:8]}."
+                if vote.lead_cluster_ids
+                else ""
+            )
+            vote_guidance = (
+                f"Initial multi-sample vote ({vote.attack_votes}/{vote.total_valid} samples detected an attack): "
+                f"initial candidate clusters={consensus_ids}.{lead_note} "
+                f"Hypothesis summary: {vote.summary or '-'} "
+                "Treat these initial candidates as unverified hypotheses: use forensic tools to verify each candidate, "
+                "DROP any cluster that turns out to be routine enterprise admin/dev noise or on an unrelated host, "
+                "and uncover any missing attack stages on truly compromised hosts."
+            )
+            if vote.consensus_clusters:
+                initial_best_attack = InvestigationProposal(
+                    verdict="attack",
+                    confirmed_clusters=list(vote.consensus_clusters),
+                    attack_summary=vote.summary,
+                    confidence=vote.confidence,
+                )
+            require_tool_before_benign = vote.attack_votes >= 2
+        elif vote.status == "benign_strong_check":
+            strong_ids = [c.cluster_id for c in self.strong_signal_clusters[:5]]
+            extra_leads = [cid for cid in vote.lead_cluster_ids if cid not in strong_ids][:4]
+            vote_guidance = (
+                f"Initial rapid vote did not reach the attack threshold ({vote.attack_votes}/{vote.total_valid} attack votes), "
+                f"but the following candidate cluster(s) carry strong corroborated behavioral rule signals: {strong_ids}"
+                + (f" (additional leads: {extra_leads})" if extra_leads else "")
+                + ". Inspect at least the highest-ranked strong-signal cluster with tools before deciding objectively whether this is a genuine attack or benign noise."
+            )
+            require_tool_before_benign = True
+
+        proposal = self._run_investigation_loop(
+            initial_clusters=initial_clusters,
+            is_compact=is_compact,
+            vote_guidance=vote_guidance,
+            initial_best_attack=initial_best_attack,
+            require_tool_before_benign=require_tool_before_benign,
+        )
         if proposal is None:
             return None, self.llm_calls, self.spent_cny
 
@@ -216,8 +391,8 @@ class HarnessRunner:
         )
 
         if proposal.verdict == "benign":
-            audited = self._audit_benign_verdict(proposal)
-            if audited is None:
+            fallback_clusters = list(vote.consensus_clusters)
+            if vote.status != "attack" or not fallback_clusters:
                 return (
                     ScenarioPrediction(
                         ta_physical_ids={},
@@ -225,6 +400,7 @@ class HarnessRunner:
                         metadata={
                             "mode": "harness_benign",
                             "tier": self.tier,
+                            "initial_vote": f"{vote.attack_votes}/{vote.total_valid}",
                             "tool_turns": proposal.tool_turns,
                             "confidence": proposal.confidence,
                         },
@@ -232,13 +408,25 @@ class HarnessRunner:
                     self.llm_calls,
                     self.spent_cny,
                 )
-            proposal = audited
-            final_clusters = audited.confirmed_clusters
-            final_extra: list[str] = []
-            final_excluded = audited.excluded_pids
-            verifier_meta: dict[str, Any] = {"verifier": "benign_overturned"}
+            dispute_proposal = InvestigationProposal(
+                verdict="attack",
+                confirmed_clusters=fallback_clusters,
+                attack_summary=(
+                    f"Initial multi-sample vote ({vote.attack_votes}/{vote.total_valid} attack) flagged these clusters, "
+                    f"while the single tool investigator leaned benign ({proposal.attack_summary[:400] or '-'}). "
+                    "Review the concrete telemetry independently and decide objectively whether this is a genuine attack or benign."
+                ),
+                confidence=vote.confidence,
+                tool_turns=proposal.tool_turns,
+            )
+            final_clusters, final_extra, final_excluded, verifier_meta = self._run_verifier_vote(
+                dispute_proposal,
+                force_vote=True,
+            )
+            verifier_meta = {**verifier_meta, "loop1_benign_disputed": True}
+            proposal = dispute_proposal
         else:
-            final_clusters, final_extra, final_excluded, verifier_meta = self._run_adversarial_verifier(proposal)
+            final_clusters, final_extra, final_excluded, verifier_meta = self._run_verifier_vote(proposal)
         logger.info(
             "[%s] Loop2 clusters=%s extra=%d excl=%d meta=%s",
             self.graph.scenario_name,
@@ -255,6 +443,7 @@ class HarnessRunner:
                     metadata={
                         "mode": "harness_verifier_benign",
                         "tier": self.tier,
+                        "initial_vote": f"{vote.attack_votes}/{vote.total_valid}",
                         "tool_turns": proposal.tool_turns,
                         **verifier_meta,
                     },
@@ -309,7 +498,6 @@ class HarnessRunner:
             )
 
         ta_map, ta_meta = self._run_ta_specialist(
-            confirmed_clusters=final_clusters,
             confirmed_ids=all_confirmed_ids,
             attack_summary=proposal.attack_summary,
             draft_tactics=proposal.draft_tactics,
@@ -335,6 +523,7 @@ class HarnessRunner:
                 metadata={
                     "mode": "harness_attack",
                     "tier": self.tier,
+                    "initial_vote": f"{vote.attack_votes}/{vote.total_valid}",
                     "tool_turns": proposal.tool_turns,
                     "confirmed_clusters": [c.cluster_id for c in final_clusters],
                     "extra_ids": len(expanded_extra),
@@ -350,22 +539,156 @@ class HarnessRunner:
             self.spent_cny,
         )
 
-    def _run_investigation_loop(self) -> InvestigationProposal | None:
-        total_events_in_clusters = sum(len(c.event_ids) for c in self.graph.clusters)
-        is_compact = len(self.graph.clusters) <= 4 and total_events_in_clusters <= self.max_events
-        initial_clusters = (
-            list(self.graph.clusters)
-            if is_compact
-            else self.graph.select_stratified_clusters(max_clusters=self.max_clusters)
-        )
-        self.strong_signal_clusters = [
-            c
-            for c in initial_clusters[:10]
-            if c.max_rule_score >= 0.90 and (c.has_novel_image or len(c.modalities) >= 2 or len(c.hosts) >= 2)
-        ]
-        hint_ids = [str(lk[k]) for lk in self.graph.cross_cluster_links[:10] for k in ("src", "dst")]
-        self.basket.register_visible_clusters([c.cluster_id for c in initial_clusters] + hint_ids, is_initial=True)
+    def _select_initial_vote_k(self) -> int:
+        rem_s = self._remaining_scenario_seconds()
+        rem_b = self._current_rem_budget()
+        if self.tier == 1 and rem_s > 200.0 and rem_b >= 0.25:
+            return 5
+        if rem_s > 120.0 and rem_b >= 0.12:
+            return 3
+        return 1
 
+    def _run_initial_vote(
+        self,
+        *,
+        initial_clusters: list[EntityCluster],
+        is_compact: bool,
+    ) -> InitialVoteOutcome:
+        k = self._select_initial_vote_k()
+        message_batches: list[list[dict[str, str]]] = []
+        for sample_idx in range(k):
+            msgs = build_initial_vote_messages(
+                graph=self.graph,
+                basket=self.basket,
+                initial_clusters=initial_clusters,
+                is_compact=is_compact,
+                pid_to_clusters=self.toolbox.pid_to_clusters,
+                max_compact_events=self.max_events,
+                shuffle_tail_seed=None if sample_idx == 0 else (17 + sample_idx * 31),
+                fixed_head=35,
+            )
+            message_batches.append(msgs)
+
+        results = self._run_parallel_json_calls(
+            role_name="triage",
+            message_batches=message_batches,
+            effort_override="none",
+            temperature_override=0.35,
+            max_tokens_override=1536,
+            call_timeout_seconds=35.0,
+            stage_timeout_seconds=50.0,
+            max_attempts=2,
+        )
+
+        attack_votes = 0
+        benign_votes = 0
+        confirm_votes: Counter[str] = Counter()
+        suspect_votes: Counter[str] = Counter()
+        attack_summaries: list[tuple[float, str]] = []
+        benign_confs: list[float] = []
+
+        for resp, data in results:
+            if resp is None or not isinstance(data, dict):
+                continue
+            verdict = _normalize_verdict(data.get("verdict"))
+            if verdict not in {"attack", "benign"}:
+                continue
+            try:
+                conf = float(data.get("confidence", 0.85))
+            except (TypeError, ValueError):
+                conf = 0.85
+            summary = str(data.get("attack_summary") or data.get("attack_chain_summary") or "").strip()
+
+            if verdict == "benign":
+                benign_votes += 1
+                benign_confs.append(conf)
+                continue
+
+            raw_conf = data.get("confirmed_clusters") or data.get("selected_clusters") or []
+            raw_susp = data.get("suspect_clusters") or data.get("borderline_clusters") or []
+            conf_clusters, _ = self.basket.resolve_clusters(raw_conf)
+            susp_clusters, _ = self.basket.resolve_clusters(raw_susp)
+            if not conf_clusters and not susp_clusters:
+                continue
+            attack_votes += 1
+            if summary:
+                attack_summaries.append((conf, summary))
+            for c in conf_clusters:
+                confirm_votes[c.cluster_id] += 1
+            for c in susp_clusters:
+                suspect_votes[c.cluster_id] += 1
+
+        total_valid = attack_votes + benign_votes
+        if total_valid == 0:
+            return InitialVoteOutcome(status="failed")
+
+        is_attack = attack_votes >= 2 if total_valid >= 2 else attack_votes >= 1
+        if not is_attack:
+            all_leads = [
+                cid
+                for cid, _ in sorted(
+                    (confirm_votes + suspect_votes).items(),
+                    key=lambda item: (-item[1], item[0]),
+                )
+            ]
+            avg_b_conf = sum(benign_confs) / len(benign_confs) if benign_confs else 0.85
+            if self.strong_signal_clusters:
+                return InitialVoteOutcome(
+                    status="benign_strong_check",
+                    attack_votes=attack_votes,
+                    benign_votes=benign_votes,
+                    total_valid=total_valid,
+                    lead_cluster_ids=all_leads,
+                    confidence=avg_b_conf,
+                )
+            return InitialVoteOutcome(
+                status="benign",
+                attack_votes=attack_votes,
+                benign_votes=benign_votes,
+                total_valid=total_valid,
+                confidence=avg_b_conf,
+            )
+
+        cluster_thresh = max(2, math.ceil(attack_votes / 2)) if attack_votes >= 2 else 1
+        ranked_confirm = sorted(confirm_votes.items(), key=lambda item: (-item[1], item[0]))
+        consensus_ids = [cid for cid, cnt in ranked_confirm if cnt >= cluster_thresh]
+        if not consensus_ids:
+            ranked_any = sorted((confirm_votes + suspect_votes).items(), key=lambda item: (-item[1], item[0]))
+            consensus_ids = [cid for cid, _ in ranked_any[:2]]
+
+        consensus_set = set(consensus_ids)
+        consensus_clusters = [
+            c for cid in consensus_ids if (c := self.graph.get_cluster(cid)) is not None
+        ]
+        lead_cluster_ids = [
+            cid
+            for cid, _ in sorted((confirm_votes + suspect_votes).items(), key=lambda item: (-item[1], item[0]))
+            if cid not in consensus_set
+        ]
+        attack_summaries.sort(key=lambda item: -item[0])
+        best_summary = attack_summaries[0][1] if attack_summaries else ""
+        avg_a_conf = sum(c for c, _ in attack_summaries) / len(attack_summaries) if attack_summaries else 0.85
+
+        return InitialVoteOutcome(
+            status="attack",
+            attack_votes=attack_votes,
+            benign_votes=benign_votes,
+            total_valid=total_valid,
+            consensus_clusters=consensus_clusters,
+            lead_cluster_ids=lead_cluster_ids,
+            summary=best_summary,
+            confidence=avg_a_conf,
+        )
+
+    def _run_investigation_loop(
+        self,
+        *,
+        initial_clusters: list[EntityCluster],
+        is_compact: bool,
+        vote_guidance: str = "",
+        initial_best_attack: InvestigationProposal | None = None,
+        require_tool_before_benign: bool = False,
+    ) -> InvestigationProposal | None:
         messages = build_investigator_initial_messages(
             graph=self.graph,
             basket=self.basket,
@@ -373,28 +696,25 @@ class HarnessRunner:
             is_compact=is_compact,
             pid_to_clusters=self.toolbox.pid_to_clusters,
             max_compact_events=self.max_events,
+            vote_guidance=vote_guidance,
         )
 
-        max_tool_turns = 4 if self.tier == 1 else (1 if self.tier == 2 else 0)
+        max_tool_turns = 3 if self.tier == 1 else (1 if self.tier == 2 else 0)
         tool_turns = 0
-        did_benign_recheck = False
         did_companion_expand = False
-        did_high_final = False
         did_schema_nudge = False
-        next_effort: str | None = "low"
+        did_benign_tool_nudge = False
         next_role = "investigator"
-        best_attack: InvestigationProposal | None = None
+        best_attack: InvestigationProposal | None = initial_best_attack
 
         max_steps = max_tool_turns + 4
         for _ in range(max_steps):
-            escalate = next_effort == "high"
             resp, data = self._call_json_role(
                 role_name=next_role,
                 messages=messages,
-                escalate=escalate,
-                effort_override=next_effort,
+                effort_override="low",
+                call_timeout_seconds=70.0,
             )
-            used_high = resp is not None and resp.reasoning_effort in {"high", "max"}
             if resp is None or data is None:
                 return self._abort_investigation("llm_call_failed", best_attack)
 
@@ -417,23 +737,20 @@ class HarnessRunner:
                     messages.append(
                         {
                             "role": "user",
-                            "content": "Your query action had no valid tool calls. Either pass non-empty calls or submit action=\"finalize\" with verdict \"attack\" or \"benign\".",
+                            "content": 'Your query action had no valid tool calls. Either pass non-empty calls or submit action="finalize" with verdict "attack" or "benign".',
                         }
                     )
-                    next_effort = "low"
                     continue
 
-                if tool_turns >= max_tool_turns:
+                if tool_turns >= max_tool_turns or self._remaining_scenario_seconds() < 125.0:
                     messages.append({"role": "assistant", "content": resp.content[:700]})
                     messages.append(
                         {
                             "role": "user",
-                            "content": "Tool query budget reached. Based on all telemetry inspected so far, submit your final JSON decision with action=\"finalize\" now.",
+                            "content": 'Tool query budget reached. Based on all telemetry inspected so far, submit your final JSON decision with action="finalize" now.',
                         }
                     )
-                    complex_now = bool(self.basket.discovered_cluster_ids or self.basket.discovered_event_ids)
                     next_role = "adjudicator"
-                    next_effort = "high" if (complex_now and self._can_use_high_effort(min_scenario_seconds=200.0)) else "low"
                     continue
 
                 batch = self.toolbox.execute_batch(calls, max_calls=4, max_total_chars=9000)
@@ -445,16 +762,16 @@ class HarnessRunner:
                             "role": "user",
                             "content": (
                                 f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n"
-                                "All requested queries were duplicates of earlier turns. Do not repeat identical queries; either query a genuinely new lead or submit action=\"finalize\"."
+                                'All requested queries were duplicates of earlier turns. Do not repeat identical queries; either query a genuinely new lead or submit action="finalize".'
                             ),
                         }
                     )
                 else:
                     rem_turns = max_tool_turns - tool_turns
                     turn_note = (
-                        f"Remaining query turns: {rem_turns}. Continue investigating any missing attack steps or submit action=\"finalize\"."
+                        f'Remaining query turns: {rem_turns}. Continue investigating any missing attack steps or submit action="finalize".'
                         if rem_turns > 0
-                        else "This was the last tool query turn. Now submit your final grounded decision with action=\"finalize\"."
+                        else 'This was the last tool query turn. Now submit your final grounded decision with action="finalize".'
                     )
                     messages.append(
                         {
@@ -463,13 +780,7 @@ class HarnessRunner:
                         }
                     )
                 _maybe_compact_messages(messages, max_chars=28000)
-                if tool_turns >= max_tool_turns:
-                    complex_now = bool(self.basket.discovered_cluster_ids or self.basket.discovered_event_ids)
-                    next_role = "adjudicator"
-                    next_effort = "high" if (complex_now and self._can_use_high_effort(min_scenario_seconds=200.0)) else "low"
-                else:
-                    next_role = "investigator"
-                    next_effort = "low"
+                next_role = "adjudicator" if tool_turns >= max_tool_turns else "investigator"
                 continue
 
             if verdict not in {"attack", "benign"}:
@@ -483,7 +794,6 @@ class HarnessRunner:
                         "content": 'Invalid or missing "verdict". Return ONLY valid JSON with action="finalize" and verdict strictly set to "attack" or "benign".',
                     }
                 )
-                next_effort = "low"
                 continue
 
             try:
@@ -493,26 +803,29 @@ class HarnessRunner:
             summary = str(data.get("attack_chain_summary") or data.get("attack_summary") or "").strip()
 
             if verdict == "benign":
-                has_strong_multisig = bool(self.strong_signal_clusters)
-                large_uncertain = (
-                    len(self.graph.clusters) >= 80
-                    and conf < 0.78
-                    and any(c.max_rule_score >= 0.85 for c in initial_clusters[:10])
-                )
-                if (has_strong_multisig or large_uncertain) and not did_benign_recheck and not used_high:
-                    did_benign_recheck = True
+                if require_tool_before_benign and tool_turns == 0 and not is_compact and not did_benign_tool_nudge and max_tool_turns > 0:
+                    did_benign_tool_nudge = True
+                    target_cids = (
+                        [c.cluster_id for c in initial_best_attack.confirmed_clusters[:3]]
+                        if initial_best_attack and initial_best_attack.confirmed_clusters
+                        else [c.cluster_id for c in self.strong_signal_clusters[:3]]
+                    )
                     messages.append({"role": "assistant", "content": resp.content[:700]})
-                    messages.append({"role": "user", "content": _BENIGN_RECHECK_PROMPT})
-                    next_role = "adjudicator"
-                    next_effort = "high" if self._can_use_high_effort(min_scenario_seconds=180.0) else "low"
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Before finalizing benign, inspect the key candidate cluster(s) {target_cids} using inspect_cluster "
+                                "to verify the actual underlying events objectively."
+                            ),
+                        }
+                    )
                     continue
                 return InvestigationProposal(
                     verdict="benign",
                     attack_summary=summary,
                     confidence=conf,
-                    used_high_effort=used_high,
                     tool_turns=tool_turns,
-                    was_triaged=not is_compact,
                 )
 
             raw_clusters = data.get("confirmed_clusters") or data.get("selected_clusters") or []
@@ -540,7 +853,6 @@ class HarnessRunner:
                         ),
                     }
                 )
-                next_effort = "low"
                 continue
 
             raw_draft = data.get("draft_tactics") or data.get("tactics") or []
@@ -553,9 +865,7 @@ class HarnessRunner:
                 attack_summary=summary,
                 confidence=conf,
                 draft_tactics=draft_tactics,
-                used_high_effort=used_high,
                 tool_turns=tool_turns,
-                was_triaged=True,
             )
 
             if not is_compact and not did_companion_expand:
@@ -570,7 +880,7 @@ class HarnessRunner:
                         expand_blocks.append(txt)
                     for cc in companions[:2]:
                         txt, _, _ = self.toolbox.inspect_cluster(cluster_id=cc.cluster_id, offset=0, limit=30)
-                        expand_blocks.append(f"[COMPANION CLUSTER ON COMPROMISED HOST]\n{txt}")
+                        expand_blocks.append(f"[OTHER HIGH-SIGNAL CLUSTER ON SAME HOST (may be unrelated)]\n{txt}")
                     joined = "\n\n".join(expand_blocks)
                     if len(joined) > 9500:
                         joined = joined[:9460] + "\n... [truncated]"
@@ -580,94 +890,18 @@ class HarnessRunner:
                             "role": "user",
                             "content": (
                                 f"<TOOL_OUTPUT>\n{joined}\n</TOOL_OUTPUT>\n"
-                                "Review the expanded event details of your selected cluster(s) and any same-host high-signal companion cluster(s) above. "
-                                "Confirm true attack clusters/events, exclude any unrelated noise aliases, and submit your final JSON with action=\"finalize\"."
+                                "Review the expanded event details of your selected cluster(s) and any other high-signal cluster(s) on the same host above. "
+                                'Confirm true attack clusters/events, exclude any unrelated noise aliases, and submit your final JSON with action="finalize".'
                             ),
                         }
                     )
                     _maybe_compact_messages(messages, max_chars=28000)
-                    is_complex = self._is_complex_attack(
-                        confirmed_clusters=confirmed_clusters + companions,
-                        extra_pids=extra_pids,
-                        confidence=conf,
-                    )
                     next_role = "adjudicator"
-                    next_effort = "high" if (is_complex and self._can_use_high_effort(min_scenario_seconds=200.0)) else "low"
-                    if next_effort == "high":
-                        did_high_final = True
                     continue
-
-            is_complex = self._is_complex_attack(
-                confirmed_clusters=confirmed_clusters,
-                extra_pids=extra_pids,
-                confidence=conf,
-            )
-            if is_complex and not used_high and not did_high_final and self._can_use_high_effort(min_scenario_seconds=200.0):
-                did_high_final = True
-                messages.append({"role": "assistant", "content": resp.content[:700]})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Perform a deep final adjudication pass over all gathered evidence: verify every confirmed cluster and extra alias, "
-                            "ensure no routine admin/dev noise leaked in and no multi-host/secondary attack step already observed was omitted, "
-                            "and return your final JSON with action=\"finalize\"."
-                        ),
-                    }
-                )
-                next_role = "adjudicator"
-                next_effort = "high"
-                continue
 
             return best_attack
 
         return best_attack
-
-    def _audit_benign_verdict(self, proposal: InvestigationProposal) -> InvestigationProposal | None:
-        strong = self.strong_signal_clusters
-        if not strong or self.rem_budget < 0.015 or self._remaining_scenario_seconds() < 35.0:
-            return None
-        v_msgs = build_verifier_messages(
-            graph=self.graph,
-            basket=self.basket,
-            confirmed_clusters=strong,
-            extra_pids=[],
-            excluded_pids=set(),
-            attack_summary=(
-                f"The primary investigator ruled the whole scenario benign: {proposal.attack_summary[:400]} "
-                "The clusters below carry strong corroborated behavioral signals. Decide independently whether they are a genuine attack."
-            ),
-            pid_to_clusters=self.toolbox.pid_to_clusters,
-            allow_query=False,
-        )
-        effort = "high" if self._can_use_high_effort(min_scenario_seconds=150.0) else "low"
-        resp, data = self._call_json_role(
-            role_name="verifier",
-            messages=v_msgs,
-            escalate=(effort == "high"),
-            effort_override=effort,
-        )
-        if resp is None or data is None or str(data.get("verdict") or "").strip().lower() != "attack":
-            return None
-        try:
-            conf = float(data.get("confidence", 0.0))
-        except (TypeError, ValueError):
-            conf = 0.0
-        clusters, _ = self.basket.resolve_clusters(
-            data.get("confirmed_clusters"),
-            allowed_ids={c.cluster_id for c in strong},
-        )
-        if not clusters or conf < 0.75:
-            return None
-        return InvestigationProposal(
-            verdict="attack",
-            confirmed_clusters=clusters,
-            excluded_pids=set(self.basket.resolve_aliases(data.get("exclude_event_aliases"))),
-            attack_summary=" ".join(str(x) for x in data.get("objections") or [] if str(x).strip())[:600],
-            confidence=conf,
-            tool_turns=proposal.tool_turns,
-            was_triaged=True,
-        )
 
     def _abort_investigation(
         self,
@@ -706,37 +940,31 @@ class HarnessRunner:
                     break
         return companions
 
-    def _is_complex_attack(
-        self,
-        *,
-        confirmed_clusters: list[EntityCluster],
-        extra_pids: list[str],
-        confidence: float,
-    ) -> bool:
-        hosts = {h for c in confirmed_clusters for h in c.hosts if h and not self.graph.is_sensor_host(h)}
-        if len(hosts) >= 2:
-            return True
-        if len(confirmed_clusters) >= 3:
-            return True
-        if confidence < 0.78:
-            return True
-        if self.basket.discovered_cluster_ids or self.basket.discovered_event_ids or extra_pids:
-            return True
-        return any(c.max_rule_score < 0.85 for c in confirmed_clusters)
-
-    def _run_adversarial_verifier(
+    def _run_verifier_vote(
         self,
         proposal: InvestigationProposal,
+        *,
+        force_vote: bool = False,
     ) -> tuple[list[EntityCluster], list[str], set[str], dict[str, Any]]:
         total_candidate_events = sum(len(c.event_ids) for c in proposal.confirmed_clusters) + len(proposal.extra_pids)
         is_trivial_high_conf = (
-            len(proposal.confirmed_clusters) == 1
+            not force_vote
+            and len(proposal.confirmed_clusters) == 1
             and not proposal.extra_pids
             and total_candidate_events <= 12
             and proposal.confirmed_clusters[0].max_rule_score >= 0.90
             and proposal.confidence >= 0.85
         )
-        if is_trivial_high_conf or self.rem_budget < 0.015 or self._remaining_scenario_seconds() < 35.0:
+        rem_b = self._current_rem_budget()
+        rem_s = self._remaining_scenario_seconds()
+        if is_trivial_high_conf or rem_b < 0.015 or rem_s < 25.0:
+            if force_vote:
+                return (
+                    [],
+                    [],
+                    set(),
+                    {"verifier": "dispute_skipped_budget"},
+                )
             return (
                 proposal.confirmed_clusters,
                 proposal.extra_pids,
@@ -744,13 +972,7 @@ class HarnessRunner:
                 {"verifier": "skipped_simple" if is_trivial_high_conf else "skipped_budget"},
             )
 
-        high_fp_risk = (
-            total_candidate_events > 80
-            or sum(1 for c in proposal.confirmed_clusters if c.max_rule_score < 0.85) >= 2
-            or all(c.max_rule_score < 0.80 for c in proposal.confirmed_clusters)
-        )
-        verifier_effort = "high" if (high_fp_risk and self._can_use_high_effort(min_scenario_seconds=200.0)) else "low"
-
+        v_count = 3 if (rem_s >= 60.0 and rem_b >= 0.05) else 1
         v_msgs = build_verifier_messages(
             graph=self.graph,
             basket=self.basket,
@@ -759,153 +981,88 @@ class HarnessRunner:
             excluded_pids=proposal.excluded_pids,
             attack_summary=proposal.attack_summary,
             pid_to_clusters=self.toolbox.pid_to_clusters,
-            allow_query=(self.tier == 1),
         )
-
-        verifier_obs = ""
-        v_resp, v_data = self._call_json_role(
+        results = self._run_parallel_json_calls(
             role_name="verifier",
-            messages=v_msgs,
-            escalate=(verifier_effort == "high"),
-            effort_override=verifier_effort,
+            message_batches=[v_msgs for _ in range(v_count)],
+            effort_override="low",
+            max_tokens_override=1536,
+            call_timeout_seconds=50.0,
+            stage_timeout_seconds=62.0,
+            max_attempts=2,
         )
-        if v_resp is None or v_data is None:
-            return proposal.confirmed_clusters, proposal.extra_pids, proposal.excluded_pids, {"verifier": "failed_keep_primary"}
-
-        v_action = str(v_data.get("action") or "").strip().lower()
-        if v_action == "query" and isinstance(v_data.get("calls"), list) and v_data["calls"] and self.tier == 1:
-            batch = self.toolbox.execute_batch(
-                v_data["calls"],
-                allowed_tools=set(_VERIFIER_ALLOWED_TOOLS),
-                max_calls=3,
-                max_total_chars=6000,
-                query_cache={},
-            )
-            verifier_obs = batch.rendered_text
-            v_msgs.append({"role": "assistant", "content": v_resp.content[:600]})
-            v_msgs.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"<TOOL_OUTPUT>\n{verifier_obs}\n</TOOL_OUTPUT>\n"
-                        'Now submit your final precision review decision with action="verdict".'
-                    ),
-                }
-            )
-            v_resp, v_data = self._call_json_role(
-                role_name="verifier",
-                messages=v_msgs,
-                escalate=(verifier_effort == "high"),
-                effort_override=verifier_effort,
-            )
-            if v_resp is None or v_data is None:
-                return proposal.confirmed_clusters, proposal.extra_pids, proposal.excluded_pids, {"verifier": "query_followup_failed"}
-
-        v_verdict = str(v_data.get("verdict") or "").strip().lower()
-        if v_verdict not in {"attack", "benign"}:
-            return proposal.confirmed_clusters, proposal.extra_pids, proposal.excluded_pids, {"verifier": "invalid_verdict"}
-
-        raw_obj = v_data.get("objections")
-        objections = [str(x).strip() for x in raw_obj if str(x).strip()] if isinstance(raw_obj, list) else []
 
         primary_cids = {c.cluster_id for c in proposal.confirmed_clusters}
-        primary_extra = set(proposal.extra_pids)
-        v_clusters, _ = self.basket.resolve_clusters(
-            v_data.get("confirmed_clusters"),
-            allowed_ids=primary_cids,
-        )
-        v_cids = {c.cluster_id for c in v_clusters}
-        v_excl = set(self.basket.resolve_aliases(v_data.get("exclude_event_aliases")))
+        attack_votes = 0
+        benign_votes = 0
+        cluster_keep_votes: Counter[str] = Counter()
 
-        dropped_ratio = (
-            len(primary_cids - v_cids) / max(1, len(primary_cids))
-            if v_verdict == "attack"
-            else 1.0
-        )
-        material_disagreement = v_verdict == "benign" or dropped_ratio > 0.40
+        for resp, v_data in results:
+            if resp is None or not isinstance(v_data, dict):
+                continue
+            v_verdict = _normalize_verdict(v_data.get("verdict"))
+            if v_verdict not in {"attack", "benign"}:
+                continue
+            if v_verdict == "benign":
+                benign_votes += 1
+                continue
+            attack_votes += 1
+            v_clusters, _ = self.basket.resolve_clusters(
+                v_data.get("confirmed_clusters"),
+                allowed_ids=primary_cids,
+            )
+            for c in v_clusters:
+                cluster_keep_votes[c.cluster_id] += 1
 
-        if not material_disagreement:
-            merged_clusters = v_clusters or proposal.confirmed_clusters
-            merged_excl = proposal.excluded_pids | v_excl
-            merged_extra = [pid for pid in proposal.extra_pids if pid not in merged_excl]
-            return (
-                merged_clusters,
-                merged_extra,
-                merged_excl,
-                {"verifier": "agree_attack", "verifier_effort": verifier_effort},
-            )
-
-        if self._can_use_high_effort(min_scenario_seconds=180.0):
-            arb_msgs = build_arbiter_messages(
-                graph=self.graph,
-                basket=self.basket,
-                primary_summary=proposal.attack_summary,
-                primary_clusters=proposal.confirmed_clusters,
-                primary_extra_pids=proposal.extra_pids,
-                primary_excluded_pids=proposal.excluded_pids,
-                verifier_verdict=v_verdict,
-                verifier_clusters=sorted(v_cids),
-                verifier_objections=objections,
-                verifier_evidence_note=verifier_obs,
-                pid_to_clusters=self.toolbox.pid_to_clusters,
-            )
-            arb_resp, arb_data = self._call_json_role(
-                role_name="arbiter",
-                messages=arb_msgs,
-                escalate=True,
-                effort_override="high",
-            )
-            if arb_resp is not None and arb_data is not None:
-                arb_verdict = str(arb_data.get("verdict") or "").strip().lower()
-                if arb_verdict == "benign":
-                    return [], [], set(), {"verifier": "disagreed", "arbiter": "benign"}
-                if arb_verdict == "attack":
-                    arb_clusters, _ = self.basket.resolve_clusters(
-                        arb_data.get("confirmed_clusters"),
-                        allowed_ids=primary_cids,
-                    )
-                    arb_excl = set(self.basket.resolve_aliases(arb_data.get("exclude_event_aliases")))
-                    arb_extra = [
-                        pid
-                        for pid in self.basket.resolve_aliases(arb_data.get("include_event_aliases"), exclude=arb_excl)
-                        if pid in primary_extra
-                    ]
-                    if arb_clusters or arb_extra:
-                        return (
-                            arb_clusters,
-                            arb_extra,
-                            arb_excl,
-                            {"verifier": "disagreed", "arbiter": "attack"},
-                        )
-
-        if v_verdict == "benign":
-            strong_primary = any(
-                c.max_rule_score >= 0.90 and (c.has_novel_image or len(c.modalities) >= 2)
-                for c in proposal.confirmed_clusters
-            )
-            if not strong_primary:
-                return [], [], set(), {"verifier": "veto_benign_conservative"}
+        v_valid = attack_votes + benign_votes
+        if v_valid == 0:
+            if force_vote:
+                return [], [], set(), {"verifier": "dispute_failed_benign"}
             return (
                 proposal.confirmed_clusters,
                 proposal.extra_pids,
                 proposal.excluded_pids,
-                {"verifier": "disagreed_strong_primary_kept"},
+                {"verifier": "failed_keep_primary"},
             )
 
-        kept_clusters = v_clusters or proposal.confirmed_clusters
-        merged_excl = proposal.excluded_pids | v_excl
+        if v_valid >= 2:
+            veto_benign = benign_votes >= math.ceil(v_valid * 2 / 3)
+        else:
+            strong_primary = any(
+                c.max_rule_score >= 0.90 and (c.has_novel_image or len(c.modalities) >= 2)
+                for c in proposal.confirmed_clusters
+            )
+            veto_benign = benign_votes == 1 and not strong_primary
+
+        if veto_benign:
+            return (
+                [],
+                [],
+                set(),
+                {"verifier": "vote_benign", "verifier_votes": f"{attack_votes}/{v_valid}"},
+            )
+
+        keep_thresh = math.ceil(v_valid / 2)
+        kept_clusters = [c for c in proposal.confirmed_clusters if cluster_keep_votes[c.cluster_id] >= keep_thresh]
+        if not kept_clusters and proposal.confirmed_clusters:
+            if cluster_keep_votes:
+                best_cnt = max(cluster_keep_votes.values())
+                kept_clusters = [c for c in proposal.confirmed_clusters if cluster_keep_votes[c.cluster_id] == best_cnt]
+            else:
+                kept_clusters = list(proposal.confirmed_clusters)
+
+        merged_excl = set(proposal.excluded_pids)
         merged_extra = [pid for pid in proposal.extra_pids if pid not in merged_excl]
         return (
             kept_clusters,
             merged_extra,
             merged_excl,
-            {"verifier": "pruned_without_arbiter"},
+            {"verifier": "vote_attack", "verifier_votes": f"{attack_votes}/{v_valid}"},
         )
 
     def _run_ta_specialist(
         self,
         *,
-        confirmed_clusters: list[EntityCluster],
         confirmed_ids: list[str],
         attack_summary: str,
         draft_tactics: list[dict[str, Any]],
@@ -915,20 +1072,20 @@ class HarnessRunner:
         min_gen = float(out_cfg.get("min_general_ta_confidence", 0.72))
         min_unanch = float(out_cfg.get("min_unanchored_ta_confidence", 0.78))
 
-        hosts = {h for c in confirmed_clusters for h in c.hosts if h and not self.graph.is_sensor_host(h)}
-        is_multi_stage = len(confirmed_clusters) >= 2 or len(confirmed_ids) >= 18 or len(hosts) >= 2
-        ta_effort = (
-            "high"
-            if (is_multi_stage and self._can_use_high_effort(min_scenario_seconds=120.0, max_high_per_scenario=3))
-            else "low"
-        )
-        is_micro_single = len(confirmed_clusters) == 1 and len(confirmed_ids) <= 6 and bool(draft_tactics)
+        rem_s = self._remaining_scenario_seconds()
+        rem_b = self._current_rem_budget()
+        if rem_s > 90.0 and rem_b >= 0.15:
+            t_count = 5
+        elif rem_s > 45.0 and rem_b >= 0.06:
+            t_count = 3
+        elif rem_s >= 25.0 and rem_b >= 0.012:
+            t_count = 1
+        else:
+            t_count = 0
 
-        raw_tactics: Any = draft_tactics
-        ta_source = "draft_micro_single" if is_micro_single else "draft_fallback"
-
-        if not is_micro_single and self.rem_budget >= 0.012 and self._remaining_scenario_seconds() >= 25.0:
-            ta_msgs = build_ta_specialist_messages(
+        sample_outputs: list[Any] = []
+        if t_count >= 1:
+            msgs_with_draft = build_ta_specialist_messages(
                 graph=self.graph,
                 basket=self.basket,
                 confirmed_ids=confirmed_ids,
@@ -936,29 +1093,50 @@ class HarnessRunner:
                 draft_tactics=draft_tactics,
                 pid_to_clusters=self.toolbox.pid_to_clusters,
                 max_events=120,
+                include_draft=True,
             )
-            ta_resp, ta_data = self._call_json_role(
-                role_name="ta_specialist",
-                messages=ta_msgs,
-                escalate=(ta_effort == "high"),
-                effort_override=ta_effort,
-            )
-            if ta_resp is not None and ta_data is not None and ta_data.get("tactics") is not None:
-                raw_tactics = ta_data.get("tactics")
-                ta_source = f"specialist_{ta_resp.reasoning_effort}"
+            if t_count == 1:
+                batches = [msgs_with_draft]
+            else:
+                msgs_no_draft = build_ta_specialist_messages(
+                    graph=self.graph,
+                    basket=self.basket,
+                    confirmed_ids=confirmed_ids,
+                    attack_summary=attack_summary,
+                    draft_tactics=draft_tactics,
+                    pid_to_clusters=self.toolbox.pid_to_clusters,
+                    max_events=120,
+                    include_draft=False,
+                )
+                n_with = 2 if t_count == 5 else 1
+                batches = [msgs_with_draft] * n_with + [msgs_no_draft] * (t_count - n_with)
 
-        ta_map = calibrate_llm_tactics(
-            raw_tactics,
-            alias_to_pid=self.basket.alias_to_pid,
-            confirmed_ids=confirmed_ids,
-            events_by_id=self.graph.events,
-            rule_hits_by_id=self.graph.rule_hits_by_id,
-            ta_evidence_limit=self.ta_limit,
-            min_high_prior_conf=min_hp,
-            min_general_conf=min_gen,
-            min_unanchored_conf=min_unanch,
-        )
-        if not ta_map and raw_tactics is not draft_tactics and draft_tactics:
+            results = self._run_parallel_json_calls(
+                role_name="ta_specialist",
+                message_batches=batches,
+                effort_override="low",
+                call_timeout_seconds=55.0,
+                stage_timeout_seconds=70.0,
+                max_attempts=2,
+            )
+            for resp, ta_data in results:
+                if resp is not None and isinstance(ta_data, dict) and ta_data.get("tactics") is not None:
+                    sample_outputs.append(ta_data.get("tactics"))
+
+        if sample_outputs:
+            ta_map = aggregate_voted_tactics(
+                sample_outputs,
+                alias_to_pid=self.basket.alias_to_pid,
+                confirmed_ids=confirmed_ids,
+                events_by_id=self.graph.events,
+                rule_hits_by_id=self.graph.rule_hits_by_id,
+                ta_evidence_limit=self.ta_limit,
+                min_high_prior_conf=min_hp,
+                min_general_conf=min_gen,
+                min_unanchored_conf=min_unanch,
+            )
+            ta_source = f"specialist_vote_{len(sample_outputs)}of{t_count}"
+        else:
             ta_map = calibrate_llm_tactics(
                 draft_tactics,
                 alias_to_pid=self.basket.alias_to_pid,
@@ -970,7 +1148,21 @@ class HarnessRunner:
                 min_general_conf=min_gen,
                 min_unanchored_conf=min_unanch,
             )
-            ta_source = "draft_after_empty_specialist"
+            ta_source = "draft_fallback"
+
+        if not ta_map and sample_outputs and draft_tactics:
+            ta_map = calibrate_llm_tactics(
+                draft_tactics,
+                alias_to_pid=self.basket.alias_to_pid,
+                confirmed_ids=confirmed_ids,
+                events_by_id=self.graph.events,
+                rule_hits_by_id=self.graph.rule_hits_by_id,
+                ta_evidence_limit=self.ta_limit,
+                min_high_prior_conf=min_hp,
+                min_general_conf=min_gen,
+                min_unanchored_conf=min_unanch,
+            )
+            ta_source = "draft_after_empty_vote"
 
         return ta_map, {"ta_source": ta_source}
 
@@ -994,8 +1186,19 @@ def _maybe_compact_messages(messages: list[dict[str, str]], *, max_chars: int = 
             content = msg["content"]
             if len(content) > 800:
                 header_lines = [
-                    line for line in content.splitlines()
-                    if line.startswith(("[Call ", "inspect_cluster(", "list_clusters(", "search_indicator(", "search_host_timeline(", "trace_lateral_links(", "expand_event_context("))
+                    line
+                    for line in content.splitlines()
+                    if line.startswith(
+                        (
+                            "[Call ",
+                            "inspect_cluster(",
+                            "list_clusters(",
+                            "search_indicator(",
+                            "search_host_timeline(",
+                            "trace_lateral_links(",
+                            "expand_event_context(",
+                        )
+                    )
                 ]
                 compact = "<TOOL_OUTPUT>\n[Compacted earlier tool output]\n" + "\n".join(header_lines[:8]) + "\n</TOOL_OUTPUT>"
                 msg["content"] = compact
@@ -1014,9 +1217,10 @@ def _collect_protected_lifecycle_ids(
         protected.update(c.login_ids)
         protected.update(c.ancestor_ids)
         for pid in c.event_ids:
+            if pid in graph.rule_hits_by_id:
+                protected.add(pid)
+                continue
             ev = graph.events.get(pid)
-            if ev is not None and ev.event_type in term_types:
+            if ev is not None and (ev.event_type in term_types or ev.source_type.startswith("zeek_")):
                 protected.add(pid)
     return protected
-
-

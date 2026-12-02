@@ -459,83 +459,61 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             scenario_time_limit_seconds=360.0,
         )
 
-        seq = [
-            LLMResponse(
-                '{"action":"query","calls":[{"tool":"inspect_cluster","args":{"cluster_id":"C001"}},{"tool":"search_indicator","args":{"indicator":"hklm"}}]}',
-                "deepseek-v4.1-flash",
-                "low",
-                500,
-                100,
-                0.002,
-                {
-                    "action": "query",
-                    "calls": [
-                        {"tool": "inspect_cluster", "args": {"cluster_id": "C001"}},
-                        {"tool": "search_indicator", "args": {"indicator": "hklm"}},
-                    ],
-                },
-            ),
-            LLMResponse(
-                '{"action":"finalize","verdict":"attack","confirmed_clusters":["C001","C004"],"attack_chain_summary":"PS cradle then SAM dump on srv-2","confidence":0.92}',
-                "deepseek-v4.1-flash",
-                "low",
-                700,
-                120,
-                0.003,
-                {
-                    "action": "finalize",
-                    "verdict": "attack",
-                    "confirmed_clusters": ["C001", "C004"],
-                    "attack_chain_summary": "PS cradle then SAM dump on srv-2",
-                    "confidence": 0.92,
-                },
-            ),
-            LLMResponse(
-                '{"action":"finalize","verdict":"attack","confirmed_clusters":["C001","C004"],"attack_chain_summary":"Verified C001 + C004","confidence":0.95}',
-                "deepseek-v4.1-flash",
-                "high",
-                900,
-                150,
-                0.005,
-                {
-                    "action": "finalize",
-                    "verdict": "attack",
-                    "confirmed_clusters": ["C001", "C004"],
-                    "attack_chain_summary": "Verified C001 + C004",
-                    "confidence": 0.95,
-                },
-            ),
-            LLMResponse(
-                '{"action":"verdict","verdict":"attack","confirmed_clusters":["C001","C004","C002"],"objections":[],"confidence":0.93}',
-                "deepseek-v4.1-flash",
-                "low",
-                600,
-                90,
-                0.002,
-                {
-                    "action": "verdict",
-                    "verdict": "attack",
-                    "confirmed_clusters": ["C001", "C004", "C002"],
-                    "objections": [],
-                    "confidence": 0.93,
-                },
-            ),
-            LLMResponse(
-                '{"tactics":[{"ta":"TA0002","confidence":0.95,"evidence_aliases":["E1"]},{"ta":"TA0005","confidence":0.90,"evidence_aliases":["E1"]},{"ta":"TA0006","confidence":0.96,"evidence_aliases":["E2"]}]}',
-                "deepseek-v4.1-flash",
-                "high",
-                600,
-                120,
-                0.003,
-                {
-                    "tactics": [
-                        {"ta": "TA0002", "confidence": 0.95, "evidence_aliases": ["E1"]},
-                        {"ta": "TA0005", "confidence": 0.90, "evidence_aliases": ["E1"]},
-                        {"ta": "TA0006", "confidence": 0.96, "evidence_aliases": ["E2"]},
-                    ]
-                },
-            ),
-        ]
+        def _resp(payload: dict[str, object]) -> LLMResponse:
+            return LLMResponse(json.dumps(payload), "deepseek-v4.1-flash", "low", 500, 100, 0.002, payload)
+
+        vote_attack = _resp(
+            {"verdict": "attack", "confirmed_clusters": ["C001"], "suspect_clusters": ["C004"], "confidence": 0.90}
+        )
+        inv_query = _resp(
+            {
+                "action": "query",
+                "calls": [
+                    {"tool": "inspect_cluster", "args": {"cluster_id": "C001"}},
+                    {"tool": "search_indicator", "args": {"indicator": "hklm"}},
+                ],
+            }
+        )
+        inv_finalize = _resp(
+            {
+                "action": "finalize",
+                "verdict": "attack",
+                "confirmed_clusters": ["C001", "C004"],
+                "attack_chain_summary": "PS cradle then SAM dump on srv-2",
+                "confidence": 0.95,
+            }
+        )
+        ver_attack = _resp(
+            {
+                "action": "verdict",
+                "verdict": "attack",
+                "confirmed_clusters": ["C001", "C004", "C002"],
+                "objections": [],
+                "confidence": 0.93,
+            }
+        )
+        ta_resp = _resp(
+            {
+                "tactics": [
+                    {"ta": "TA0002", "confidence": 0.95, "evidence_aliases": ["E1"]},
+                    {"ta": "TA0005", "confidence": 0.90, "evidence_aliases": ["E1"]},
+                    {"ta": "TA0006", "confidence": 0.96, "evidence_aliases": ["E2"]},
+                ]
+            }
+        )
+
+        def _dispatch_ok(**kwargs: object) -> LLMResponse:
+            msgs = kwargs.get("messages")
+            sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
+            if "first-pass incident triage" in sys_txt:
+                return vote_attack
+            if "adversarial DFIR precision reviewer" in sys_txt:
+                return ver_attack
+            if "tactic classification specialist" in sys_txt:
+                return ta_resp
+            if isinstance(msgs, list) and len(msgs) == 2:
+                return inv_query
+            return inv_finalize
 
         runner = HarnessRunner(
             ctx=ctx,
@@ -548,54 +526,27 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             min_time_for_llm=20.0,
             scenario_deadline=time.monotonic() + 360.0,
         )
-        with mock.patch.object(client, "chat_completion", side_effect=seq):
+        with mock.patch.object(client, "chat_completion", side_effect=_dispatch_ok):
             pred, calls, _ = runner.run()
 
         self.assertIsNotNone(pred)
         assert pred is not None
         self.assertEqual(pred.physical_id_set, ["pr-1", "pr-4"])
         self.assertEqual(sorted(pred.ta_physical_ids.keys()), ["TA0002", "TA0005", "TA0006"])
-        self.assertEqual(calls, 5)
-        self.assertEqual(pred.metadata.get("verifier"), "agree_attack")
+        self.assertGreaterEqual(calls, 10)
+        self.assertEqual(pred.metadata.get("verifier"), "vote_attack")
 
-        disagree_seq = [
-            LLMResponse(
-                '{"action":"finalize","verdict":"attack","confirmed_clusters":["C001"],"attack_chain_summary":"Suspicious","confidence":0.75}',
-                "deepseek-v4.1-flash",
-                "low",
-                500,
-                80,
-                0.002,
-                {"action": "finalize", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.75},
-            ),
-            LLMResponse(
-                '{"action":"finalize","verdict":"attack","confirmed_clusters":["C001"],"attack_chain_summary":"Still suspicious","confidence":0.75}',
-                "deepseek-v4.1-flash",
-                "high",
-                600,
-                80,
-                0.003,
-                {"action": "finalize", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.75},
-            ),
-            LLMResponse(
-                '{"action":"verdict","verdict":"benign","confirmed_clusters":[],"objections":["Routine admin script"],"confidence":0.92}',
-                "deepseek-v4.1-flash",
-                "low",
-                500,
-                80,
-                0.002,
-                {"action": "verdict", "verdict": "benign", "confirmed_clusters": [], "objections": ["Routine admin script"], "confidence": 0.92},
-            ),
-            LLMResponse(
-                '{"verdict":"benign","confirmed_clusters":[],"reasoning_summary":"Confirmed benign admin activity","confidence":0.94}',
-                "deepseek-v4.1-flash",
-                "high",
-                600,
-                80,
-                0.003,
-                {"verdict": "benign", "confirmed_clusters": [], "confidence": 0.94},
-            ),
-        ]
+        ver_benign = _resp({"action": "verdict", "verdict": "benign", "confirmed_clusters": [], "confidence": 0.92})
+
+        def _dispatch_veto(**kwargs: object) -> LLMResponse:
+            msgs = kwargs.get("messages")
+            sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
+            if "first-pass incident triage" in sys_txt:
+                return vote_attack
+            if "adversarial DFIR precision reviewer" in sys_txt:
+                return ver_benign
+            return _resp({"action": "finalize", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.75})
+
         runner2 = HarnessRunner(
             ctx=ctx,
             graph=graph,
@@ -607,24 +558,22 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             min_time_for_llm=20.0,
             scenario_deadline=time.monotonic() + 360.0,
         )
-        with mock.patch.object(client, "chat_completion", side_effect=disagree_seq):
+        with mock.patch.object(client, "chat_completion", side_effect=_dispatch_veto):
             pred2, _, _ = runner2.run()
         self.assertIsNotNone(pred2)
         assert pred2 is not None
         self.assertEqual(pred2.physical_id_set, [])
-        self.assertEqual(pred2.metadata.get("arbiter"), "benign")
+        self.assertEqual(pred2.metadata.get("verifier"), "vote_benign")
 
-        anytime_seq = [
-            LLMResponse(
-                '{"action":"finalize","verdict":"attack","confirmed_clusters":["C001","C004"],"confidence":0.9}',
-                "deepseek-v4.1-flash",
-                "low",
-                500,
-                80,
-                0.002,
-                {"action": "finalize", "verdict": "attack", "confirmed_clusters": ["C001", "C004"], "confidence": 0.9},
-            ),
-        ] + [None] * 12
+        vote_both = _resp({"verdict": "attack", "confirmed_clusters": ["C001", "C004"], "confidence": 0.9})
+
+        def _dispatch_anytime(**kwargs: object) -> LLMResponse | None:
+            msgs = kwargs.get("messages")
+            sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
+            if "first-pass incident triage" in sys_txt:
+                return vote_both
+            return None
+
         runner3 = HarnessRunner(
             ctx=ctx,
             graph=graph,
@@ -636,21 +585,39 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             min_time_for_llm=20.0,
             scenario_deadline=time.monotonic() + 360.0,
         )
-        with mock.patch.object(client, "chat_completion", side_effect=anytime_seq):
+        with mock.patch.object(client, "chat_completion", side_effect=_dispatch_anytime):
             pred3, _, _ = runner3.run()
         self.assertIsNotNone(pred3)
         assert pred3 is not None
         self.assertEqual(pred3.physical_id_set, ["pr-1", "pr-4"])
 
-        def benign_resp(effort: str) -> LLMResponse:
-            data = {"action": "finalize", "verdict": "benign", "confirmed_clusters": [], "confidence": 0.8}
-            return LLMResponse(json.dumps(data), "deepseek-v4.1-flash", effort, 500, 60, 0.002, data)
+        vote_benign = _resp({"verdict": "benign", "confirmed_clusters": [], "confidence": 0.8})
+        for inv_verdict, expected in (("attack", ["pr-1"]), ("benign", [])):
+            def _dispatch_strong_recheck(
+                *args: object,
+                _inv_v: str = inv_verdict,
+                **kwargs: object,
+            ) -> LLMResponse | None:
+                del args
+                msgs = kwargs.get("messages")
+                sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
+                if "first-pass incident triage" in sys_txt:
+                    return vote_benign
+                if "adversarial DFIR precision reviewer" in sys_txt:
+                    return _resp({"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9})
+                if "tactic classification specialist" in sys_txt:
+                    return ta_resp
+                if isinstance(msgs, list) and len(msgs) == 2:
+                    return inv_query
+                return _resp(
+                    {
+                        "action": "finalize",
+                        "verdict": _inv_v,
+                        "confirmed_clusters": ["C001"] if _inv_v == "attack" else [],
+                        "confidence": 0.9,
+                    }
+                )
 
-        def audit_resp(verdict: str) -> LLMResponse:
-            data = {"action": "verdict", "verdict": verdict, "confirmed_clusters": ["C001"] if verdict == "attack" else [], "confidence": 0.9}
-            return LLMResponse(json.dumps(data), "deepseek-v4.1-flash", "high", 500, 60, 0.002, data)
-
-        for audit_verdict, expected in (("attack", ["pr-1"]), ("benign", [])):
             runner4 = HarnessRunner(
                 ctx=ctx,
                 graph=graph,
@@ -662,8 +629,7 @@ class TestV7HarnessAndSafety(unittest.TestCase):
                 min_time_for_llm=20.0,
                 scenario_deadline=time.monotonic() + 360.0,
             )
-            seq4 = [benign_resp("low"), benign_resp("high"), audit_resp(audit_verdict), None, None, None]
-            with mock.patch.object(client, "chat_completion", side_effect=seq4):
+            with mock.patch.object(client, "chat_completion", side_effect=_dispatch_strong_recheck):
                 pred4, _, _ = runner4.run()
             assert pred4 is not None
             self.assertEqual(pred4.physical_id_set, expected)

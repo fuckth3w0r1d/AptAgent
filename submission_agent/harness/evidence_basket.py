@@ -7,7 +7,7 @@ from typing import Any
 from submission_agent.graph.entity_graph import EntityCluster, ScenarioEntityGraph
 
 _CLUSTER_ID_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
-_ALIAS_RE = re.compile(r"E0*(\d+)", re.IGNORECASE)
+_ALIAS_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
 
 
 class EvidenceBasket:
@@ -66,7 +66,7 @@ class EvidenceBasket:
         direct = self.alias_to_pid.get(raw) or self.alias_to_pid.get(raw.upper())
         if direct is not None:
             return direct
-        m = _ALIAS_RE.search(raw)
+        m = _ALIAS_RE.fullmatch(raw)
         if m:
             norm = f"E{int(m.group(1))}"
             return self.alias_to_pid.get(norm)

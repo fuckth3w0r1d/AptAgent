@@ -442,6 +442,32 @@ class ScenarioEntityGraph:
         self._lateral_pair_timestamps = dict(pair_records)
         return self._lateral_pair_timestamps
 
+    def _sensor_event_endpoint_hosts(self, ev: NormalizedEvent) -> set[str]:
+        hosts: set[str] = set()
+        for ip in (ev.src_ip, ev.dst_ip):
+            if ip:
+                h = self.ip_to_host.get(ip, "")
+                if h and not self.is_sensor_host(h):
+                    hosts.add(h)
+        if hosts:
+            return hosts
+        uids: set[str] = set()
+        if ev.uid:
+            uids.add(ev.uid)
+        if ev.object_id:
+            uids.update(self.zeek_fuid_to_uids.get(ev.object_id, ()))
+        for uid in uids:
+            for zpid in self.zeek_by_uid.get(uid, ()):
+                zev = self.events.get(zpid)
+                if zev is None:
+                    continue
+                for ip in (zev.src_ip, zev.dst_ip):
+                    if ip:
+                        h = self.ip_to_host.get(ip, "")
+                        if h and not self.is_sensor_host(h):
+                            hosts.add(h)
+        return hosts
+
     def host_cohesion_filter(
         self,
         pids: list[str],
@@ -453,9 +479,14 @@ class ScenarioEntityGraph:
         burst_rate_ratio: float = 3.0,
     ) -> tuple[list[str], set[str]]:
         host_events: dict[str, list[NormalizedEvent]] = defaultdict(list)
+        sensor_events: list[NormalizedEvent] = []
         for pid in pids:
             ev = self.events.get(pid)
-            if ev is not None and ev.host and not self.is_sensor_host(ev.host):
+            if ev is None or not ev.host:
+                continue
+            if self.is_sensor_host(ev.host):
+                sensor_events.append(ev)
+            else:
                 host_events[ev.host].append(ev)
         if len(host_events) < 2:
             return list(pids), set()
@@ -467,10 +498,6 @@ class ScenarioEntityGraph:
             )
             for h, evs in host_events.items()
         }
-        linked = {h for h, s in strength.items() if s >= strong_score}
-        if not linked:
-            return list(pids), set()
-
         def _rare_ext(ip: str) -> bool:
             return bool(ip) and ip_class(ip) == "ext" and self.ext_ip_total_hits.get(ip, 0) <= 20
 
@@ -478,6 +505,24 @@ class ScenarioEntityGraph:
             h: {ip for ev in evs for ip in (ev.src_ip, ev.dst_ip) if _rare_ext(ip)}
             for h, evs in host_events.items()
         }
+        for sev in sensor_events:
+            peer_hosts = self._sensor_event_endpoint_hosts(sev) & set(host_events)
+            if not peer_hosts:
+                continue
+            s_hits = self.rule_hits_by_id.get(sev.physical_id)
+            if s_hits:
+                max_s = max(hit.score for hit in s_hits)
+                for ph in peer_hosts:
+                    if max_s > strength[ph]:
+                        strength[ph] = max_s
+            rare_ips = {ip for ip in (sev.src_ip, sev.dst_ip) if _rare_ext(ip)}
+            if rare_ips:
+                for ph in peer_hosts:
+                    ext_by_host[ph].update(rare_ips)
+
+        linked = {h for h, s in strength.items() if s >= strong_score}
+        if not linked:
+            return list(pids), set()
         windows: dict[str, tuple[float, float]] = {}
         for h, evs in host_events.items():
             ts = [ev.timestamp for ev in evs if ev.timestamp is not None]
@@ -580,7 +625,7 @@ class ScenarioEntityGraph:
                 kept.append(pid)
                 continue
             if self.is_sensor_host(ev.host):
-                touched = {self.ip_to_host.get(ip, "") for ip in (ev.src_ip, ev.dst_ip) if ip}
+                touched = self._sensor_event_endpoint_hosts(ev)
                 if touched & pruned_hosts and not touched & linked:
                     continue
                 kept.append(pid)

@@ -104,6 +104,7 @@ class TestTAAndAdjudicator(unittest.TestCase):
             )
             cfg = PipelineConfig.load(profile="default")
             cfg.detectors["use_a_board_prior"] = False
+            cfg.harness["enable_agent_harness"] = False
 
             with mock.patch("submission_agent.llm.client.OpenAICompatClient.chat_completion", side_effect=responses):
                 code, meta = run_scenarios(

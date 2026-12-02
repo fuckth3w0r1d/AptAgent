@@ -23,7 +23,7 @@
     "timeout_seconds": 120,
     "high_effort_timeout_seconds": 210,
     "max_retries": 2,
-    "max_inflight_requests": 4,
+    "max_inflight_requests": 9,
     "max_tokens": 3072,
     "temperature": 0.0,
     "roles": {
@@ -50,12 +50,6 @@
         "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
         "max_tokens": 3072
-      },
-      "arbiter": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "reasoning_effort": "high",
-        "max_tokens": 4096
       },
       "ta_specialist": {
         "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],

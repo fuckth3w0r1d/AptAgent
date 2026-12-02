@@ -113,16 +113,25 @@ class BudgetTracker:
         default_per_scenario_cny: float = 1.0,
         tail_reserve_per_scenario: float = 0.12,
         max_per_scenario_cny: float = 1.35,
+        available_pool_cny: float | None = None,
+        scenario_workers: int = 1,
     ) -> float:
         rem = max(1, int(remaining_scenarios))
         rem_cny = self.remaining_cny
+        if available_pool_cny is not None:
+            rem_cny = min(rem_cny, max(0.0, float(available_pool_cny)))
         if rem_cny <= 0.0:
             return 0.0
         fair_share = rem_cny / rem
         tail_reserve = tail_reserve_per_scenario * max(0, rem - 1)
         pool_cap = max(fair_share, rem_cny - tail_reserve)
         cap_from_default = max(0.0, float(default_per_scenario_cny)) * 1.65
-        return max(0.0, min(rem_cny, pool_cap, fair_share * 1.65, max_per_scenario_cny, cap_from_default))
+        workers = max(1, int(scenario_workers))
+        burst_mult = 1.0 if rem <= workers else 1.35
+        return max(
+            0.0,
+            min(rem_cny, pool_cap, fair_share * burst_mult, max_per_scenario_cny, cap_from_default),
+        )
 
     def allocate_scenario_time_seconds(
         self,

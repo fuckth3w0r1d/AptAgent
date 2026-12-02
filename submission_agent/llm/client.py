@@ -72,6 +72,7 @@ class CallOutcome:
     response: LLMResponse | None
     timed_out: bool = False
     error: str = ""
+    charged_cny: float = 0.0
 
 
 class _SSEDeadlineError(TimeoutError):
@@ -262,17 +263,11 @@ class OpenAICompatClient:
 
         try:
             while retry_count <= self.max_retries and compat_switches <= 2:
-                remaining_cap = self.budget.remaining_seconds - 5.0
+                pre_cap = self.budget.remaining_seconds - 5.0
                 if max_wait_seconds is not None:
-                    remaining_cap = min(remaining_cap, max_wait_seconds)
-                base_timeout = (
-                    self.high_effort_timeout_seconds
-                    if safe_effort in {"high", "max"}
-                    else self.timeout_seconds
-                )
-                req_timeout = min(base_timeout, remaining_cap)
-                if req_timeout <= 5.0:
-                    logger.warning("Skipping LLM call: insufficient remaining time (%.1fs).", req_timeout)
+                    pre_cap = min(pre_cap, max_wait_seconds)
+                if pre_cap <= 5.0:
+                    logger.warning("Skipping LLM call: insufficient remaining time (%.1fs).", pre_cap)
                     return CallOutcome(response=None, timed_out=False, error="insufficient_time")
 
                 req_payload = dict(payload)
@@ -289,47 +284,63 @@ class OpenAICompatClient:
                     headers=headers,
                     method="POST",
                 )
-                if use_stream:
-                    sock_timeout = (
-                        min(165.0, req_timeout)
-                        if safe_effort in {"high", "max"}
-                        else min(75.0, req_timeout)
-                    )
-                else:
-                    sock_timeout = req_timeout
-                req_start = time.monotonic()
-                deadline = req_start + req_timeout
-                content_grace = min(30.0, max(0.0, remaining_cap - req_timeout))
+
+                sem_wait = max(1.0, pre_cap - 5.0)
+                if not self._inflight_sem.acquire(timeout=sem_wait):
+                    logger.warning("Skipping LLM call: inflight semaphore wait exceeded %.1fs.", sem_wait)
+                    return CallOutcome(response=None, timed_out=False, error="semaphore_timeout")
 
                 try:
-                    with (
-                        self._inflight_sem,
-                        urllib.request.urlopen(request, timeout=sock_timeout) as resp,
-                    ):
-                            ctype = ""
-                            if hasattr(resp, "headers") and resp.headers is not None:
-                                ctype = str(resp.headers.get("Content-Type") or "").lower()
-                            reasoning_chars = 0
-                            if use_stream and "text/event-stream" in ctype:
-                                content, reasoning_chars, usage = _read_sse_stream(
-                                    resp,
-                                    deadline=deadline,
-                                    content_grace_seconds=content_grace,
-                                )
+                    remaining_cap = self.budget.remaining_seconds - 5.0
+                    if max_wait_seconds is not None:
+                        remaining_cap = min(remaining_cap, max_wait_seconds)
+                    base_timeout = (
+                        self.high_effort_timeout_seconds
+                        if safe_effort in {"high", "max"}
+                        else self.timeout_seconds
+                    )
+                    req_timeout = min(base_timeout, remaining_cap)
+                    if req_timeout <= 5.0:
+                        logger.warning("Skipping LLM call after queue wait: insufficient remaining time (%.1fs).", req_timeout)
+                        return CallOutcome(response=None, timed_out=False, error="insufficient_time")
+
+                    if use_stream:
+                        sock_timeout = (
+                            min(165.0, req_timeout)
+                            if safe_effort in {"high", "max"}
+                            else min(75.0, req_timeout)
+                        )
+                    else:
+                        sock_timeout = req_timeout
+                    req_start = time.monotonic()
+                    deadline = req_start + req_timeout
+                    content_grace = min(30.0, max(0.0, remaining_cap - req_timeout))
+
+                    with urllib.request.urlopen(request, timeout=sock_timeout) as resp:
+                        ctype = ""
+                        if hasattr(resp, "headers") and resp.headers is not None:
+                            ctype = str(resp.headers.get("Content-Type") or "").lower()
+                        reasoning_chars = 0
+                        if use_stream and "text/event-stream" in ctype:
+                            content, reasoning_chars, usage = _read_sse_stream(
+                                resp,
+                                deadline=deadline,
+                                content_grace_seconds=content_grace,
+                            )
+                        else:
+                            raw_text = resp.read().decode("utf-8", errors="replace")
+                            if raw_text.lstrip().startswith("data:"):
+                                content, reasoning_chars, usage = _parse_sse_text(raw_text)
                             else:
-                                raw_text = resp.read().decode("utf-8", errors="replace")
-                                if raw_text.lstrip().startswith("data:"):
-                                    content, reasoning_chars, usage = _parse_sse_text(raw_text)
-                                else:
-                                    data = json.loads(raw_text)
-                                    choices = data.get("choices") or []
-                                    content = ""
-                                    if choices and isinstance(choices[0], dict):
-                                        msg = choices[0].get("message") or {}
-                                        content = str(msg.get("content") or "")
-                                        r_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
-                                        reasoning_chars = len(r_txt)
-                                    usage = data.get("usage") or {}
+                                data = json.loads(raw_text)
+                                choices = data.get("choices") or []
+                                content = ""
+                                if choices and isinstance(choices[0], dict):
+                                    msg = choices[0].get("message") or {}
+                                    content = str(msg.get("content") or "")
+                                    r_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                                    reasoning_chars = len(r_txt)
+                                usage = data.get("usage") or {}
                     prompt_tokens = int(usage.get("prompt_tokens") or approx_in_tokens)
                     completion_tokens = _resolve_completion_tokens(
                         usage=usage,
@@ -362,7 +373,7 @@ class OpenAICompatClient:
                         reasoning_chars=reasoning_chars,
                         latency_seconds=round(latency_s, 2),
                     )
-                    return CallOutcome(response=llm_resp, timed_out=False)
+                    return CallOutcome(response=llm_resp, timed_out=False, charged_cny=cost_cny)
                 except urllib.error.HTTPError as err:
                     status = err.code
                     detail = ""
@@ -405,25 +416,27 @@ class OpenAICompatClient:
                     self.last_call_timed_out = True
                     obs_tokens = (err.reasoning_chars + err.content_chars) // 3
                     charged_out = max(400, obs_tokens) if obs_tokens > 0 else expected_out_tokens
-                    self.budget.settle(reserved, model, approx_in_tokens, charged_out)
+                    charged = self.budget.settle(reserved, model, approx_in_tokens, charged_out)
                     settled = True
                     logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
-                    return CallOutcome(response=None, timed_out=True, error=last_err)
+                    return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except TimeoutError as err:
                     last_err = f"{type(err).__name__}: {err}"
                     self.last_call_timed_out = True
-                    self.budget.settle(reserved, model, approx_in_tokens, expected_out_tokens)
+                    charged = self.budget.settle(reserved, model, approx_in_tokens, expected_out_tokens)
                     settled = True
                     logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
-                    return CallOutcome(response=None, timed_out=True, error=last_err)
+                    return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except (urllib.error.URLError, json.JSONDecodeError, OSError) as err:
                     last_err = f"{type(err).__name__}: {err}"
                     if isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError):
                         self.last_call_timed_out = True
-                        self.budget.settle(reserved, model, approx_in_tokens, expected_out_tokens)
+                        charged = self.budget.settle(reserved, model, approx_in_tokens, expected_out_tokens)
                         settled = True
                         logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
-                        return CallOutcome(response=None, timed_out=True, error=last_err)
+                        return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
+                finally:
+                    self._inflight_sem.release()
 
                 if retry_count < self.max_retries:
                     backoff = min(12.0, 1.8 * (2**retry_count) + random.uniform(0.2, 1.1))

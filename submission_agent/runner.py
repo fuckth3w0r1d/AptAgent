@@ -210,18 +210,31 @@ def run_scenarios(
 
     state_lock = threading.Lock()
     remaining_counter = total
+    unstarted_counter = total
+    completed_spent_cny = 0.0
+    active_allocs: dict[str, float] = {}
     failures = 0
     run_meta: dict[str, dict[str, Any]] = {}
 
     def _run_one(idx: int, name: str, index_path: Path, data_dir: Path) -> tuple[str, bool, dict[str, Any]]:
-        nonlocal remaining_counter
+        nonlocal remaining_counter, unstarted_counter, completed_spent_cny
         target_dir = answer_root / name
+        scenario_spent_reported = 0.0
         with state_lock:
             remaining = max(1, remaining_counter)
-        scenario_budget = budget.allocate_scenario_budget(
-            remaining,
-            default_per_scenario_cny=cfg.per_scenario_budget_cny,
-        )
+            unstarted = max(1, unstarted_counter)
+            uncommitted_pool = max(
+                0.0,
+                budget.effective_budget_cny - completed_spent_cny - sum(active_allocs.values()),
+            )
+            scenario_budget = budget.allocate_scenario_budget(
+                unstarted,
+                default_per_scenario_cny=cfg.per_scenario_budget_cny,
+                available_pool_cny=uncommitted_pool,
+                scenario_workers=scenario_workers,
+            )
+            active_allocs[name] = scenario_budget
+            unstarted_counter = max(0, unstarted_counter - 1)
         scenario_time_limit = budget.allocate_scenario_time_seconds(
             remaining,
             scenario_workers=scenario_workers,
@@ -251,6 +264,10 @@ def run_scenarios(
                 remaining_scenarios=remaining,
             )
             result = analyzer.analyze(ctx)
+            try:
+                scenario_spent_reported = max(0.0, float(result.metadata.get("scenario_spent_cny", 0.0)))
+            except (TypeError, ValueError):
+                scenario_spent_reported = 0.0
             if result.metadata.get("mode") == "graph_build_failed":
                 empty_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
                 write_prediction_atomic(target_dir / "predict.json", empty_pred)
@@ -297,6 +314,8 @@ def run_scenarios(
             }
         finally:
             with state_lock:
+                active_allocs.pop(name, None)
+                completed_spent_cny += scenario_spent_reported
                 remaining_counter = max(0, remaining_counter - 1)
 
     if scenario_workers > 1 and total > 1:

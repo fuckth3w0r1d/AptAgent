@@ -166,6 +166,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                         max_physical_ids=max_physical_ids,
                         min_time_for_llm=min_time_for_llm,
                         scenario_deadline=scenario_deadline,
+                        scenario_budget_cny=max(0.0, ctx.scenario_budget_cny - scenario_spent),
                     )
                     llm_calls += stage_calls
                     scenario_spent += stage_spent
@@ -320,10 +321,15 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         max_physical_ids: int,
         min_time_for_llm: float,
         scenario_deadline: float | None = None,
+        scenario_budget_cny: float | None = None,
     ) -> tuple[ScenarioPrediction | None, int, float]:
         llm_calls = 0
         spent = 0.0
-        rem_budget = ctx.scenario_budget_cny
+        rem_budget = (
+            max(0.0, float(scenario_budget_cny))
+            if scenario_budget_cny is not None
+            else ctx.scenario_budget_cny
+        )
 
         def _can_use_high_effort() -> bool:
             if rem_budget < 0.05 or ctx.budget.remaining_seconds < min_time_for_llm + 60.0:
