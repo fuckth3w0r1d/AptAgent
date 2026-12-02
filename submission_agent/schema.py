@@ -1,5 +1,3 @@
-"""Core domain dataclasses shared across parsers, detectors, correlators, and LLMs."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -9,8 +7,6 @@ from typing import Any
 
 @dataclass(frozen=True, slots=True)
 class IndexedRef:
-    """One entry from ``Label_Index.json``."""
-
     physical_id: str
     filepath: str
     linenumber: int
@@ -18,8 +14,6 @@ class IndexedRef:
 
 @dataclass(slots=True)
 class NormalizedEvent:
-    """Unified, memory-compact representation of any heterogeneous log record."""
-
     physical_id: str
     filepath: str
     linenumber: int
@@ -31,6 +25,10 @@ class NormalizedEvent:
     user: str = ""
     pid: str = ""
     ppid: str = ""
+    object_id: str = ""
+    actor_id: str = ""
+    logon_id: str = ""
+    session_id: str = ""
     image_path: str = ""
     parent_image: str = ""
     command_line: str = ""
@@ -73,7 +71,7 @@ class NormalizedEvent:
             return "PROC_TERM"
         if "process:open" in et or et == "sysmon:10":
             return f"PROC_OPEN:{target_name}"
-        if et == "sysmon:8":
+        if "thread:remote_create" in et or et == "sysmon:8":
             return f"REMOTE_THREAD:{target_name}"
         if "module:load" in et or et == "sysmon:7":
             return f"MOD_LOAD:{target_name}"
@@ -102,7 +100,6 @@ class NormalizedEvent:
         return f"{self.event_type or self.source_type}:{target_name or self.dst_ip}"
 
     def searchable_text(self) -> str:
-        """Compact lowercased search string covering key forensic fields."""
         parts = [
             self.event_type,
             self.action,
@@ -142,6 +139,8 @@ class NormalizedEvent:
             if self.dst_port:
                 dst = f"{dst}:{self.dst_port}"
             fields.append(f"dst={dst}")
+        if self.src_ip and self.source_type in {"web_access", "syslog", "win_security", "zeek_conn", "zeek_http", "zeek_smtp"}:
+            fields.append(f"src_ip={self.src_ip}")
         if self.url:
             fields.append(f"url={self.url}")
         if self.summary and not self.command_line:
@@ -154,8 +153,6 @@ class NormalizedEvent:
 
 @dataclass(slots=True)
 class CandidateHit:
-    """Suspicious signal produced by a detector for a single physical record."""
-
     physical_id: str
     detector: str
     rule_id: str
@@ -181,14 +178,11 @@ class AttackChain:
 
 @dataclass(slots=True)
 class ScenarioPrediction:
-    """Structured output of a scenario analyzer before submission serialization."""
-
     ta_physical_ids: dict[str, list[str]] = field(default_factory=dict)
     physical_id_set: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_submission_dict(self) -> dict[str, Any]:
-        """Return ONLY the two top-level keys permitted by ``predict.json``."""
         return {
             "ta_physical_ids": self.ta_physical_ids,
             "physical_id_set": self.physical_id_set,

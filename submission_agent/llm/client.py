@@ -1,5 +1,3 @@
-"""Zero-dependency OpenAI-compatible HTTP client with reasoning_effort & budget control."""
-
 from __future__ import annotations
 
 import json
@@ -19,8 +17,6 @@ logger = get_logger("aptagent.llm")
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
-
-
 _UNSUPPORTED_MODEL_RE = re.compile(
     r"model.*(?:not\s+found|does\s+not\s+exist|unsupported|not\s+supported|unavailable|invalid)"
     r"|(?:supported\s+api\s+model\s+names|unknown\s+model|model_not_found)",
@@ -46,8 +42,6 @@ class LLMResponse:
 
 
 class OpenAICompatClient:
-    """Minimal stdlib OpenAI-compatible ``/chat/completions`` client."""
-
     def __init__(
         self,
         *,
@@ -87,7 +81,7 @@ class OpenAICompatClient:
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
 
         approx_in_tokens = max(100, sum(len(m.get("content", "")) for m in messages) // 3)
-        effort_out_cap = 4200 if safe_effort in {"high", "max"} else (2400 if safe_effort == "medium" else 1400)
+        effort_out_cap = 4200 if safe_effort in {"high", "max"} else (2400 if safe_effort == "medium" else 1600)
         expected_out_tokens = min(max_tokens, effort_out_cap)
         est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
         if not self.budget.can_spend(est_cost):
@@ -123,7 +117,8 @@ class OpenAICompatClient:
 
         last_err = ""
         use_stream = self._stream_supported
-        for attempt in range(self.max_retries + 1):
+        include_effort = True
+        for attempt in range(self.max_retries + 2):
             remaining_cap = self.budget.remaining_seconds - 5.0
             if max_wait_seconds is not None:
                 remaining_cap = min(remaining_cap, max_wait_seconds)
@@ -136,6 +131,8 @@ class OpenAICompatClient:
             if not use_stream:
                 req_payload.pop("stream", None)
                 req_payload.pop("stream_options", None)
+            if not include_effort:
+                req_payload.pop("reasoning_effort", None)
             body_bytes = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
 
             request = urllib.request.Request(
@@ -144,19 +141,20 @@ class OpenAICompatClient:
                 headers=headers,
                 method="POST",
             )
-            sock_timeout = min(35.0, req_timeout) if use_stream else req_timeout
+            sock_timeout = min(40.0, req_timeout) if use_stream else req_timeout
             deadline = time.monotonic() + req_timeout
             try:
                 with urllib.request.urlopen(request, timeout=sock_timeout) as resp:
                     ctype = ""
                     if hasattr(resp, "headers") and resp.headers is not None:
                         ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    reasoning_chars = 0
                     if use_stream and "text/event-stream" in ctype:
-                        content, usage = _read_sse_stream(resp, deadline=deadline)
+                        content, reasoning_chars, usage = _read_sse_stream(resp, deadline=deadline)
                     else:
                         raw_text = resp.read().decode("utf-8", errors="replace")
                         if raw_text.lstrip().startswith("data:"):
-                            content, usage = _parse_sse_text(raw_text)
+                            content, reasoning_chars, usage = _parse_sse_text(raw_text)
                         else:
                             data = json.loads(raw_text)
                             choices = data.get("choices") or []
@@ -164,9 +162,16 @@ class OpenAICompatClient:
                             if choices and isinstance(choices[0], dict):
                                 msg = choices[0].get("message") or {}
                                 content = str(msg.get("content") or "")
+                                r_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                                reasoning_chars = len(r_txt)
                             usage = data.get("usage") or {}
                 prompt_tokens = int(usage.get("prompt_tokens") or approx_in_tokens)
-                completion_tokens = int(usage.get("completion_tokens") or max(1, len(content) // 3))
+                completion_tokens = _resolve_completion_tokens(
+                    usage=usage,
+                    content=content,
+                    reasoning_chars=reasoning_chars,
+                    effort=safe_effort,
+                )
                 cost_cny = self.budget.record_usage(model, prompt_tokens, completion_tokens)
                 return LLMResponse(
                     content=content,
@@ -193,6 +198,9 @@ class OpenAICompatClient:
                     use_stream = False
                     self._stream_supported = False
                     continue
+                if include_effort and status in (400, 422) and "reasoning_effort" in detail.lower():
+                    include_effort = False
+                    continue
                 if 400 <= status < 500 and status != 429:
                     if _is_unsupported_model_error(status, detail):
                         self.unavailable_models.add(model_key)
@@ -211,9 +219,13 @@ class OpenAICompatClient:
                     return None
             except TimeoutError as err:
                 last_err = f"{type(err).__name__}: {err}"
+                self.budget.record_usage(model, approx_in_tokens, expected_out_tokens)
                 break
             except (urllib.error.URLError, json.JSONDecodeError, OSError) as err:
                 last_err = f"{type(err).__name__}: {err}"
+                if isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError):
+                    self.budget.record_usage(model, approx_in_tokens, expected_out_tokens)
+                    break
 
             if attempt < self.max_retries:
                 backoff = min(8.0, 1.5 * (2**attempt))
@@ -224,8 +236,42 @@ class OpenAICompatClient:
         return None
 
 
-def _parse_sse_text(raw_text: str) -> tuple[str, dict[str, Any]]:
+def _resolve_completion_tokens(
+    *,
+    usage: dict[str, Any],
+    content: str,
+    reasoning_chars: int,
+    effort: str,
+) -> int:
+    raw_comp = int(usage.get("completion_tokens") or 0)
+    details = usage.get("completion_tokens_details")
+    reason_tok = int(details.get("reasoning_tokens") or 0) if isinstance(details, dict) else 0
+    if raw_comp > 0:
+        return max(raw_comp, reason_tok)
+    char_est = max(1, (len(content) + reasoning_chars) // 3)
+    if reasoning_chars == 0 and effort != "none":
+        floor = 1200 if effort in {"high", "max"} else 600
+        return max(char_est, floor)
+    return char_est
+
+
+def _extract_delta_pieces(chunk: dict[str, Any]) -> tuple[str, int]:
+    choices = chunk.get("choices")
+    if not (isinstance(choices, list) and choices and isinstance(choices[0], dict)):
+        return "", 0
+    delta = choices[0].get("delta")
+    if not isinstance(delta, dict):
+        return "", 0
+    piece = delta.get("content")
+    text = piece if isinstance(piece, str) else ""
+    r_piece = delta.get("reasoning_content") or delta.get("reasoning")
+    r_len = len(r_piece) if isinstance(r_piece, str) else 0
+    return text, r_len
+
+
+def _parse_sse_text(raw_text: str) -> tuple[str, int, dict[str, Any]]:
     parts: list[str] = []
+    reasoning_chars = 0
     usage: dict[str, Any] = {}
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
@@ -240,18 +286,16 @@ def _parse_sse_text(raw_text: str) -> tuple[str, dict[str, Any]]:
             continue
         if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
             usage = chunk["usage"]
-        choices = chunk.get("choices")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            delta = choices[0].get("delta")
-            if isinstance(delta, dict):
-                piece = delta.get("content")
-                if isinstance(piece, str) and piece:
-                    parts.append(piece)
-    return "".join(parts), usage
+        text, r_len = _extract_delta_pieces(chunk)
+        if text:
+            parts.append(text)
+        reasoning_chars += r_len
+    return "".join(parts), reasoning_chars, usage
 
 
-def _read_sse_stream(resp: Any, *, deadline: float) -> tuple[str, dict[str, Any]]:
+def _read_sse_stream(resp: Any, *, deadline: float) -> tuple[str, int, dict[str, Any]]:
     parts: list[str] = []
+    reasoning_chars = 0
     usage: dict[str, Any] = {}
     for raw_line in resp:
         if time.monotonic() > deadline:
@@ -268,14 +312,11 @@ def _read_sse_stream(resp: Any, *, deadline: float) -> tuple[str, dict[str, Any]
             continue
         if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
             usage = chunk["usage"]
-        choices = chunk.get("choices")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            delta = choices[0].get("delta")
-            if isinstance(delta, dict):
-                piece = delta.get("content")
-                if isinstance(piece, str) and piece:
-                    parts.append(piece)
-    return "".join(parts), usage
+        text, r_len = _extract_delta_pieces(chunk)
+        if text:
+            parts.append(text)
+        reasoning_chars += r_len
+    return "".join(parts), reasoning_chars, usage
 
 
 def strip_thinking_tags(text: str) -> str:

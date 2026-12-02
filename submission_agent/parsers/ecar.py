@@ -36,16 +36,18 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     dst_ip = normalize_ip(props.get("dst_ip") or props.get("dest_ip") or props.get("remote_ip"))
     dst_port = clean_str(props.get("dst_port") or props.get("dest_port") or props.get("remote_port"))
 
-    uid = clean_str(props.get("logon_id") or raw.get("objectID") or raw.get("id"))
+    object_id = clean_str(raw.get("objectID"))
+    actor_id = clean_str(raw.get("actorID"))
+    logon_id = clean_str(props.get("logon_id")).lower()
+    session_id = clean_str(props.get("session_id"))
+    uid = logon_id or object_id or clean_str(raw.get("id"))
     net_summary = f"{src_ip}:{src_port}->{dst_ip}:{dst_port}" if (src_ip or dst_ip) else ""
 
     extra: dict[str, Any] = {}
     for key in (
-        "logon_id",
         "logon_type",
         "logon_guid",
         "outcome",
-        "session_id",
         "registry_value",
         "value",
         "granted_access",
@@ -55,6 +57,7 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
         "direction",
         "protocol",
         "l4protocol",
+        "session_type",
     ):
         val = props.get(key)
         if val not in (None, "", "-"):
@@ -89,6 +92,10 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
         user=clean_str(raw.get("principal")),
         pid=clean_str(raw.get("pid")),
         ppid=clean_str(raw.get("ppid")),
+        object_id=object_id,
+        actor_id=actor_id,
+        logon_id=logon_id,
+        session_id=session_id,
         image_path=image_path,
         parent_image=parent_image,
         command_line=command_line,

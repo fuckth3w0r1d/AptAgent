@@ -1,11 +1,3 @@
-"""Official competition model catalog, pricing table, and reasoning_effort guards.
-
-Model names, prices (CNY per 1M tokens), and valid ``reasoning_effort`` sets
-are derived directly from ``competition-rule.md`` (section 2.4) and the starter
-kit README (section 10). Where the two documents differ, the safer intersection
-is used so API calls never trigger HTTP 400 errors.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -17,7 +9,6 @@ class ModelSpec:
     name: str
     input_cny_per_million: float
     output_cny_per_million: float
-    # Safe reasoning_effort values guaranteed not to return 400
     safe_efforts: tuple[str, ...]
     supports_none_off: bool
     default_effort: str = "low"
@@ -56,14 +47,6 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_none_off=True,
         default_effort="low",
     ),
-    "deepseek-v4-flash": ModelSpec(
-        name="deepseek-v4-flash",
-        input_cny_per_million=2.0,
-        output_cny_per_million=8.0,
-        safe_efforts=("none", "low", "high", "max"),
-        supports_none_off=True,
-        default_effort="low",
-    ),
     "hy4": ModelSpec(
         name="hy4",
         input_cny_per_million=6.0,
@@ -80,17 +63,8 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_none_off=False,
         default_effort="low",
     ),
-    "deepseek-v4-pro": ModelSpec(
-        name="deepseek-v4-pro",
-        input_cny_per_million=9.0,
-        output_cny_per_million=27.0,
-        safe_efforts=("low", "medium", "high", "max"),
-        supports_none_off=False,
-        default_effort="low",
-    ),
 }
 
-# Conservative fallback pricing if a new/local test model is injected via OPENAI_MODEL
 _FALLBACK_SPEC = ModelSpec(
     name="unknown",
     input_cny_per_million=6.0,
@@ -111,12 +85,10 @@ def get_model_spec(model_name: str) -> ModelSpec:
 
 
 def safe_reasoning_effort(model_name: str, desired: str) -> str:
-    """Return a guaranteed-valid ``reasoning_effort`` value for ``model_name``."""
     spec = get_model_spec(model_name)
     val = (desired or "").strip().lower()
     if val in spec.safe_efforts:
         return val
-    # Graceful downgrade/mapping when desired value is unsupported
     if val == "none":
         return "low"
     if val == "medium":
@@ -135,19 +107,31 @@ def select_available_model(
     available_models: Sequence[str],
     preferred_order: Sequence[str],
 ) -> str | None:
-    """Select the highest-priority model present in ``OPENAI_MODEL``."""
-    normalized_avail = [m.strip().lower() for m in available_models if m.strip()]
-    if not normalized_avail:
+    orig_by_low: dict[str, str] = {}
+    orig_by_base: dict[str, str] = {}
+    for m in available_models:
+        s = m.strip()
+        if not s:
+            continue
+        low = s.lower()
+        base = low.rsplit("/", 1)[-1]
+        if low not in orig_by_low:
+            orig_by_low[low] = s
+        if base not in orig_by_base:
+            orig_by_base[base] = s
+    if not orig_by_low:
         return None
-    avail_set = set(normalized_avail)
     for pref in preferred_order:
         cand = pref.strip().lower()
-        if cand in avail_set:
-            return cand
-    # Fall back to cheapest known available model, otherwise first available
-    return min(
-        normalized_avail,
+        if cand in orig_by_low:
+            return orig_by_low[cand]
+        cand_base = cand.rsplit("/", 1)[-1]
+        if cand_base in orig_by_base:
+            return orig_by_base[cand_base]
+    best_low = min(
+        orig_by_low,
         key=lambda m: (
             get_model_spec(m).input_cny_per_million + get_model_spec(m).output_cny_per_million
         ),
     )
+    return orig_by_low[best_low]

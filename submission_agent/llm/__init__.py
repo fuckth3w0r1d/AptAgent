@@ -1,5 +1,3 @@
-"""LLM model catalog, budget guard, OpenAI-compatible client, and prompts."""
-
 from submission_agent.llm.budget import BudgetTracker
 from submission_agent.llm.catalog import (
     MODEL_CATALOG,
@@ -10,33 +8,25 @@ from submission_agent.llm.catalog import (
     select_available_model,
 )
 from submission_agent.llm.client import LLMResponse, OpenAICompatClient, extract_json_object
-from submission_agent.llm.prompts import (
-    PROMPT_VERSION,
-    SYSTEM_CHAIN_VERIFIER_PROMPT,
-    SYSTEM_INVESTIGATOR_PROMPT,
-    SYSTEM_TA_MAPPER_PROMPT,
-    SYSTEM_VERIFIER_PROMPT,
-    build_chain_verification_messages,
-    build_investigator_initial_messages,
-    build_strong_verifier_messages,
-    build_ta_mapper_messages,
+from submission_agent.llm.cluster_prompts import (
+    ATTACK_V19_TAXONOMY,
+    SYSTEM_CLUSTER_TRIAGE_PROMPT,
+    SYSTEM_EVENT_ADJUDICATOR_PROMPT,
+    build_cluster_triage_messages,
+    build_event_adjudicator_messages,
 )
 
 __all__ = [
+    "ATTACK_V19_TAXONOMY",
     "BudgetTracker",
     "LLMResponse",
     "MODEL_CATALOG",
     "ModelSpec",
     "OpenAICompatClient",
-    "PROMPT_VERSION",
-    "SYSTEM_CHAIN_VERIFIER_PROMPT",
-    "SYSTEM_INVESTIGATOR_PROMPT",
-    "SYSTEM_TA_MAPPER_PROMPT",
-    "SYSTEM_VERIFIER_PROMPT",
-    "build_chain_verification_messages",
-    "build_investigator_initial_messages",
-    "build_strong_verifier_messages",
-    "build_ta_mapper_messages",
+    "SYSTEM_CLUSTER_TRIAGE_PROMPT",
+    "SYSTEM_EVENT_ADJUDICATOR_PROMPT",
+    "build_cluster_triage_messages",
+    "build_event_adjudicator_messages",
     "estimate_cost_cny",
     "extract_json_object",
     "get_model_spec",

@@ -38,7 +38,7 @@ TAR_FILE="${OUT_DIR}/${BASE_NAME}_${TAG}.tar"
 echo "[1/4] 同步依赖并运行单元测试..."
 UV_BIN=$(command -v uv 2>/dev/null || (test -x "$HOME/.local/bin/uv" && echo "$HOME/.local/bin/uv") || true)
 if [ -n "$UV_BIN" ] && [ -f "$ROOT/uv.lock" ]; then
-  "$UV_BIN" export --frozen --no-dev --no-hashes --no-emit-project -o "$ROOT/requirements.txt"
+  (cd "$ROOT" && "$UV_BIN" export --frozen --no-dev --no-hashes --no-emit-project -o requirements.txt)
   "$UV_BIN" run python -m unittest discover -s "$ROOT/tests" -v
 else
   python3 -m unittest discover -s "$ROOT/tests" -v

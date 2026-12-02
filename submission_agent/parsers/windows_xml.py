@@ -132,13 +132,18 @@ def parse_windows_xml_record(
     domain = clean_str(
         data.get("QueryName") or data.get("DestinationHostname") or data.get("TargetServerName")
     )
-    uid = clean_str(
-        data.get("ProcessGuid")
-        or data.get("SourceProcessGUID")
-        or data.get("TargetLogonId")
-        or data.get("SubjectLogonId")
-        or data.get("LogonGuid")
-    )
+
+    object_id = clean_str(data.get("ProcessGuid") or data.get("SourceProcessGUID")).lower()
+    actor_id = clean_str(data.get("ParentProcessGuid")).lower()
+    if resolved_source == "win_security" and event_id == "4624":
+        logon_id = clean_str(data.get("TargetLogonId") or data.get("SubjectLogonId")).lower()
+    else:
+        logon_id = clean_str(
+            data.get("LogonId")
+            or data.get("SubjectLogonId")
+            or data.get("TargetLogonId")
+        ).lower()
+    uid = object_id or logon_id or clean_str(data.get("LogonGuid")).lower()
 
     extra: dict[str, Any] = {"event_id": event_id}
     if channel:
@@ -153,6 +158,8 @@ def parse_windows_xml_record(
         "TargetServerName",
         "TargetLogonId",
         "SubjectLogonId",
+        "TargetProcessGuid",
+        "TargetProcessGUID",
         "TicketEncryptionType",
         "TicketOptions",
         "PreAuthType",
@@ -222,6 +229,9 @@ def parse_windows_xml_record(
         user=user,
         pid=pid,
         ppid=ppid,
+        object_id=object_id,
+        actor_id=actor_id,
+        logon_id=logon_id,
         image_path=image_path,
         parent_image=parent_image,
         command_line=command_line,

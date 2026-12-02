@@ -37,9 +37,11 @@ def parse_zeek_record(
         raw.get("uid")
         or (conn_uids[0] if isinstance(conn_uids, list) and conn_uids else "")
         or (dhcp_uids[0] if isinstance(dhcp_uids, list) and dhcp_uids else "")
-        or raw.get("fuid")
-        or raw.get("id")
     )
+    object_id = clean_str(raw.get("fuid") or raw.get("id"))
+    if not uid:
+        uid = object_id
+
     domain = clean_str(
         raw.get("query")
         or raw.get("server_name")
@@ -84,15 +86,18 @@ def parse_zeek_record(
         "rcode_name",
         "qtype_name",
         "mime_type",
+        "source",
         "md5",
         "sha1",
         "sha256",
         "mailfrom",
         "rcptto",
         "subject",
+        "helo",
         "certificate.subject",
         "certificate.issuer",
         "fuid",
+        "conn_uids",
         "cert_chain_fuids",
         "ja3",
         "ja3s",
@@ -153,6 +158,7 @@ def parse_zeek_record(
         event_type=f"zeek:{zeek_stream}",
         action=action,
         user=user,
+        object_id=object_id,
         target_path=target_path,
         src_ip=src_ip,
         src_port=src_port,

@@ -1,0 +1,6 @@
+{
+  "profile_name": "leave_one_out",
+  "detectors": {
+    "use_a_board_prior": false
+  }
+}

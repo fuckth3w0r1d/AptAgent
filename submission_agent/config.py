@@ -1,5 +1,3 @@
-"""Configuration loading from JSON profiles and platform environment variables."""
-
 from __future__ import annotations
 
 import json
@@ -10,7 +8,6 @@ from typing import Any
 
 
 def parse_openai_models(raw_value: str | None) -> list[str]:
-    """Parse ``OPENAI_MODEL`` strictly using ``json.loads`` per competition rules."""
     raw = (raw_value or "").strip()
     if not raw:
         return []
@@ -27,8 +24,6 @@ def parse_openai_models(raw_value: str | None) -> list[str]:
 
 @dataclass(slots=True)
 class RuntimeEnv:
-    """Platform-injected environment contract."""
-
     answer_path: str
     data_path: str
     openai_base_url: str
@@ -65,10 +60,8 @@ class LLMRoleConfig:
 
 @dataclass(slots=True)
 class PipelineConfig:
-    """Declarative experiment/runtime configuration loaded from ``configs/``."""
-
     profile_name: str = "default"
-    analyzer: str = "investigative"
+    analyzer: str = "novelty_cluster"
     enable_llm: bool = True
     max_budget_cny: float = 3.0
     per_scenario_budget_cny: float = 0.14
@@ -111,7 +104,6 @@ class PipelineConfig:
             override = json.loads(explicit_path.read_text(encoding="utf-8"))
             merged = _deep_merge(merged, override)
 
-        # Ordered layered patch overlays (CLI --patch and/or AGENT_CONFIG_PATCHES)
         all_patches: list[Path] = []
         env_patches = env.get("AGENT_CONFIG_PATCHES", "").strip()
         if env_patches:
@@ -122,7 +114,6 @@ class PipelineConfig:
             override = json.loads(ppath.read_text(encoding="utf-8"))
             merged = _deep_merge(merged, override)
 
-        # Environment variable overrides for operational safety tuning
         if env.get("AGENT_ENABLE_LLM", "").strip():
             merged["enable_llm"] = env["AGENT_ENABLE_LLM"].strip().lower() in {
                 "1",
@@ -137,7 +128,7 @@ class PipelineConfig:
 
         return cls(
             profile_name=str(merged.get("profile_name", selected_profile or "default")),
-            analyzer=str(merged.get("analyzer", "investigative")),
+            analyzer=str(merged.get("analyzer", "novelty_cluster")),
             enable_llm=bool(merged.get("enable_llm", True)),
             max_budget_cny=float(merged.get("max_budget_cny", 3.0)),
             per_scenario_budget_cny=float(merged.get("per_scenario_budget_cny", 0.14)),
@@ -171,7 +162,7 @@ class PipelineConfig:
         models = (
             _resolve_model_list(role_cfg)
             or _resolve_model_list(llm_cfg)
-            or ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"]
+            or ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"]
         )
         routine_models = (
             _resolve_model_list(role_cfg, key="routine_models")
@@ -189,10 +180,10 @@ class PipelineConfig:
                 role_cfg.get("reasoning_effort", llm_cfg.get("reasoning_effort", "low"))
             ).strip().lower(),
             model_reasoning_effort=merged_efforts,
-            max_tokens=int(role_cfg.get("max_tokens", llm_cfg.get("max_tokens", 2400))),
+            max_tokens=int(role_cfg.get("max_tokens", llm_cfg.get("max_tokens", 3072))),
             temperature=temperature,
             max_events_in_prompt=int(
-                role_cfg.get("max_events_in_prompt", llm_cfg.get("max_events_in_prompt", 60))
+                role_cfg.get("max_events_in_prompt", llm_cfg.get("max_events_in_prompt", 120))
             ),
             routine_models=routine_models,
         )
@@ -202,7 +193,6 @@ class PipelineConfig:
         configured = env.get("AGENT_CONFIG_DIR", "").strip()
         if configured:
             return Path(configured)
-        # Fallback: repository root configs/ relative to this file
         return Path(__file__).resolve().parent.parent / "configs"
 
 

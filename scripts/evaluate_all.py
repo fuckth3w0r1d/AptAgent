@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Run AptAgent across training scenarios and score with official score_predictions_v2.py."""
-
 from __future__ import annotations
 
 import argparse
@@ -20,20 +18,12 @@ from submission_agent.runner import discover_scenarios, run_scenarios
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run and evaluate AptAgent on local training scenarios.")
-    parser.add_argument("--data-dir", type=Path, default=Path("train"), help="Directory containing training scenarios")
+    parser = argparse.ArgumentParser(description="Run and evaluate AptAgent on local scenarios.")
+    parser.add_argument("--data-dir", type=Path, default=Path("train"), help="Directory containing scenarios")
     parser.add_argument("--output-dir", type=Path, default=Path(".local-output/local"), help="Output directory")
-    parser.add_argument("--profile", default="default", help="Config profile (default / rule_only / hybrid_llm / legacy)")
+    parser.add_argument("--profile", default="default", help="Config profile (default / rule_only / leave_one_out)")
     parser.add_argument("--config", type=Path, default=None, help="Optional explicit JSON config path")
     parser.add_argument("--patch", type=Path, action="append", default=None, help="Repeatable layered JSON patch config")
-    parser.add_argument(
-        "--cache-dir",
-        type=Path,
-        default=Path(".local-output/sqlite-cache"),
-        help="SQLite forensic index cache directory (speeds up repeated local runs); pass --no-cache to disable",
-    )
-    parser.add_argument("--no-cache", action="store_true", help="Disable SQLite cache and parse logs from scratch")
-    parser.add_argument("--no-trace", action="store_true", help="Disable trace.jsonl recording")
     parser.add_argument("--scenario", action="append", default=None, help="Optional scenario name(s) to evaluate")
     parser.add_argument("--skip-run", action="store_true", help="Only score existing predictions in --output-dir")
     return parser.parse_args()
@@ -61,8 +51,6 @@ def main() -> int:
             config=cfg,
             runtime_env=env,
             scenario_filter=scenario_filter,
-            cache_dir=None if args.no_cache else args.cache_dir,
-            trace_dir=None if args.no_trace else (output_dir / "traces"),
         )
 
     scenarios = discover_scenarios(data_dir)
@@ -97,10 +85,13 @@ def main() -> int:
                 "id_tp": report.get("physical_id_set", {}).get("true_positives", 0),
                 "id_fp": report.get("physical_id_set", {}).get("false_positives", 0),
                 "id_fn": report.get("physical_id_set", {}).get("false_negatives", 0),
+                "submitted_ids": report.get("physical_id_set", {}).get("submitted_ids", 0),
                 "step_score": float(report.get("storyline_attack_steps", {}).get("score", 0.0)),
                 "step_hit": report.get("storyline_attack_steps", {}).get("hit_steps", 0),
                 "step_total": report.get("storyline_attack_steps", {}).get("total_steps", 0),
-                "elapsed_s": meta.get("elapsed_seconds", 0.0),
+                "elapsed_s": float(meta.get("elapsed_seconds", 0.0)),
+                "spent_cny": float(meta.get("scenario_spent_cny", 0.0)),
+                "llm_calls": int(meta.get("llm_calls", 0)),
             }
         )
 
@@ -109,13 +100,15 @@ def main() -> int:
         return 1
 
     mean_score = sum(r["score"] for r in rows) / len(rows)
+    total_cost = sum(r["spent_cny"] for r in rows)
+    total_calls = sum(r["llm_calls"] for r in rows)
     total_elapsed = round(time.monotonic() - t_start, 2)
 
     print("")
     print(f"=== AptAgent Local Benchmark (profile={cfg.profile_name}, analyzer={cfg.analyzer}) ===")
     header = (
-        f"{'Scenario':<20} | {'Score':>6} | {'F1_TA (hit/sub/g)':>18} | "
-        f"{'F1_ID (TP/FP/FN)':>19} | {'Step (hit/tot, P_ID)':>21} | {'Time':>6}"
+        f"{'Scenario':<36} | {'Score':>6} | {'F1_TA (h/s/g)':>15} | "
+        f"{'F1_ID (TP/FP/FN)':>18} | {'Step (h/t, P)':>15} | {'Cost':>7} | {'Time':>6}"
     )
     print(header)
     print("-" * len(header))
@@ -124,17 +117,22 @@ def main() -> int:
         id_str = f"{r['id_f1']:.3f} ({r['id_tp']}/{r['id_fp']}/{r['id_fn']})"
         st_str = f"{r['step_score']:.3f} ({r['step_hit']}/{r['step_total']}, {r['id_p']:.2f})"
         print(
-            f"{r['scenario']:<20} | {r['score']:6.2f} | {ta_str:>18} | "
-            f"{id_str:>19} | {st_str:>21} | {r['elapsed_s']:5.1f}s"
+            f"{r['scenario']:<36} | {r['score']:6.2f} | {ta_str:>15} | "
+            f"{id_str:>18} | {st_str:>15} | {r['spent_cny']:6.4f} | {r['elapsed_s']:5.1f}s"
         )
     print("-" * len(header))
-    print(f"{'MEAN (' + str(len(rows)) + ' scenarios)':<20} | {mean_score:6.2f} | {'total_wall=' + str(total_elapsed) + 's'}")
+    print(
+        f"{'MEAN (' + str(len(rows)) + ' scenarios)':<36} | {mean_score:6.2f} | "
+        f"calls={total_calls} cost={total_cost:.4f} CNY wall={total_elapsed}s"
+    )
     print("")
 
     summary = {
         "profile": cfg.profile_name,
         "analyzer": cfg.analyzer,
         "mean_score": round(mean_score, 4),
+        "total_cost_cny": round(total_cost, 6),
+        "total_llm_calls": total_calls,
         "total_elapsed_seconds": total_elapsed,
         "scenarios": rows,
     }

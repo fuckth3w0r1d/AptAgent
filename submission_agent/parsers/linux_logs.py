@@ -42,109 +42,10 @@ _SYSLOG_USERMOD_RE = re.compile(
     r"\b(?:new\s+user|add\s+user|changed\s+user)\s*:\s*name=([A-Za-z0-9._-]+)",
     re.IGNORECASE,
 )
-_AUDIT_HEAD_RE = re.compile(r"^type=([A-Z0-9_]+)\s+msg=audit\((\d+(?:\.\d+)?):(\d+)\):\s*(.*)$")
-_AUDIT_KV_RE = re.compile(r'\b([A-Za-z0-9_]+)=("[^"]*"|\S+)')
-_HEX_ARG_RE = re.compile(r"^[0-9A-Fa-f]{4,}$")
-
-
-def _decode_audit_value(raw_val: str, *, allow_hex: bool = False) -> str:
-    if len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"':
-        return raw_val[1:-1]
-    if allow_hex and len(raw_val) % 2 == 0 and _HEX_ARG_RE.fullmatch(raw_val):
-        try:
-            decoded = bytes.fromhex(raw_val).decode("utf-8", errors="replace").replace("\x00", " ").strip()
-            if decoded and sum(c.isprintable() or c.isspace() for c in decoded) / len(decoded) >= 0.85:
-                return " ".join(decoded.split())
-        except ValueError:
-            pass
-    return raw_val
-
-
-def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
-    line = str(raw.get("raw_text", "")).strip()
-    host = normalize_host("", ref.filepath)
-    m = _AUDIT_HEAD_RE.match(line)
-    if not m:
-        return parse_syslog_record(ref, raw)
-
-    rec_type, ts_str, serial, body = m.groups()
-    try:
-        timestamp: float | None = float(ts_str)
-    except ValueError:
-        timestamp = None
-
-    kv: dict[str, str] = {}
-    for k, v in _AUDIT_KV_RE.findall(body):
-        if k not in kv:
-            kv[k] = v
-
-    uid = f"audit:{serial}"
-    pid = clean_str(kv.get("pid", ""))
-    ppid = clean_str(kv.get("ppid", ""))
-    image_path = clean_str(_decode_audit_value(kv["exe"])) if "exe" in kv else ""
-    target_path = clean_str(_decode_audit_value(kv["name"], allow_hex=True)) if "name" in kv else ""
-    src_ip = normalize_ip(_decode_audit_value(kv["addr"])) if "addr" in kv else ""
-    user = clean_str(
-        _decode_audit_value(kv["acct"])
-        if "acct" in kv
-        else (kv.get("AUID") or kv.get("UID") or kv.get("uid") or "")
-    )
-    if user.lower() in {"unset", "4294967295", "?"}:
-        user = ""
-
-    command_line = ""
-    if rec_type == "EXECVE":
-        arg_items: list[tuple[int, str]] = []
-        for k, v in kv.items():
-            if len(k) >= 2 and k[0] == "a" and k[1:].isdigit():
-                arg_items.append((int(k[1:]), _decode_audit_value(v, allow_hex=True)))
-        arg_items.sort(key=lambda item: item[0])
-        if arg_items:
-            command_line = " ".join(val for _, val in arg_items if val)[:1200]
-            if not image_path and arg_items[0][1]:
-                image_path = arg_items[0][1]
-    elif rec_type == "PROCTITLE" and "proctitle" in kv:
-        command_line = _decode_audit_value(kv["proctitle"], allow_hex=True)[:1200]
-    elif "cmd" in kv:
-        command_line = _decode_audit_value(kv["cmd"], allow_hex=True)[:1200]
-
-    extra: dict[str, Any] = {"audit_type": rec_type, "audit_serial": serial}
-    for key in ("syscall", "comm", "success", "exit", "auid", "euid", "key", "cwd", "nametype"):
-        if key in kv:
-            val = clean_str(_decode_audit_value(kv[key], allow_hex=(key in {"cwd", "comm"})))
-            if val and val != "(null)":
-                extra[key] = val
-
-    detail = command_line or target_path or image_path or body[:220]
-    summary = f"auditd:{rec_type} | {detail}" if detail else f"auditd:{rec_type}"
-
-    return NormalizedEvent(
-        physical_id=ref.physical_id,
-        filepath=ref.filepath,
-        linenumber=ref.linenumber,
-        source_type="auditd",
-        timestamp=timestamp,
-        host=host,
-        event_type=f"auditd:{rec_type}",
-        action=rec_type,
-        user=user,
-        pid=pid,
-        ppid=ppid,
-        image_path=image_path,
-        command_line=command_line,
-        target_path=target_path,
-        src_ip=src_ip,
-        uid=uid,
-        summary=summary,
-        extra=extra,
-    )
 
 
 def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     line = str(raw.get("raw_text", ""))
-    if line.startswith("type=") and " msg=audit(" in line:
-        return parse_auditd_record(ref, raw)
-
     timestamp: float | None = None
     host = normalize_host("", ref.filepath)
     program = ""
@@ -172,6 +73,7 @@ def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
     user = ""
     src_ip = ""
     src_port = ""
+    session_id = ""
     command_line = ""
     extra: dict[str, Any] = {}
     prog_low = program.lower()
@@ -185,7 +87,8 @@ def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
     elif (m_pam := _SYSLOG_PAM_USER_RE.search(message)) is not None:
         user = clean_str(m_pam.group(1))
     elif (m_logind := _SYSLOG_LOGIND_USER_RE.search(message)) is not None:
-        extra["session_id"] = clean_str(m_logind.group(1))
+        session_id = clean_str(m_logind.group(1))
+        extra["session_id"] = session_id
         user = clean_str(m_logind.group(2)).rstrip(".")
     elif (m_sudo := _SYSLOG_SUDO_RE.search(message)) is not None:
         user = clean_str(m_sudo.group(1))
@@ -215,6 +118,7 @@ def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
         action=program,
         user=user,
         pid=pid,
+        session_id=session_id,
         command_line=command_line,
         src_ip=src_ip,
         src_port=src_port,

@@ -1,72 +1,44 @@
 {
   "profile_name": "default",
-  "analyzer": "investigative",
+  "analyzer": "novelty_cluster",
   "enable_llm": true,
   "max_budget_cny": 3.0,
   "per_scenario_budget_cny": 0.14,
   "total_time_limit_seconds": 3300,
   "detectors": {
-    "enabled": ["rules", "sigma", "anomaly"],
-    "min_hit_score": 0.65,
-    "max_rare_count": 4,
-    "max_candidates_per_scenario": 400
-  },
-  "correlator": {
-    "time_window_seconds": 2400.0,
-    "cross_source_window_seconds": 5.0,
-    "expand_process_tree": true,
-    "expand_file_consumers": true,
-    "expand_preceding_login": true,
-    "expand_cross_host": true,
-    "expand_implicit_bridges": true,
-    "tree_expansion_min_score": 0.80,
-    "max_tree_events_per_seed": 60
+    "use_a_board_prior": true
   },
   "harness": {
-    "max_investigation_steps": 5,
-    "max_tool_calls_per_step": 3,
-    "pruner_max_rows": 28,
-    "pruner_max_line_chars": 280,
-    "pruner_max_total_chars": 5200,
-    "enable_strong_verifier": true,
-    "enable_ta_mapper": true
+    "max_clusters_in_prompt": 75,
+    "max_events_in_adjudicator": 120
   },
   "llm": {
-    "models": ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
-    "routine_models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
+    "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+    "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
     "reasoning_effort": "low",
-    "timeout_seconds": 100,
+    "timeout_seconds": 120,
     "max_retries": 1,
-    "max_tokens": 4096,
+    "max_tokens": 3072,
     "temperature": 0.0,
     "roles": {
-      "investigator": {
-        "models": ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
-        "routine_models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
+      "triage": {
+        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
-        "max_tokens": 4096,
-        "max_events_in_prompt": 55
+        "max_tokens": 3072
       },
-      "verifier": {
-        "models": ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
-        "routine_models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
+      "adjudicator": {
+        "models": ["deepseek-v4.1-flash", "glm-5.3", "hy4", "glm-5.3-flash"],
+        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
-        "max_tokens": 6144,
-        "max_events_in_prompt": 80
-      },
-      "ta_mapper": {
-        "models": ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash"],
-        "routine_models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"],
-        "reasoning_effort": "low",
-        "max_tokens": 4096,
-        "max_events_in_prompt": 80
+        "max_tokens": 4096
       }
     }
   },
   "output": {
     "ta_evidence_limit": 3,
-    "min_physical_id_confidence": 0.78,
-    "min_ta_confidence": 0.78,
-    "max_physical_ids": 160
+    "min_high_prior_ta_confidence": 0.60,
+    "min_general_ta_confidence": 0.72,
+    "max_physical_ids": 180
   }
 }

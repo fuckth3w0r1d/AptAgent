@@ -7,7 +7,6 @@ from typing import Any
 from submission_agent.parsers.ecar import parse_ecar_record
 from submission_agent.parsers.index_loader import iter_raw_records_grouped
 from submission_agent.parsers.linux_logs import (
-    parse_auditd_record,
     parse_bash_history_record,
     parse_syslog_record,
     parse_text_fallback,
@@ -100,8 +99,6 @@ class ParserRegistry:
             return lambda ref, raw: parse_windows_xml_record(ref, raw, source_type="win_xml")
         if suffix == ".bash_history":
             return parse_bash_history_record
-        if "audit" in name and suffix == ".log":
-            return parse_auditd_record
         if "web_access" in name or "access.log" in name or "access_log" in name:
             return parse_web_access_record
         if "syslog" in name or suffix == ".log":

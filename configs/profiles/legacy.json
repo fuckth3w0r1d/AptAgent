@@ -1,5 +1,0 @@
-{
-  "profile_name": "legacy",
-  "analyzer": "legacy_keyword",
-  "enable_llm": false
-}

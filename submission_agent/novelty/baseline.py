@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import gzip
+import json
+import os
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from submission_agent.novelty.templates import build_image_key, build_template_key, hash_template
+from submission_agent.parsers import iter_normalized_events
+
+DEFAULT_PRIOR_PATH = Path(__file__).resolve().parent / "a_board_bg_templates.json.gz"
+
+
+def _scan_scenario_templates(args: tuple[str, str, str]) -> tuple[str, dict[str, int], set[str]]:
+    name, index_str, data_str = args
+    counts: Counter[str] = Counter()
+    images: set[str] = set()
+    for ev in iter_normalized_events(Path(index_str), Path(data_str)):
+        tpl = build_template_key(ev)
+        if tpl is not None:
+            h = hash_template(tpl)
+            if counts[h] < 100:
+                counts[h] += 1
+        img_k = build_image_key(ev)
+        if img_k is not None:
+            images.add(hash_template(img_k))
+    return name, dict(counts), images
+
+
+@dataclass(slots=True)
+class CrossScenarioBaseline:
+    num_online_scenarios: int = 0
+    num_prior_scenarios: int = 0
+    prior_df: dict[str, int] = field(default_factory=dict)
+    prior_image_df: dict[str, int] = field(default_factory=dict)
+    online_df: Counter[str] = field(default_factory=Counter)
+    online_image_df: Counter[str] = field(default_factory=Counter)
+    online_total: Counter[str] = field(default_factory=Counter)
+    per_scenario_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    per_scenario_images: dict[str, set[str]] = field(default_factory=dict)
+
+    @classmethod
+    def load_prior(cls, prior_path: Path | None = None) -> tuple[int, dict[str, int], dict[str, int]]:
+        path = prior_path or DEFAULT_PRIOR_PATH
+        if not path.is_file():
+            return 0, {}, {}
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            data = json.load(handle)
+        num_sc = int(data.get("num_scenarios", 0))
+        raw_df = data.get("df", {})
+        raw_img_df = data.get("image_df", {})
+        df_map = {str(k): int(v) for k, v in raw_df.items()} if isinstance(raw_df, dict) else {}
+        img_map = {str(k): int(v) for k, v in raw_img_df.items()} if isinstance(raw_img_df, dict) else {}
+        return num_sc, df_map, img_map
+
+    @classmethod
+    def build(
+        cls,
+        scenarios: list[tuple[str, Path, Path]],
+        *,
+        use_prior: bool = True,
+        prior_path: Path | None = None,
+        max_workers: int | None = None,
+    ) -> CrossScenarioBaseline:
+        prior_n, prior_df, prior_img_df = cls.load_prior(prior_path) if use_prior else (0, {}, {})
+        baseline = cls(
+            num_online_scenarios=len(scenarios),
+            num_prior_scenarios=prior_n,
+            prior_df=prior_df,
+            prior_image_df=prior_img_df,
+        )
+        if not scenarios:
+            return baseline
+
+        tasks = [(name, str(idx_p), str(data_p)) for name, idx_p, data_p in scenarios]
+        workers = max_workers if max_workers is not None else min(len(tasks), max(1, min(os.cpu_count() or 2, 6)))
+        if workers > 1 and len(tasks) > 1:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_scan_scenario_templates, tasks))
+        else:
+            results = [_scan_scenario_templates(t) for t in tasks]
+
+        for name, counts, images in results:
+            baseline.per_scenario_counts[name] = counts
+            baseline.per_scenario_images[name] = images
+            for h, cnt in counts.items():
+                baseline.online_df[h] += 1
+                baseline.online_total[h] += cnt
+            for ih in images:
+                baseline.online_image_df[ih] += 1
+        return baseline
+
+    def scenario_local_count(self, scenario_name: str, tpl_hash: str) -> int:
+        sc = self.per_scenario_counts.get(scenario_name)
+        if sc is None:
+            return 1
+        return sc.get(tpl_hash, 1)
+
+    def other_scenario_df(self, scenario_name: str, tpl_hash: str) -> tuple[int, int]:
+        a_df = self.prior_df.get(tpl_hash, 0)
+        sc = self.per_scenario_counts.get(scenario_name)
+        in_self = 1 if (sc is not None and tpl_hash in sc) else 0
+        b_other = max(0, self.online_df.get(tpl_hash, 0) - in_self)
+        return a_df, b_other
+
+    def is_novel_image(self, scenario_name: str, img_hash: str) -> bool:
+        a_df = self.prior_image_df.get(img_hash, 0)
+        if a_df >= 1:
+            return False
+        sc = self.per_scenario_images.get(scenario_name)
+        in_self = 1 if (sc is not None and img_hash in sc) else 0
+        b_other = max(0, self.online_image_df.get(img_hash, 0) - in_self)
+        total_other = self.num_prior_scenarios + max(0, self.num_online_scenarios - 1)
+        if total_other <= 0:
+            return False
+        if total_other <= 4:
+            return b_other == 0
+        return b_other <= max(1, int(0.10 * total_other))
+
+    def is_strong_background(self, scenario_name: str, tpl_hash: str) -> bool:
+        a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
+        if a_df >= 2:
+            return True
+        total_other = self.num_prior_scenarios + max(0, self.num_online_scenarios - 1)
+        if total_other >= 2:
+            bg_thresh = max(2, int(0.20 * total_other + 0.5))
+            return (a_df + b_other) >= bg_thresh
+        return False
+
+    def novelty_score(
+        self,
+        scenario_name: str,
+        tpl_hash: str,
+        *,
+        local_count: int | None = None,
+        max_novel_local_count: int = 8,
+    ) -> float:
+        lcnt = local_count if local_count is not None else self.scenario_local_count(scenario_name, tpl_hash)
+        a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
+        total_other_scenarios = self.num_prior_scenarios + max(0, self.num_online_scenarios - 1)
+        other_df = a_df + b_other
+
+        if a_df >= 2:
+            return 0.0
+        if self.num_prior_scenarios >= 3 and self.num_online_scenarios <= 1 and a_df >= 1:
+            return 0.0
+
+        if total_other_scenarios >= 2:
+            bg_df_thresh = max(2, int(0.18 * total_other_scenarios + 0.5))
+            if other_df >= bg_df_thresh:
+                return 0.0
+            if other_df >= 1 and lcnt >= 12:
+                return 0.0
+            if other_df >= 1 and total_other_scenarios <= 3:
+                return 0.0
+
+        if lcnt > max_novel_local_count:
+            return 0.0
+
+        if other_df == 0:
+            if lcnt == 1:
+                return 0.95
+            if lcnt <= 3:
+                return 0.88
+            return 0.78
+
+        if other_df == 1 and total_other_scenarios >= 5:
+            return 0.72 if lcnt <= 2 else 0.58
+
+        if other_df == 2 and total_other_scenarios >= 12:
+            return 0.62 if lcnt <= 2 else 0.45
+
+        return 0.0
+
+
+def build_and_save_a_board_prior(
+    train_root: Path,
+    output_path: Path = DEFAULT_PRIOR_PATH,
+) -> dict[str, int]:
+    df: Counter[str] = Counter()
+    image_df: Counter[str] = Counter()
+    num_scenarios = 0
+    for scen_dir in sorted(train_root.iterdir()):
+        if not scen_dir.is_dir():
+            continue
+        index_path = scen_dir / "Label_Index.json"
+        label_path = scen_dir / "Label.json"
+        data_dir = scen_dir / "data"
+        if not (index_path.is_file() and label_path.is_file() and data_dir.is_dir()):
+            continue
+        num_scenarios += 1
+        gold_ids = set(json.loads(label_path.read_text(encoding="utf-8")).get("physical_id_set", []))
+        seen_in_scen: set[str] = set()
+        seen_imgs: set[str] = set()
+        for ev in iter_normalized_events(index_path, data_dir):
+            if ev.physical_id in gold_ids:
+                continue
+            tpl = build_template_key(ev)
+            if tpl is not None:
+                seen_in_scen.add(hash_template(tpl))
+            img_k = build_image_key(ev)
+            if img_k is not None:
+                seen_imgs.add(hash_template(img_k))
+        for h in seen_in_scen:
+            df[h] += 1
+        for ih in seen_imgs:
+            image_df[ih] += 1
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "num_scenarios": num_scenarios,
+        "df": dict(df),
+        "image_df": dict(image_df),
+    }
+    with gzip.open(output_path, "wt", encoding="utf-8") as handle:
+        json.dump(payload, handle, separators=(",", ":"))
+    return {
+        "num_scenarios": num_scenarios,
+        "templates": len(df),
+        "images": len(image_df),
+        "bytes": output_path.stat().st_size,
+    }

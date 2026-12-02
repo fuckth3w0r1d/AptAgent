@@ -1,10 +1,9 @@
-"""Base analyzer interface and strategy registry."""
-
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from submission_agent.config import PipelineConfig, RuntimeEnv
 from submission_agent.llm.budget import BudgetTracker
@@ -14,8 +13,6 @@ from submission_agent.schema import ScenarioPrediction
 
 @dataclass(slots=True)
 class ScenarioRunContext:
-    """All inputs and runtime services available when analyzing one scenario."""
-
     scenario_name: str
     index_path: Path
     data_dir: Path
@@ -30,21 +27,19 @@ class ScenarioRunContext:
     prebuilt_store_path: Path | None = None
     prebuilt_store_temporary: bool = False
     prebuilt_store_from_cache: bool = False
+    cross_scenario_baseline: Any = None
+    remaining_scenarios: int = 1
 
 
 class BaseAnalyzer(ABC):
-    """Pluggable top-level strategy for analyzing an isolated scenario."""
-
     name: str = "base"
 
     @abstractmethod
     def analyze(self, ctx: ScenarioRunContext) -> ScenarioPrediction:
-        """Analyze one scenario and return structured predictions."""
+        pass
 
 
 class AnalyzerRegistry:
-    """Registry allowing config profiles to swap entire analysis strategies."""
-
     _registry: dict[str, type[BaseAnalyzer]] = {}
 
     @classmethod
