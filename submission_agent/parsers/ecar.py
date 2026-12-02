@@ -48,11 +48,20 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
         "logon_type",
         "logon_guid",
         "outcome",
+        "status",
+        "status_code",
+        "error",
+        "error_code",
+        "failure_reason",
+        "reason",
+        "sub_status",
+        "result",
         "registry_value",
         "value",
         "granted_access",
         "access_mask",
         "target_pid",
+        "target_process_uuid",
         "call_trace",
         "direction",
         "protocol",
@@ -66,6 +75,9 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     granted = clean_str(props.get("granted_access") or props.get("access_mask"))
     reg_val = clean_str(props.get("registry_value") or props.get("value"))
     logon_type = clean_str(props.get("logon_type"))
+    fail_reason = clean_str(
+        props.get("failure_reason") or props.get("error") or props.get("status_code") or props.get("status")
+    )
     detail_parts = [
         p
         for p in (
@@ -74,6 +86,7 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
             f"val={reg_val}" if reg_val else "",
             f"access={granted}" if granted else "",
             f"logon_type={logon_type}" if logon_type else "",
+            f"status={fail_reason}" if fail_reason else "",
             net_summary,
         )
         if p

@@ -130,7 +130,7 @@ class EvidenceBasket:
         self,
         pid: str,
         *,
-        max_len: int = 280,
+        max_len: int = 400,
         is_discovery: bool = False,
         pid_to_clusters: dict[str, list[str]] | None = None,
     ) -> str:

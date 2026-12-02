@@ -113,6 +113,9 @@ def parse_windows_xml_record(
         or data.get("ParentCommandLine")
         or (script_block[:1200] if script_block else "")
     )
+    share_name = clean_str(data.get("ShareName"))
+    rel_target = clean_str(data.get("RelativeTargetName"))
+    share_target = f"{share_name}\\{rel_target}" if (share_name and rel_target) else (share_name or rel_target)
     target_path = clean_str(
         data.get("TargetFilename")
         or data.get("TargetObject")
@@ -123,17 +126,25 @@ def parse_windows_xml_record(
         or data.get("ImagePath")
         or data.get("TaskName")
         or data.get("ServiceName")
+        or share_target
         or (unnamed_vals[0] if unnamed_vals and ("\\" in unnamed_vals[0] or "/" in unnamed_vals[0]) else "")
     )
-    src_ip = normalize_ip(data.get("SourceIp") or data.get("SourceAddress") or data.get("IpAddress"))
-    src_port = clean_str(data.get("SourcePort") or data.get("IpPort"))
+    src_ip = normalize_ip(
+        data.get("SourceIp")
+        or data.get("SourceAddress")
+        or data.get("IpAddress")
+        or data.get("NetworkAddress")
+    )
+    src_port = clean_str(data.get("SourcePort") or data.get("IpPort") or data.get("NetworkPort"))
     dst_ip = normalize_ip(data.get("DestinationIp") or data.get("DestAddress"))
     dst_port = clean_str(data.get("DestinationPort") or data.get("DestPort"))
     domain = clean_str(
         data.get("QueryName") or data.get("DestinationHostname") or data.get("TargetServerName")
     )
 
-    object_id = clean_str(data.get("ProcessGuid") or data.get("SourceProcessGUID")).lower()
+    object_id = clean_str(
+        data.get("ProcessGuid") or data.get("SourceProcessGuid") or data.get("SourceProcessGUID")
+    ).lower()
     actor_id = clean_str(data.get("ParentProcessGuid")).lower()
     if resolved_source == "win_security" and event_id == "4624":
         logon_id = clean_str(data.get("TargetLogonId") or data.get("SubjectLogonId")).lower()
@@ -151,15 +162,27 @@ def parse_windows_xml_record(
     if unnamed_vals:
         extra["unnamed_data"] = unnamed_vals[:6]
     for key in (
+        "ParentCommandLine",
+        "OriginalFileName",
+        "IntegrityLevel",
+        "CurrentDirectory",
+        "Signed",
+        "SignatureStatus",
+        "Signature",
         "LogonType",
         "LogonProcessName",
         "AuthenticationPackageName",
         "WorkstationName",
         "TargetServerName",
         "TargetLogonId",
+        "TargetLinkedLogonId",
         "SubjectLogonId",
         "TargetProcessGuid",
         "TargetProcessGUID",
+        "NetworkAddress",
+        "NetworkPort",
+        "ShareName",
+        "RelativeTargetName",
         "TicketEncryptionType",
         "TicketOptions",
         "PreAuthType",
@@ -181,6 +204,9 @@ def parse_windows_xml_record(
         "QueryResults",
         "RuleName",
         "ScriptBlockText",
+        "ScriptBlockId",
+        "MessageNumber",
+        "MessageTotal",
         "TaskName",
         "TaskContent",
         "PrivilegeList",
@@ -191,6 +217,8 @@ def parse_windows_xml_record(
     ):
         if key in data:
             extra[key] = data[key]
+    if "Contents" in data:
+        extra["Contents"] = data["Contents"][:500]
 
     target_pid = _normalize_pid(data.get("TargetProcessId", ""))
     if target_pid:

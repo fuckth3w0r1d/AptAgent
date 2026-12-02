@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -215,7 +216,7 @@ class HarnessRunner:
 
         repair_msgs = [
             *messages,
-            {"role": "assistant", "content": resp.content[:600]},
+            {"role": "assistant", "content": resp.content[:2000]},
             {"role": "user", "content": _JSON_REPAIR_PROMPT},
         ]
         retry = self._call_role(
@@ -733,7 +734,7 @@ class HarnessRunner:
                     if did_schema_nudge:
                         return self._abort_investigation("empty_query_after_nudge", best_attack, resp.content)
                     did_schema_nudge = True
-                    messages.append({"role": "assistant", "content": resp.content[:600]})
+                    messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                     messages.append(
                         {
                             "role": "user",
@@ -743,7 +744,7 @@ class HarnessRunner:
                     continue
 
                 if tool_turns >= max_tool_turns or self._remaining_scenario_seconds() < 125.0:
-                    messages.append({"role": "assistant", "content": resp.content[:700]})
+                    messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                     messages.append(
                         {
                             "role": "user",
@@ -753,9 +754,9 @@ class HarnessRunner:
                     next_role = "adjudicator"
                     continue
 
-                batch = self.toolbox.execute_batch(calls, max_calls=4, max_total_chars=9000)
+                batch = self.toolbox.execute_batch(calls, max_calls=4, max_total_chars=12000)
                 tool_turns += 1
-                messages.append({"role": "assistant", "content": resp.content[:700]})
+                messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                 if batch.executed_calls == 0 and batch.cached_calls > 0:
                     messages.append(
                         {
@@ -779,7 +780,7 @@ class HarnessRunner:
                             "content": f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n{turn_note}",
                         }
                     )
-                _maybe_compact_messages(messages, max_chars=28000)
+                _maybe_compact_messages(messages, max_chars=85000)
                 next_role = "adjudicator" if tool_turns >= max_tool_turns else "investigator"
                 continue
 
@@ -787,7 +788,7 @@ class HarnessRunner:
                 if did_schema_nudge:
                     return self._abort_investigation("invalid_verdict_after_nudge", best_attack, resp.content)
                 did_schema_nudge = True
-                messages.append({"role": "assistant", "content": resp.content[:600]})
+                messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                 messages.append(
                     {
                         "role": "user",
@@ -810,7 +811,7 @@ class HarnessRunner:
                         if initial_best_attack and initial_best_attack.confirmed_clusters
                         else [c.cluster_id for c in self.strong_signal_clusters[:3]]
                     )
-                    messages.append({"role": "assistant", "content": resp.content[:700]})
+                    messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                     messages.append(
                         {
                             "role": "user",
@@ -842,7 +843,7 @@ class HarnessRunner:
                 did_schema_nudge = True
                 sample_vis = sorted(self.basket.visible_cluster_ids)[:15]
                 rej_note = f" Rejected unknown/unseen cluster IDs: {rejected_cids}." if rejected_cids else ""
-                messages.append({"role": "assistant", "content": resp.content[:600]})
+                messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                 messages.append(
                     {
                         "role": "user",
@@ -882,9 +883,9 @@ class HarnessRunner:
                         txt, _, _ = self.toolbox.inspect_cluster(cluster_id=cc.cluster_id, offset=0, limit=30)
                         expand_blocks.append(f"[OTHER HIGH-SIGNAL CLUSTER ON SAME HOST (may be unrelated)]\n{txt}")
                     joined = "\n\n".join(expand_blocks)
-                    if len(joined) > 9500:
-                        joined = joined[:9460] + "\n... [truncated]"
-                    messages.append({"role": "assistant", "content": resp.content[:700]})
+                    if len(joined) > 12000:
+                        joined = joined[:11960] + "\n... [truncated]"
+                    messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                     messages.append(
                         {
                             "role": "user",
@@ -895,7 +896,7 @@ class HarnessRunner:
                             ),
                         }
                     )
-                    _maybe_compact_messages(messages, max_chars=28000)
+                    _maybe_compact_messages(messages, max_chars=85000)
                     next_role = "adjudicator"
                     continue
 
@@ -1176,7 +1177,35 @@ def _normalize_verdict(raw: Any) -> str:
     return text
 
 
-def _maybe_compact_messages(messages: list[dict[str, str]], *, max_chars: int = 28000) -> None:
+def _serialize_assistant_turn(resp: LLMResponse, data: dict[str, Any] | None) -> str:
+    if isinstance(data, dict) and data:
+        dumped = json.dumps(data, ensure_ascii=False)
+        if len(dumped) <= 6000:
+            return dumped
+        compact: dict[str, Any] = {}
+        for key in (
+            "action",
+            "verdict",
+            "confirmed_clusters",
+            "selected_clusters",
+            "suspect_clusters",
+            "include_event_aliases",
+            "exclude_event_aliases",
+            "calls",
+            "draft_tactics",
+            "tactics",
+            "confidence",
+        ):
+            if key in data:
+                compact[key] = data[key]
+        for skey in ("attack_chain_summary", "attack_summary", "thought_summary"):
+            if skey in data:
+                compact[skey] = str(data[skey])[:600]
+        return json.dumps(compact, ensure_ascii=False)
+    return resp.content[:2000]
+
+
+def _maybe_compact_messages(messages: list[dict[str, str]], *, max_chars: int = 85000) -> None:
     total = sum(len(m.get("content", "")) for m in messages)
     if total <= max_chars or len(messages) <= 6:
         return
@@ -1184,10 +1213,10 @@ def _maybe_compact_messages(messages: list[dict[str, str]], *, max_chars: int = 
         msg = messages[idx]
         if msg.get("role") == "user" and "<TOOL_OUTPUT>" in msg.get("content", ""):
             content = msg["content"]
-            if len(content) > 800:
-                header_lines = [
-                    line
-                    for line in content.splitlines()
+            if len(content) > 1200:
+                header_lines: list[str] = []
+                signal_lines: list[str] = []
+                for line in content.splitlines():
                     if line.startswith(
                         (
                             "[Call ",
@@ -1198,9 +1227,17 @@ def _maybe_compact_messages(messages: list[dict[str, str]], *, max_chars: int = 
                             "trace_lateral_links(",
                             "expand_event_context(",
                         )
-                    )
-                ]
-                compact = "<TOOL_OUTPUT>\n[Compacted earlier tool output]\n" + "\n".join(header_lines[:8]) + "\n</TOOL_OUTPUT>"
+                    ):
+                        header_lines.append(line)
+                    elif "RULE:" in line or "NEW_BIN" in line or "[GRAPH_LINK]" in line:
+                        signal_lines.append(line)
+                kept = header_lines[:10] + signal_lines[:24]
+                compact = (
+                    "<TOOL_OUTPUT>\n"
+                    "[Compacted earlier tool output; all previously shown E# aliases and C### cluster IDs remain valid for citation.]\n"
+                    + "\n".join(kept)
+                    + "\n</TOOL_OUTPUT>"
+                )
                 msg["content"] = compact
                 total = sum(len(m.get("content", "")) for m in messages)
                 if total <= max_chars:

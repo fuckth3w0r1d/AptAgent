@@ -160,6 +160,114 @@ _SYSLOG_SIGNAL_TOKENS = (
     "auditd",
 )
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_TMP_PATH_RE = re.compile(
+    r"(?:/tmp/|/var/tmp/|/dev/shm/|c:/windows/temp/|/appdata/local/temp/)[^\s'\"<>]+",
+    re.IGNORECASE,
+)
+_TARGET_FLAG_RE = re.compile(
+    r"(--?(?:target|host|server|endpoint|url)\s+)([^\s'\"<>]+)",
+    re.IGNORECASE,
+)
+_DOMAIN_TOKEN_RE = re.compile(
+    r"(?<![/\\.\w-])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?![/\w-])",
+    re.IGNORECASE,
+)
+_NON_DOMAIN_EXTS = frozenset(
+    {
+        "exe",
+        "dll",
+        "jar",
+        "py",
+        "sh",
+        "ps1",
+        "bat",
+        "cmd",
+        "vbs",
+        "js",
+        "ts",
+        "so",
+        "bin",
+        "elf",
+        "msi",
+        "sys",
+        "ocx",
+        "cpl",
+        "hta",
+        "log",
+        "txt",
+        "json",
+        "xml",
+        "yml",
+        "yaml",
+        "conf",
+        "cfg",
+        "ini",
+        "pdf",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "ppt",
+        "pptx",
+        "zip",
+        "tar",
+        "gz",
+        "tgz",
+        "7z",
+        "rar",
+        "tmp",
+        "dat",
+        "db",
+        "sqlite",
+        "pid",
+        "sock",
+        "service",
+        "timer",
+        "key",
+        "pem",
+        "crt",
+        "cer",
+        "pfx",
+        "dmp",
+        "core",
+        "php",
+        "jsp",
+        "asp",
+        "aspx",
+        "html",
+        "css",
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "svg",
+        "ico",
+        "bak",
+        "old",
+        "c",
+        "h",
+        "cpp",
+        "go",
+        "rs",
+        "java",
+        "class",
+        "o",
+        "a",
+    }
+)
+_CARD_SYS_USERS = frozenset(
+    {
+        "",
+        "system",
+        "root",
+        "local service",
+        "network service",
+        "anonymous logon",
+        "nobody",
+        "daemon",
+    }
+)
 _LOW_RULE_MODALITIES = frozenset(
     {
         "zeek_conn",
@@ -237,6 +345,41 @@ def _short_user(user: str) -> str:
     if "@" in low:
         low = low.split("@", 1)[0]
     return low
+
+
+def _format_duration(start_ts: float | None, end_ts: float | None) -> str:
+    if start_ts is None or end_ts is None:
+        return ""
+    dur = max(0.0, end_ts - start_ts)
+    if dur < 1.0:
+        return ""
+    if dur < 60.0:
+        return f"{int(round(dur))}s"
+    if dur < 3600.0:
+        return f"{int(round(dur / 60.0))}m"
+    return f"{dur / 3600.0:.1f}h"
+
+
+def _replace_domain_token(match: re.Match[str]) -> str:
+    tok = match.group(1)
+    tld = tok.rsplit(".", 1)[-1].lower()
+    if tld.isdigit() or tld in _NON_DOMAIN_EXTS or len(tld) < 2:
+        return tok
+    return "<target>"
+
+
+def _normalize_pattern_cmd(text: str, *, host: str = "", user: str = "") -> str:
+    if not text:
+        return ""
+    s = text.strip().replace("\\", "/")
+    s = _URL_RE.sub("<target>", s)
+    s = _TMP_PATH_RE.sub("<tmpfile>", s)
+    s = _TARGET_FLAG_RE.sub(r"\1<target>", s)
+    s = _DOMAIN_TOKEN_RE.sub(_replace_domain_token, s)
+    s = normalize_text(s, host=host, user=user, max_len=140)
+    for tok in ("<ext_ip>", "<int_ip>", "<loc_ip>", "<h>"):
+        s = s.replace(tok, "<target>")
+    return s
 
 
 @dataclass(slots=True)
@@ -366,6 +509,7 @@ class ScenarioEntityGraph:
         self.scenario_min_ts: float | None = None
         self.scenario_max_ts: float | None = None
         self._lateral_pair_timestamps: dict[tuple[str, str], list[float]] | None = None
+        self._pattern_group_notes: dict[str, str] = {}
 
     def is_sensor_host(self, host: str) -> bool:
         if not host:
@@ -2080,6 +2224,8 @@ class ScenarioEntityGraph:
             modalities=modalities,
             login_ids=login_ids,
             has_novel_img=has_novel_img,
+            max_novelty=max_nov,
+            max_rule_score=max_rule,
         )
 
         return EntityCluster(
@@ -2104,6 +2250,19 @@ class ScenarioEntityGraph:
             modalities=modalities,
         )
 
+    def _proc_highlight_key(self, pkey: str) -> tuple[int, float, int, bool, float, str]:
+        node = self.procs[pkey]
+        max_r = max((h.score for h in node.rule_hits), default=0.0)
+        has_sig = 1 if (max_r > 0.0 or node.has_novel_image) else 0
+        return (
+            -has_sig,
+            -max_r,
+            -(1 if node.has_novel_image else 0),
+            node.create_ts is None,
+            node.create_ts if node.create_ts is not None else 0.0,
+            pkey,
+        )
+
     def _build_cluster_card(
         self,
         *,
@@ -2115,14 +2274,14 @@ class ScenarioEntityGraph:
         modalities: list[str],
         login_ids: list[str],
         has_novel_img: bool,
+        max_novelty: float = 0.0,
+        max_rule_score: float = 0.0,
     ) -> tuple[str, str]:
         sig_parts: list[str] = []
         highlights: list[str] = []
 
-        ordered_pkeys = sorted(
-            pkeys,
-            key=lambda k: (self.procs[k].create_ts if self.procs[k].create_ts is not None else 0.0),
-        )
+        valid_pkeys = [k for k in pkeys if k in self.procs]
+        ordered_pkeys = sorted(valid_pkeys, key=self._proc_highlight_key)
         for pkey in ordered_pkeys[:5]:
             node = self.procs[pkey]
             base = _basename(node.image) or "proc"
@@ -2162,7 +2321,80 @@ class ScenarioEntityGraph:
         if not sig_parts:
             sig_parts.append(normalize_text(evs[0].summary, host=evs[0].host, user=evs[0].user, max_len=100))
 
-        rule_tags = sorted({h.rule_id for h in uniq_hits})[:4]
+        rule_best: dict[str, tuple[float, list[str]]] = {}
+        for h in uniq_hits:
+            prev = rule_best.get(h.rule_id)
+            if prev is None:
+                rule_best[h.rule_id] = (h.score, list(h.tactics))
+            else:
+                best_sc, prev_tas = prev
+                merged_tas = list(prev_tas)
+                for ta in h.tactics:
+                    if ta not in merged_tas:
+                        merged_tas.append(ta)
+                rule_best[h.rule_id] = (max(best_sc, h.score), merged_tas)
+        ranked_rules = sorted(rule_best.items(), key=lambda item: (-item[1][0], item[0]))[:4]
+        rule_tags = [
+            f"{rid}({'/'.join(tas[:2])})" if tas else rid
+            for rid, (_, tas) in ranked_rules
+        ]
+        eff_max_rule = max_rule_score or (ranked_rules[0][1][0] if ranked_rules else 0.0)
+
+        non_sys_users: list[str] = []
+        sys_users: list[str] = []
+        seen_u: set[str] = set()
+        for pk in ordered_pkeys[:8]:
+            su = _short_user(self.procs[pk].user)
+            if su and su not in seen_u:
+                seen_u.add(su)
+                (sys_users if su in _CARD_SYS_USERS else non_sys_users).append(su)
+        for ev in evs[:40]:
+            su = _short_user(ev.user)
+            if su and su not in seen_u:
+                seen_u.add(su)
+                (sys_users if su in _CARD_SYS_USERS else non_sys_users).append(su)
+        top_users = (non_sys_users + sys_users)[:2]
+        user_str = f" u={','.join(top_users)}" if top_users else ""
+
+        ext_ip_entries: dict[str, str] = {}
+        int_ip_entries: list[str] = []
+        seen_int_ip: set[str] = set()
+        for ev in evs[:60]:
+            if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
+                ext_ip_entries.setdefault(ev.dst_ip, f"{ev.dst_ip}:{ev.dst_port}" if ev.dst_port else ev.dst_ip)
+            elif ev.src_ip and ip_class(ev.src_ip) == "ext":
+                ext_ip_entries.setdefault(ev.src_ip, ev.src_ip)
+            elif (
+                ev.src_ip
+                and ev.dst_ip
+                and ip_class(ev.src_ip) == "int"
+                and ip_class(ev.dst_ip) == "int"
+                and ev.src_ip != ev.dst_ip
+                and (ev.dst_port in _LATERAL_PORTS or ev.event_type in {"WinSec:4624", "WinSec:4648"})
+            ):
+                pair_s = f"{ev.src_ip}->{ev.dst_ip}"
+                if pair_s not in seen_int_ip:
+                    seen_int_ip.add(pair_s)
+                    int_ip_entries.append(pair_s)
+        sorted_ext = sorted(
+            ext_ip_entries.items(),
+            key=lambda item: (self.ext_ip_total_hits.get(item[0], 0), item[0]),
+        )
+        ip_tokens = [disp for _, disp in sorted_ext[:2]]
+        if len(ip_tokens) < 2 and int_ip_entries:
+            ip_tokens.extend(int_ip_entries[: 2 - len(ip_tokens)])
+        ip_str = f" ips={','.join(ip_tokens)}" if ip_tokens else ""
+
+        ts_vals = [e.timestamp for e in evs if e.timestamp is not None]
+        dur = _format_duration(min(ts_vals), max(ts_vals)) if len(ts_vals) >= 2 else ""
+        dur_str = f" dur={dur}" if dur else ""
+        score_parts: list[str] = []
+        if eff_max_rule > 0.0:
+            score_parts.append(f"r={eff_max_rule:.2f}")
+        if max_novelty > 0.0:
+            score_parts.append(f"nov={max_novelty:.2f}")
+        score_str = f" {' '.join(score_parts)}" if score_parts else ""
+
         rule_str = f" rules={','.join(rule_tags)}" if rule_tags else ""
         img_str = " NEW_BIN" if has_novel_img else ""
         login_str = f" +login({len(login_ids)})" if login_ids else ""
@@ -2170,11 +2402,12 @@ class ScenarioEntityGraph:
         host_str = ",".join(hosts[:3]) or "-"
         mod_str = ",".join(modalities[:5])
         card = (
-            f"[{cluster_id}] ts={ts_start} host={host_str} evts={len(evs)} "
-            f"src={mod_str}{img_str}{login_str}{rule_str} | " + " ; ".join(highlights[:5])
+            f"[{cluster_id}] ts={ts_start}{dur_str} host={host_str} evts={len(evs)}"
+            f"{user_str}{score_str} src={mod_str}{ip_str}{img_str}{login_str}{rule_str} | "
+            + " ; ".join(highlights[:5])
         )
         signature = "|".join(hosts[:2]) + "|" + "||".join(sorted(set(sig_parts))[:2])
-        return signature, card[:440]
+        return signature, card[:560]
 
     def _dedupe_and_rank_clusters(self, clusters: list[EntityCluster]) -> list[EntityCluster]:
         by_sig: dict[str, list[EntityCluster]] = defaultdict(list)
@@ -2197,7 +2430,6 @@ class ScenarioEntityGraph:
                 if len(combined_ids) <= 120:
                     evs = [self.events[pid] for pid in combined_ids]
                     evs.sort(key=lambda e: (e.timestamp if e.timestamp is not None else 0.0, e.physical_id))
-                    old_evts_str = f"evts={len(rep.event_ids)}"
                     rep.event_ids = [e.physical_id for e in evs]
                     rep.seed_ids = list(dict.fromkeys(sid for m in group for sid in m.seed_ids))
                     rep.process_keys = list(dict.fromkeys(pk for m in group for pk in m.process_keys))
@@ -2212,12 +2444,24 @@ class ScenarioEntityGraph:
                     rep.rule_hits = list(dedup_h.values())
                     rep.max_novelty = max(m.max_novelty for m in group)
                     rep.max_rule_score = max(m.max_rule_score for m in group)
+                    rep.has_novel_image = any(m.has_novel_image for m in group)
                     rep.hosts = sorted({h for m in group for h in m.hosts})
                     rep.modalities = sorted({mod for m in group for mod in m.modalities})
                     ts_vals = [e.timestamp for e in evs if e.timestamp is not None]
                     rep.start_ts = min(ts_vals) if ts_vals else rep.start_ts
                     rep.end_ts = max(ts_vals) if ts_vals else rep.end_ts
-                    rep.card_summary = rep.card_summary.replace(old_evts_str, f"evts={len(rep.event_ids)}", 1)
+                    _, rep.card_summary = self._build_cluster_card(
+                        cluster_id=rep.cluster_id,
+                        hosts=rep.hosts,
+                        evs=evs,
+                        pkeys=rep.process_keys,
+                        uniq_hits=rep.rule_hits,
+                        modalities=rep.modalities,
+                        login_ids=rep.login_ids,
+                        has_novel_img=rep.has_novel_image,
+                        max_novelty=rep.max_novelty,
+                        max_rule_score=rep.max_rule_score,
+                    )
             if rep.repeat_count >= 4 and rep.max_rule_score < 0.80:
                 rep.score = round(rep.score * 0.45, 4)
             elif rep.repeat_count >= 2 and rep.max_rule_score < 0.80:
@@ -2293,10 +2537,120 @@ class ScenarioEntityGraph:
                                     }
                                 )
 
+    def _cluster_pattern_key(self, cluster: EntityCluster) -> str:
+        valid_pkeys = [k for k in cluster.process_keys if k in self.procs]
+        if valid_pkeys:
+            ordered = sorted(valid_pkeys, key=self._proc_highlight_key)
+            parts: list[str] = []
+            for pk in ordered[:3]:
+                node = self.procs[pk]
+                pbase = _basename(node.parent_image)
+                base = _basename(node.image) or "proc"
+                ncmd = _normalize_pattern_cmd(node.command_line or node.image, host=node.host, user=node.user)
+                parts.append(f"{pbase}->{base}:{ncmd}")
+            if parts:
+                return "P|" + "||".join(sorted(set(parts))[:2])
+        ev_parts: list[str] = []
+        for pid in cluster.event_ids[:3]:
+            ev = self.events.get(pid)
+            if ev is None:
+                continue
+            raw_s = ev.command_line or ev.target_path or ev.url or ev.summary or ev.event_type
+            ev_parts.append(f"{ev.event_type}:{_normalize_pattern_cmd(raw_s, host=ev.host, user=ev.user)}")
+        if ev_parts:
+            return "E|" + ",".join(cluster.modalities[:2]) + "|" + "||".join(sorted(set(ev_parts))[:2])
+        return cluster.signature or cluster.cluster_id
+
+    def _cluster_anomaly_info(
+        self,
+        cluster: EntityCluster,
+    ) -> tuple[tuple[float, int, int, int, int, int, int, float], str]:
+        cert_anom = 0
+        bare_ip_tls = 0
+        min_ext_hits = 999999
+        for pid in cluster.event_ids[:80]:
+            ev = self.events.get(pid)
+            if ev is None:
+                continue
+            if ev.source_type == "zeek_x509":
+                subj = str(ev.extra.get("certificate.subject") or "").strip()
+                iss = str(ev.extra.get("certificate.issuer") or "").strip()
+                if subj and iss and subj == iss and _IPV4_RE.search(subj):
+                    cert_anom = 1
+            elif ev.source_type == "zeek_ssl" and ip_class(ev.dst_ip) == "ext" and not ev.domain:
+                bare_ip_tls = 1
+            for ip in (ev.dst_ip, ev.src_ip):
+                if ip and ip_class(ip) == "ext":
+                    cnt = self.ext_ip_total_hits.get(ip, 1)
+                    if cnt < min_ext_hits:
+                        min_ext_hits = cnt
+        rare_ext = 1 if min_ext_hits <= 20 else 0
+        rank = (
+            round(cluster.max_rule_score, 3),
+            cert_anom,
+            bare_ip_tls,
+            rare_ext,
+            -min_ext_hits if rare_ext else 0,
+            1 if cluster.has_novel_image else 0,
+            1 if len(cluster.hosts) >= 2 else 0,
+            round(cluster.score, 4),
+        )
+        tags: list[str] = []
+        if cluster.max_rule_score >= 0.70:
+            tags.append(f"r={cluster.max_rule_score:.2f}")
+        if cert_anom:
+            tags.append("self_signed_ip_cert")
+        elif bare_ip_tls:
+            tags.append("bare_ip_tls")
+        if rare_ext:
+            tags.append(f"rare_ext({min_ext_hits})")
+        if cluster.has_novel_image:
+            tags.append("NEW_BIN")
+        if len(cluster.hosts) >= 2:
+            tags.append("xhost")
+        return rank, ",".join(tags)
+
+    def _build_pattern_dedup_pool(self) -> list[EntityCluster]:
+        groups: dict[str, list[EntityCluster]] = defaultdict(list)
+        for c in self.clusters:
+            groups[self._cluster_pattern_key(c)].append(c)
+
+        notes: dict[str, str] = {}
+        eligible_ids: set[str] = set()
+        for members in groups.values():
+            if len(members) <= 2:
+                for m in members:
+                    eligible_ids.add(m.cluster_id)
+                continue
+            scored = [(self._cluster_anomaly_info(m), m) for m in members]
+            scored.sort(key=lambda item: (item[0][0], item[1].score), reverse=True)
+            chosen_here: list[EntityCluster] = [scored[0][1], scored[1][1]]
+            for (rank_t, _), m in scored[2:4]:
+                if rank_t[0] >= 0.85 or (rank_t[5] == 1 and m.score >= 3.5):
+                    chosen_here.append(m)
+            for m in chosen_here:
+                eligible_ids.add(m.cluster_id)
+
+            anomalous_labels: list[str] = []
+            for (rank_t, tag_str), m in scored[:4]:
+                if tag_str and (rank_t[0] >= 0.70 or rank_t[1] == 1 or rank_t[2] == 1 or rank_t[3] == 1 or rank_t[5] == 1):
+                    anomalous_labels.append(f"{m.cluster_id}({tag_str})")
+            rep = scored[0][1]
+            if anomalous_labels:
+                notes[rep.cluster_id] = (
+                    f" [pattern_group: {len(members)} similar clusters; anomalous: {', '.join(anomalous_labels[:3])}]"
+                )
+            else:
+                notes[rep.cluster_id] = f" [pattern_group: {len(members)} similar clusters]"
+
+        self._pattern_group_notes = notes
+        return [c for c in self.clusters if c.cluster_id in eligible_ids]
+
     def select_stratified_clusters(self, max_clusters: int = 75) -> list[EntityCluster]:
         limit = max(1, int(max_clusters))
-        if len(self.clusters) <= limit:
-            return list(self.clusters)
+        pool = self._build_pattern_dedup_pool()
+        if len(pool) <= limit:
+            return list(pool)
 
         selected: list[EntityCluster] = []
         seen: set[str] = set()
@@ -2309,13 +2663,13 @@ class ScenarioEntityGraph:
             return True
 
         primary_quota = min(35, limit)
-        for c in self.clusters[:primary_quota]:
+        for c in pool[:primary_quota]:
             _take(c)
 
         host_quota = min(16, max(0, limit - len(selected)))
         if host_quota > 0:
             by_host: dict[str, list[EntityCluster]] = defaultdict(list)
-            for c in self.clusters:
+            for c in pool:
                 for h in c.hosts:
                     if h and not self.is_sensor_host(h):
                         by_host[h].append(c)
@@ -2333,7 +2687,7 @@ class ScenarioEntityGraph:
         entity_quota = min(12, max(0, limit - len(selected)))
         if entity_quota > 0:
             added_ent = 0
-            for c in self.clusters:
+            for c in pool:
                 if added_ent >= entity_quota or len(selected) >= limit:
                     break
                 if c.cluster_id in seen:
@@ -2344,7 +2698,7 @@ class ScenarioEntityGraph:
         low_rule_quota = min(12, max(0, limit - len(selected)))
         if low_rule_quota > 0:
             low_rule_cands: list[EntityCluster] = []
-            for c in self.clusters:
+            for c in pool:
                 if c.cluster_id in seen:
                     continue
                 has_mod = any(m in _LOW_RULE_MODALITIES for m in c.modalities)
@@ -2363,7 +2717,7 @@ class ScenarioEntityGraph:
                 if _take(c):
                     added_low += 1
 
-        for c in self.clusters:
+        for c in pool:
             if len(selected) >= limit:
                 break
             _take(c)
@@ -2411,7 +2765,12 @@ class ScenarioEntityGraph:
         clusters: list[EntityCluster] | None = None,
     ) -> str:
         chosen = clusters if clusters is not None else self.select_stratified_clusters(max_clusters=max_clusters)
-        return "\n".join(c.card_summary for c in chosen)
+        if not self._pattern_group_notes and len(self.clusters) >= 3:
+            self._build_pattern_dedup_pool()
+        return "\n".join(
+            f"{c.card_summary}{self._pattern_group_notes.get(c.cluster_id, '')}"
+            for c in chosen
+        )
 
     def get_cluster(self, cluster_id: str) -> EntityCluster | None:
         target = cluster_id.strip().upper()

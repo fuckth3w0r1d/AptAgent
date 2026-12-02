@@ -109,6 +109,34 @@ class ParserRegistry:
         return parse_text_fallback
 
 
+def _parse_positive_int(val: Any) -> int:
+    try:
+        n = int(str(val).strip())
+        return n if n > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _flush_scriptblock_group(parts: list[tuple[int, NormalizedEvent]]) -> list[NormalizedEvent]:
+    ordered = sorted(parts, key=lambda item: (item[0], item[1].linenumber, item[1].physical_id))
+    chunks: list[str] = []
+    seen_nums: set[int] = set()
+    for msg_num, ev in ordered:
+        if msg_num in seen_nums:
+            continue
+        seen_nums.add(msg_num)
+        txt = str(ev.extra.get("ScriptBlockText") or ev.command_line or "")
+        if txt:
+            chunks.append(txt)
+    assembled = "".join(chunks)[:16000]
+    if assembled and len(ordered) > 1:
+        cmd_preview = assembled[:1200]
+        for _, ev in ordered:
+            ev.extra["ScriptBlockText"] = assembled
+            ev.command_line = cmd_preview
+    return [ev for _, ev in ordered]
+
+
 def iter_normalized_events(
     index_path: Path,
     data_dir: Path,
@@ -120,8 +148,13 @@ def iter_normalized_events(
     inferred_year: int | None = None
     anchor_ts: float | None = None
     last_syslog_ts: float | None = None
+    pending_4104: dict[tuple[str, str], tuple[int, list[tuple[int, NormalizedEvent]]]] = {}
     for ref, raw in iter_raw_records_grouped(index_path, data_dir, only_ids=only_ids):
         if ref.filepath != last_filepath:
+            if pending_4104:
+                for _, parts in pending_4104.values():
+                    yield from _flush_scriptblock_group(parts)
+                pending_4104.clear()
             last_filepath = ref.filepath
             parser = ParserRegistry.resolve(ref.filepath)
             last_syslog_ts = anchor_ts
@@ -144,7 +177,24 @@ def iter_normalized_events(
                         anchor_ts = event.timestamp
                 except (OverflowError, OSError, ValueError):
                     pass
+        if event.event_type == "WinPS:4104":
+            sb_id = str(event.extra.get("ScriptBlockId") or "").strip().lower()
+            msg_total = _parse_positive_int(event.extra.get("MessageTotal"))
+            msg_num = _parse_positive_int(event.extra.get("MessageNumber"))
+            if sb_id and msg_total > 1 and msg_num >= 1:
+                gkey = (event.host, sb_id)
+                total_exp, parts = pending_4104.get(gkey, (msg_total, []))
+                parts.append((msg_num, event))
+                pending_4104[gkey] = (max(total_exp, msg_total), parts)
+                if len(parts) >= max(total_exp, msg_total):
+                    pending_4104.pop(gkey, None)
+                    yield from _flush_scriptblock_group(parts)
+                continue
         yield event
+    if pending_4104:
+        for _, parts in pending_4104.values():
+            yield from _flush_scriptblock_group(parts)
+        pending_4104.clear()
 
 
 def load_events_by_ids(

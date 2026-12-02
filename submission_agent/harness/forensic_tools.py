@@ -14,7 +14,7 @@ from submission_agent.novelty.templates import ip_class
 
 _LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _CLUSTER_NUM_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
-_SHOWN_ALIAS_RE = re.compile(r"\[E(\d+)\]")
+_SHOWN_ALIAS_RE = re.compile(r"(?:\[E(\d+)\]|(?:^|\n)\s*E(\d+)\s*\|)")
 _SHOWN_CLUSTER_RE = re.compile(r"\bC0*(\d+)\b")
 _HIGH_VALUE_TIMELINE_TYPES = frozenset(
     {
@@ -207,7 +207,7 @@ class ForensicToolbox:
         for pid in sliced:
             line = self.basket.format_event_line(
                 pid,
-                max_len=280,
+                max_len=400,
                 is_discovery=is_hidden,
                 pid_to_clusters=self.pid_to_clusters,
             )
@@ -306,7 +306,7 @@ class ForensicToolbox:
         ]
         for _, _, pid in chosen:
             related_cids.extend(self.pid_to_clusters.get(pid, ()))
-            line = self.basket.format_event_line(pid, max_len=280, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
+            line = self.basket.format_event_line(pid, max_len=400, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
             if line:
                 lines.append("  " + line)
         if total > len(chosen):
@@ -370,7 +370,7 @@ class ForensicToolbox:
         ]
         for _, _, pid in chosen:
             related_cids.extend(self.pid_to_clusters.get(pid, ()))
-            line = self.basket.format_event_line(pid, max_len=280, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
+            line = self.basket.format_event_line(pid, max_len=400, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
             if line:
                 lines.append("  " + line)
         if total > len(chosen):
@@ -428,7 +428,7 @@ class ForensicToolbox:
             if ev.dst_ip and ev.dst_ip in self.graph.ip_to_host:
                 peer_parts.append(f"dst_host={self.graph.ip_to_host[ev.dst_ip]}")
             peer_note = f" ({', '.join(peer_parts)})" if peer_parts else ""
-            line = self.basket.format_event_line(pid, max_len=250, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
+            line = self.basket.format_event_line(pid, max_len=380, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
             if line:
                 lines.append("  " + line + peer_note)
         for lk in self.graph.cross_cluster_links:
@@ -497,7 +497,7 @@ class ForensicToolbox:
             + f" | showing {len(shown)} of {len(related_pids)} linked events:"
         ]
         for rpid in shown:
-            line = self.basket.format_event_line(rpid, max_len=280, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
+            line = self.basket.format_event_line(rpid, max_len=400, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
             if line:
                 lines.append("  " + line)
         new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
@@ -522,7 +522,7 @@ class ForensicToolbox:
         *,
         allowed_tools: set[str] | None = None,
         max_calls: int = 4,
-        max_total_chars: int = 9000,
+        max_total_chars: int = 12000,
         query_cache: dict[str, str] | None = None,
     ) -> ToolBatchResult:
         if not isinstance(calls, list) or not calls:
@@ -575,7 +575,11 @@ class ForensicToolbox:
                 cut_limit = max(40, remaining_budget - 44)
                 nl_pos = out_text.rfind("\n", 0, cut_limit)
                 shown_prefix = out_text[:nl_pos] if nl_pos > 40 else out_text[:cut_limit]
-                shown_aliases = {f"E{int(m)}" for m in _SHOWN_ALIAS_RE.findall(shown_prefix)}
+                shown_aliases = {
+                    f"E{int(g1 or g2)}"
+                    for g1, g2 in _SHOWN_ALIAS_RE.findall(shown_prefix)
+                    if g1 or g2
+                }
                 shown_pids = {
                     self.basket.alias_to_pid[a]
                     for a in shown_aliases
