@@ -1,8 +1,39 @@
 from __future__ import annotations
 
+import base64
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+
+_PS_ENCODED_CMD_RE = re.compile(
+    r"powershell(?:\.exe)?\b.*?-e(?:c|nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{16,})",
+    re.IGNORECASE,
+)
+
+
+def decode_ps_encoded_command(text: str) -> str:
+    if not text or "powershell" not in text.lower():
+        return ""
+    m = _PS_ENCODED_CMD_RE.search(text)
+    if not m:
+        return ""
+    padded = m.group(1).strip()
+    rem = len(padded) % 4
+    if rem:
+        padded += "=" * (4 - rem)
+    try:
+        raw = base64.b64decode(padded, validate=False)
+    except Exception:
+        return ""
+    for enc in ("utf-16-le", "utf-8"):
+        try:
+            decoded = raw.decode(enc).strip()
+            if decoded and sum(c.isprintable() or c.isspace() for c in decoded) / len(decoded) > 0.8:
+                return " ".join(decoded.split())
+        except UnicodeDecodeError:
+            continue
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,9 +162,16 @@ class NormalizedEvent:
 
         has_net_or_url = bool(self.dst_ip or self.domain or self.url)
         if self.command_line:
-            cmd_cap = max(180, max_len - 150) if has_net_or_url else max(220, max_len - 90)
-            cmd_text = self.command_line if len(self.command_line) <= cmd_cap else self.command_line[: cmd_cap - 3] + "..."
-            fields.append(f"cmd={cmd_text}")
+            decoded_ps = decode_ps_encoded_command(self.command_line)
+            if decoded_ps:
+                cmd_cap = max(120, max_len - 220)
+                cmd_text = self.command_line if len(self.command_line) <= cmd_cap else self.command_line[: cmd_cap - 3] + "..."
+                fields.append(f"cmd={cmd_text}")
+                fields.append(f"decoded={decoded_ps[:120]}")
+            else:
+                cmd_cap = max(180, max_len - 150) if has_net_or_url else max(220, max_len - 90)
+                cmd_text = self.command_line if len(self.command_line) <= cmd_cap else self.command_line[: cmd_cap - 3] + "..."
+                fields.append(f"cmd={cmd_text}")
 
         if self.dst_ip or self.domain:
             if self.domain and self.dst_ip and self.domain != self.dst_ip:

@@ -5,6 +5,7 @@ from typing import Any
 
 from submission_agent.parsers.common import (
     clean_str,
+    extract_host_alias,
     normalize_host,
     normalize_ip,
     parse_iso_timestamp,
@@ -245,13 +246,18 @@ def parse_windows_xml_record(
     )
     summary_parts = [p for p in (event_type, image_path, primary_detail, " ".join(meta_hints[:3])) if p]
 
+    host = normalize_host(computer, ref.filepath)
+    host_alias = extract_host_alias(computer, host)
+    if host_alias:
+        extra["host_alias"] = host_alias
+
     return NormalizedEvent(
         physical_id=ref.physical_id,
         filepath=ref.filepath,
         linenumber=ref.linenumber,
         source_type=resolved_source,
         timestamp=timestamp,
-        host=normalize_host(computer, ref.filepath),
+        host=host,
         event_type=event_type,
         action=event_id,
         user=user,

@@ -128,11 +128,11 @@ class ForensicToolbox:
                 if h:
                     self.lateral_by_host[h].append((ts, pid))
                 if ev.dst_ip and ip_class(ev.dst_ip) == "int":
-                    dst_h = self.graph.ip_to_host.get(ev.dst_ip, "").lower()
+                    dst_h = self.graph.resolve_ip_host(ev.dst_ip, ev.timestamp).lower()
                     if dst_h and dst_h != h:
                         self.lateral_by_host[dst_h].append((ts, pid))
                 if ev.src_ip and ip_class(ev.src_ip) == "int":
-                    src_h = self.graph.ip_to_host.get(ev.src_ip, "").lower()
+                    src_h = self.graph.resolve_ip_host(ev.src_ip, ev.timestamp).lower()
                     if src_h and src_h != h:
                         self.lateral_by_host[src_h].append((ts, pid))
 
@@ -162,7 +162,7 @@ class ForensicToolbox:
         )
 
     def _resolve_host_key(self, raw_host: str) -> str:
-        q = (raw_host or "").strip().lower()
+        q = self.graph.resolve_host_name(raw_host)
         if not q:
             return ""
         if q in self.events_by_host:
@@ -423,10 +423,14 @@ class ForensicToolbox:
             ev = self.graph.events[pid]
             related_cids.extend(self.pid_to_clusters.get(pid, ()))
             peer_parts: list[str] = []
-            if ev.src_ip and ev.src_ip in self.graph.ip_to_host:
-                peer_parts.append(f"src_host={self.graph.ip_to_host[ev.src_ip]}")
-            if ev.dst_ip and ev.dst_ip in self.graph.ip_to_host:
-                peer_parts.append(f"dst_host={self.graph.ip_to_host[ev.dst_ip]}")
+            if ev.src_ip:
+                src_h = self.graph.resolve_ip_host(ev.src_ip, ev.timestamp)
+                if src_h:
+                    peer_parts.append(f"src_host={src_h}")
+            if ev.dst_ip:
+                dst_h = self.graph.resolve_ip_host(ev.dst_ip, ev.timestamp)
+                if dst_h:
+                    peer_parts.append(f"dst_host={dst_h}")
             peer_note = f" ({', '.join(peer_parts)})" if peer_parts else ""
             line = self.basket.format_event_line(pid, max_len=380, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
             if line:

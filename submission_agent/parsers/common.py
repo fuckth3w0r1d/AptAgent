@@ -1,5 +1,3 @@
-"""Common normalization helpers for timestamps, hostnames, and filepaths."""
-
 from __future__ import annotations
 
 import html
@@ -32,23 +30,41 @@ def parse_rfc3164_timestamp(value: str | None, *, default_year: int = 2024) -> f
         return None
 
 
+def _short_host_name(value: str) -> str:
+    cand = (value or "").strip().lower()
+    if "." in cand and not cand.replace(".", "").isdigit():
+        cand = cand.split(".", 1)[0]
+    return cand
+
+
+def extract_dir_host(filepath: str) -> str:
+    if not filepath:
+        return ""
+    parts = [p for p in Path(filepath.replace("\\", "/")).parts if p not in {"", "."}]
+    if not parts:
+        return ""
+    if parts[0].lower() == "data":
+        parts = parts[1:]
+    if len(parts) < 2:
+        return ""
+    return _short_host_name(parts[0])
+
+
 def normalize_host(raw_host: str | None, fallback_filepath: str = "") -> str:
-    """Normalize host name to lowercase short host (stripping domain suffix)."""
-    candidate = (raw_host or "").strip()
-    if not candidate and fallback_filepath:
-        parts = Path(fallback_filepath).parts
-        if len(parts) >= 2 and parts[0] == "data":
-            candidate = parts[1]
-        elif parts:
-            candidate = parts[0]
-    candidate = candidate.strip().lower()
-    if "." in candidate and not candidate.replace(".", "").isdigit():
-        candidate = candidate.split(".", 1)[0]
-    return candidate
+    dir_host = extract_dir_host(fallback_filepath)
+    if dir_host:
+        return dir_host
+    return _short_host_name(raw_host or "")
+
+
+def extract_host_alias(raw_host: str | None, canonical_host: str) -> str:
+    alias = _short_host_name(raw_host or "")
+    if not alias or alias == canonical_host or alias in {"localhost", "-", "unknown"}:
+        return ""
+    return alias
 
 
 def parse_iso_timestamp(value: str | None) -> float | None:
-    """Parse ISO-8601/RFC3339 timestamps including 7-digit Windows FILETIME fractions."""
     if not value:
         return None
     text = value.strip()
@@ -64,7 +80,6 @@ def parse_iso_timestamp(value: str | None) -> float | None:
     base, frac, tz = match.groups()
     base = base.replace(" ", "T")
     if frac:
-        # Python accepts up to 6 microsecond digits
         frac = frac[:6].ljust(6, "0")
         base = f"{base}.{frac}"
     if not tz or tz == "Z":
@@ -80,7 +95,6 @@ def parse_iso_timestamp(value: str | None) -> float | None:
 
 
 def parse_clf_timestamp(value: str | None) -> float | None:
-    """Parse Apache/Nginx Common Log Format timestamp like ``29/Dec/2023:15:12:53 +0000``."""
     if not value:
         return None
     try:

@@ -149,8 +149,8 @@ class TestV7HarnessAndSafety(unittest.TestCase):
         b.online_df[h_dense_bg] = 6
         b.online_total[h_dense_bg] = 48
 
-        b.online_df[h_ubiquitous_bg] = 11
-        b.online_total[h_ubiquitous_bg] = 11
+        b.online_df[h_ubiquitous_bg] = 19
+        b.online_total[h_ubiquitous_bg] = 19
 
         self.assertFalse(b.is_strong_background("s1", h_sparse_atk))
         self.assertGreater(b.novelty_score("s1", h_sparse_atk), 0.4)

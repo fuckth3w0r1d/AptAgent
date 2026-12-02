@@ -1,16 +1,11 @@
 from __future__ import annotations
 
-import base64
 import re
 from dataclasses import dataclass
 
 from submission_agent.novelty.templates import ip_class
-from submission_agent.schema import CandidateHit, NormalizedEvent
+from submission_agent.schema import CandidateHit, NormalizedEvent, decode_ps_encoded_command
 
-_PS_ENCODED_RE = re.compile(
-    r"powershell(?:\.exe)?\b.*?-e(?:nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{16,})",
-    re.IGNORECASE,
-)
 _PS_SUSPICIOUS_DECODED_RE = re.compile(
     r"(?:downloadstring|downloadfile|invoke-expression|\biex\b|invoke-webrequest|\biwr\b|"
     r"net\.webclient|frombase64string|start-bitstransfer|amsi|mimikatz|sekurlsa|"
@@ -110,19 +105,62 @@ BG_SUPPRESSIBLE_RULES = frozenset(
     {
         "CRED_KERBEROAST_RC4",
         "CRED_SHADOW_ACCESS",
+        "CRED_AUTH_BRUTEFORCE",
         "EVASION_USER_PATH_DLL_LOAD",
-        "EVASION_REMOTE_THREAD",
-        "EXEC_TEMP_SHM_BINARY",
         "EXFIL_LARGE_EXT_UPLOAD",
         "INIT_EXT_SSH_LOGIN",
         "DISCOVERY_RECON_TOOLS",
-        "LATERAL_REMOTE_EXEC",
         "LATERAL_WINRM_SESSION",
         "PERSIST_AD_PRIV_GROUP",
+        "PERSIST_NEW_USER_4720",
+        "PERSIST_REGISTRY_RUN",
         "COLLECT_ARCHIVE_SENSITIVE",
         "C2_DNS_TUNNEL_SUSPICIOUS",
     }
 )
+_SHADOW_AUTH_DAEMONS = frozenset(
+    {
+        "sshd",
+        "login",
+        "sudo",
+        "su",
+        "passwd",
+        "chpasswd",
+        "unix_chkpwd",
+        "systemd",
+        "cron",
+        "crond",
+        "polkitd",
+        "useradd",
+        "usermod",
+        "gdm",
+        "lightdm",
+    }
+)
+_REG_RUN_KEY_RE = re.compile(
+    r"(?:\\currentversion\\run(?:once)?(?:\\|$)|\\image file execution options\\[^\\]+\\debugger$)",
+    re.IGNORECASE,
+)
+_REG_SUSPICIOUS_VAL_TOKENS = (
+    "\\temp\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "\\public\\",
+    "\\users\\",
+    "\\downloads\\",
+    "powershell",
+    "cmd.exe",
+    "mshta",
+    "wscript",
+    "cscript",
+    "rundll32",
+    "regsvr32",
+    "certutil",
+    "http://",
+    "https://",
+)
+_REG_OS_WRITERS = frozenset({"svchost.exe", "services.exe", "trustedinstaller.exe", "msiexec.exe", "tiworker.exe"})
+_PRIV_LINUX_USERS = frozenset({"", "root", "0", "shadow"})
 
 
 def _is_same_appdata_bundle(image_path: str, dll_path: str) -> bool:
@@ -161,7 +199,7 @@ def _has_external_url_or_ip(text: str) -> bool:
 
 def _is_suspicious_dns_tunnel(domain: str) -> bool:
     d = (domain or "").strip().lower().rstrip(".")
-    if not d or d.endswith(".local") or d.endswith(".example.local"):
+    if not d or d.endswith((".local", ".internal", ".lan")):
         return False
     if any(d.endswith(sfx) for sfx in _BENIGN_DNS_SUFFIXES):
         return False
@@ -305,7 +343,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         tactics=("TA0008", "TA0002"),
         patterns=_rx(
             r"\b(?:psexec|paexec|wmiexec|smbexec|atexec|evil-winrm)(?:\.exe|\.py)?\b",
-            r"\bnet(?:\.exe)?\s+use\s+\\\\[^\\\s]+\\(?:admin\$|c\$|ipc\$)\b",
+            r"\bnet(?:\.exe)?\s+use\s+\\\\[^\\\s]+\\(?:admin\$|c\$|ipc\$)(?=$|\s|\\)",
             r"\bwinrs(?:\.exe)?\s+-r:",
         ),
     ),
@@ -379,25 +417,6 @@ _CMD_EVENT_TYPES = frozenset(
         "bash_history",
     }
 )
-
-
-def _decode_ps_base64(b64_token: str) -> str:
-    padded = b64_token.strip()
-    rem = len(padded) % 4
-    if rem:
-        padded += "=" * (4 - rem)
-    try:
-        raw = base64.b64decode(padded, validate=False)
-    except Exception:
-        return ""
-    for enc in ("utf-16-le", "utf-8"):
-        try:
-            text = raw.decode(enc)
-            if text and sum(c.isprintable() or c.isspace() for c in text) / len(text) > 0.8:
-                return text
-        except UnicodeDecodeError:
-            continue
-    return ""
 
 
 def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
@@ -608,6 +627,19 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             )
         return hits
 
+    if et == "WinSec:4720":
+        hits.append(
+            CandidateHit(
+                physical_id=event.physical_id,
+                detector="universal_rules",
+                rule_id="PERSIST_NEW_USER_4720",
+                score=0.82,
+                tactics=("TA0003",),
+                reason=f"New Windows user account created: {event.user or event.target_path}",
+            )
+        )
+        return hits
+
     if et == "WinSec:1102":
         hits.append(
             CandidateHit(
@@ -619,6 +651,79 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 reason="Windows Security audit log cleared (Event 1102)",
             )
         )
+        return hits
+
+    if et == "Sysmon:13" or (
+        et.startswith("eCAR:REGISTRY:") and event.action.upper() in {"ADD", "EDIT", "SET", "MODIFY", "CREATE"}
+    ):
+        tgt_win = event.target_path.replace("/", "\\")
+        if tgt_win and _REG_RUN_KEY_RE.search(tgt_win):
+            details = str(
+                event.extra.get("Details")
+                or event.extra.get("registry_value")
+                or event.extra.get("value")
+                or ""
+            ).lower()
+            img_base = event.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            is_ifeo = "\\image file execution options\\" in tgt_win.lower()
+            is_benign_os_val = bool(
+                details
+                and (
+                    details.startswith(("c:\\windows\\system32\\", "\"c:\\windows\\system32\\", "c:\\program files\\windows defender\\"))
+                    or (img_base in _REG_OS_WRITERS and not any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS))
+                )
+            )
+            if is_ifeo or not is_benign_os_val:
+                is_susp_val = is_ifeo or any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS)
+                hits.append(
+                    CandidateHit(
+                        physical_id=event.physical_id,
+                        detector="universal_rules",
+                        rule_id="PERSIST_REGISTRY_RUN",
+                        score=0.87 if is_susp_val else 0.83,
+                        tactics=("TA0003",),
+                        reason=f"Registry autorun/IFEO persistence modification: {event.target_path[:120]}",
+                    )
+                )
+        return hits
+
+    if et in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}:
+        tgt_norm = event.target_path.replace("\\", "/").lower()
+        if tgt_norm and (
+            ("/start menu/programs/startup/" in tgt_norm and not tgt_norm.endswith("/desktop.ini"))
+            or (tgt_norm.startswith("/etc/systemd/system/") and tgt_norm.endswith((".service", ".timer")))
+            or tgt_norm.endswith("/.ssh/authorized_keys")
+            or tgt_norm.startswith("/etc/cron.d/")
+            or tgt_norm.startswith("/var/spool/cron/")
+        ):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="PERSIST_FILE_WRITE",
+                    score=0.88,
+                    tactics=("TA0003",),
+                    reason=f"Persistence file written: {event.target_path[:120]}",
+                )
+            )
+        return hits
+
+    if et in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
+        tgt_norm = event.target_path.replace("\\", "/").strip().lower()
+        img_base = event.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if tgt_norm == "/etc/shadow" and img_base not in _SHADOW_AUTH_DAEMONS:
+            u_low = event.user.strip().lower()
+            is_priv = u_low in _PRIV_LINUX_USERS
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="CRED_SHADOW_ACCESS",
+                    score=0.88 if is_priv else 0.80,
+                    tactics=("TA0006",),
+                    reason=f"Non-auth process read /etc/shadow: {event.image_path}",
+                )
+            )
         return hits
 
     if et in {"eCAR:MODULE:LOAD", "Sysmon:7"}:
@@ -795,7 +900,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     reason=f"Office application spawned scripting/shell child: {event.image_path}",
                 )
             )
-        if _SUSPICIOUS_LINUX_EXEC_PATH_RE.match(event.image_path):
+        if _SUSPICIOUS_LINUX_EXEC_PATH_RE.match(event.image_path) and not event.image_path.lower().startswith("/tmp/go-build"):
             hits.append(
                 CandidateHit(
                     physical_id=event.physical_id,
@@ -840,20 +945,18 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         )
 
     if "powershell" in cmd_text.lower():
-        m = _PS_ENCODED_RE.search(cmd_text)
-        if m:
-            decoded = _decode_ps_base64(m.group(1))
-            if decoded and _PS_SUSPICIOUS_DECODED_RE.search(decoded):
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="EXEC_PS_ENCODED",
-                        score=0.94,
-                        tactics=("TA0002", "TA0005"),
-                        reason=f"Decoded suspicious PowerShell EncodedCommand: {decoded[:100]}",
-                    )
+        decoded = decode_ps_encoded_command(cmd_text)
+        if decoded and _PS_SUSPICIOUS_DECODED_RE.search(decoded):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="EXEC_PS_ENCODED",
+                    score=0.94,
+                    tactics=("TA0002", "TA0005"),
+                    reason=f"Decoded suspicious PowerShell EncodedCommand: {decoded[:100]}",
                 )
+            )
 
     for rule in UNIVERSAL_RULES:
         if rule.sources and src not in rule.sources:
@@ -866,12 +969,21 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             else any(p.search(cmd_text) for p in rule.patterns)
         )
         if matched:
+            rule_score = rule.score
+            if rule.rule_id == "CRED_SHADOW_ACCESS":
+                u_low = event.user.strip().lower()
+                is_priv = (
+                    u_low in _PRIV_LINUX_USERS
+                    or "sudo" in cmd_text.lower()
+                    or event.action.lower() == "sudo"
+                )
+                rule_score = 0.88 if is_priv else 0.80
             hits.append(
                 CandidateHit(
                     physical_id=event.physical_id,
                     detector="universal_rules",
                     rule_id=rule.rule_id,
-                    score=rule.score,
+                    score=rule_score,
                     tactics=rule.tactics,
                     reason=rule.reason,
                 )

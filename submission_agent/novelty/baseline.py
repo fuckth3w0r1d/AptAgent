@@ -166,7 +166,11 @@ class CrossScenarioBaseline:
         other_df = a_df + b_other
         high_df_thresh = max(3, int(0.40 * total_other + 0.5))
         if other_df >= high_df_thresh:
-            return True
+            if total_other <= 4 or b_other <= 0:
+                return True
+            lcnt = local_count if local_count is not None else self.scenario_local_count(scenario_name, tpl_hash)
+            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
+            return bool(other_avg >= 2.5 or lcnt >= 6 or other_df >= int(0.75 * total_other + 0.5))
         if total_other <= 4:
             return other_df >= 2
         mid_df_thresh = max(2, int(0.22 * total_other + 0.5))

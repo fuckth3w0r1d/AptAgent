@@ -385,13 +385,26 @@ class TestV8PhaseB(unittest.TestCase):
                 scenario_deadline=time.monotonic() + 300.0,
             )
 
-            def _dispatch(*args: object, _vv: str = ver_verdict, **kwargs: object) -> LLMResponse:
+            seen_verifier_prompts: list[str] = []
+
+            def _dispatch(
+                *args: object,
+                _vv: str = ver_verdict,
+                _seen: list[str] = seen_verifier_prompts,
+                **kwargs: object,
+            ) -> LLMResponse:
                 del args
                 msgs = kwargs.get("messages")
                 sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
                 if "first-pass incident triage" in sys_txt:
-                    d = {"verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9}
+                    d = {
+                        "verdict": "attack",
+                        "confirmed_clusters": ["C001"],
+                        "confidence": 0.9,
+                        "attack_summary": "Encoded PowerShell execution observed",
+                    }
                 elif "adversarial DFIR precision reviewer" in sys_txt:
+                    _seen.append(str(msgs[1]["content"]))
                     d = {
                         "action": "verdict",
                         "verdict": _vv,
@@ -403,7 +416,13 @@ class TestV8PhaseB(unittest.TestCase):
                 elif isinstance(msgs, list) and len(msgs) == 2:
                     d = {"action": "query", "calls": [{"tool": "inspect_cluster", "args": {"cluster_id": "C001"}}]}
                 else:
-                    d = {"action": "finalize", "verdict": "benign", "confirmed_clusters": [], "confidence": 0.85}
+                    d = {
+                        "action": "finalize",
+                        "verdict": "benign",
+                        "confirmed_clusters": [],
+                        "attack_summary": "Routine admin noise dismissal",
+                        "confidence": 0.85,
+                    }
                 return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
 
             with mock.patch.object(client, "chat_completion", side_effect=_dispatch):
@@ -412,6 +431,106 @@ class TestV8PhaseB(unittest.TestCase):
             assert pred is not None
             self.assertEqual(pred.physical_id_set, expected_ids)
             self.assertTrue(pred.metadata.get("loop1_benign_disputed"))
+            self.assertTrue(seen_verifier_prompts)
+            self.assertIn("Encoded PowerShell execution observed", seen_verifier_prompts[0])
+            self.assertNotIn("Routine admin noise dismissal", seen_verifier_prompts[0])
+
+    def test_verifier_pruned_cluster_drops_exclusive_extra_pids(self) -> None:
+        graph = _make_graph_with_clusters(3, strong=True)
+        graph.events["ex-keep"] = NormalizedEvent(
+            "ex-keep", "f", 99, "ecar", timestamp=1030.0, host="wks-1", event_type="eCAR:FILE:CREATE"
+        )
+        budget = BudgetTracker(max_budget_cny=3.0, total_time_limit_seconds=600.0)
+        client = OpenAICompatClient(base_url="http://localhost:9999/v1", api_key="k", budget=budget)
+        ctx = _make_ctx(budget, client, scenario_budget=1.0)
+        runner = HarnessRunner(
+            ctx=ctx,
+            graph=graph,
+            tier=1,
+            ta_limit=3,
+            max_physical_ids=260,
+            max_clusters=5,
+            max_events=120,
+            min_time_for_llm=20.0,
+            scenario_deadline=time.monotonic() + 300.0,
+        )
+        runner.basket.register_visible_clusters(["C001", "C002", "C003"], is_initial=True)
+        from submission_agent.harness.agent_loop import InvestigationProposal
+
+        proposal = InvestigationProposal(
+            verdict="attack",
+            confirmed_clusters=[graph.clusters[0], graph.clusters[1]],
+            extra_pids=["pr-002", "ex-keep"],
+            excluded_pids=set(),
+            attack_summary="test",
+            confidence=0.9,
+        )
+        ver_resp = LLMResponse(
+            json.dumps({"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9}),
+            "deepseek-v4.1-flash",
+            "low",
+            200,
+            40,
+            0.001,
+            {"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9},
+        )
+        with mock.patch.object(client, "chat_completion", return_value=ver_resp):
+            kept, extra, excl, _ = runner._run_verifier_vote(proposal)
+        self.assertEqual([c.cluster_id for c in kept], ["C001"])
+        self.assertEqual(extra, ["ex-keep"])
+        self.assertIn("pr-002", excl)
+
+    def test_unconfirmed_same_host_companion_submitted_to_verifier_vote(self) -> None:
+        graph = _make_graph_with_clusters(3, strong=True)
+        graph.clusters[1].has_novel_image = True
+        graph.clusters[1].process_keys = ["p-a", "p-b"]
+        graph.clusters[1].max_rule_score = 0.0
+        graph.novel_image_ids.add("pr-002")
+
+        budget = BudgetTracker(max_budget_cny=3.0, total_time_limit_seconds=600.0)
+        client = OpenAICompatClient(base_url="http://localhost:9999/v1", api_key="k", budget=budget)
+        ctx = _make_ctx(budget, client, scenario_budget=1.0)
+        runner = HarnessRunner(
+            ctx=ctx,
+            graph=graph,
+            tier=1,
+            ta_limit=3,
+            max_physical_ids=260,
+            max_clusters=5,
+            max_events=120,
+            min_time_for_llm=20.0,
+            scenario_deadline=time.monotonic() + 300.0,
+        )
+        seen_ver_prompts: list[str] = []
+
+        def _dispatch(*args: object, **kwargs: object) -> LLMResponse:
+            del args
+            msgs = kwargs.get("messages")
+            sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
+            if "first-pass incident triage" in sys_txt:
+                d = {"verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9}
+            elif "adversarial DFIR precision reviewer" in sys_txt:
+                seen_ver_prompts.append(str(msgs[1]["content"]))
+                d = {"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001", "C002"], "confidence": 0.9}
+            elif "tactic classification specialist" in sys_txt:
+                d = {"tactics": [{"ta": "TA0002", "confidence": 0.95, "evidence_aliases": ["E1"]}]}
+            else:
+                d = {
+                    "action": "finalize",
+                    "verdict": "attack",
+                    "confirmed_clusters": ["C001"],
+                    "exclude_event_aliases": ["E2"],
+                    "confidence": 0.7,
+                }
+            return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
+
+        with mock.patch.object(client, "chat_completion", side_effect=_dispatch):
+            pred, _, _ = runner.run()
+        self.assertIsNotNone(pred)
+        assert pred is not None
+        self.assertTrue(seen_ver_prompts)
+        self.assertIn("C002", seen_ver_prompts[0])
+        self.assertEqual(sorted(pred.physical_id_set), ["pr-001", "pr-002"])
 
 
 if __name__ == "__main__":

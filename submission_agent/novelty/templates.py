@@ -12,10 +12,8 @@ _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _USERS_SEG_RE = re.compile(r"(?<=/users/)([^/]+)(?=/)")
 _LNX_HOME_RE = re.compile(r"(?<=/home/)([^/]+)(?=/)")
 _UNC_HOST_RE = re.compile(r"^//([^/]+)/")
-_ENTERPRISE_HOST_RE = re.compile(
-    r"\b(?:wks|srv|lnx|app|dc|fs|db|web|mail|win|host|pc|node|sensor)[-_][a-z0-9_-]*\d+[a-z0-9_-]*\b"
-)
-_LOCAL_DOMAIN_RE = re.compile(r"\b[a-z0-9-]+\.(?:example\.local|corp\.local|internal\.local|local)\b")
+_SPN_HOST_RE = re.compile(r"^([a-z0-9_.-]+)/([a-z0-9_.-]+)(?::\d+)?$")
+_LOCAL_DOMAIN_RE = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home\.arpa)\b")
 _HEX_PREFIX_RE = re.compile(r"\b0x[0-9a-f]{2,}\b")
 _LONG_HEX_RE = re.compile(r"(?<![a-z0-9])[0-9a-f]{8,}(?![a-z0-9])")
 _PROFILE_DIR_RE = re.compile(r"/[a-z0-9]{6,16}\.default(?:-release)?(?=/)")
@@ -42,7 +40,6 @@ _SYSTEM_USERS = frozenset(
         "www-data",
         "sshd",
         "daemon",
-        "sysstat",
         "nt authority\\system",
         "nt authority\\local service",
         "nt authority\\network service",
@@ -50,6 +47,39 @@ _SYSTEM_USERS = frozenset(
 )
 
 _PRESERVED_WIN_USERS = frozenset({"public", "default", "default user", "all users", "administrator"})
+_PROTECTED_PATH_TOKENS = frozenset(
+    {
+        "sys",
+        "dev",
+        "app",
+        "bin",
+        "usr",
+        "var",
+        "etc",
+        "opt",
+        "tmp",
+        "run",
+        "lib",
+        "proc",
+        "srv",
+        "home",
+        "log",
+        "logs",
+        "data",
+        "temp",
+        "test",
+        "web",
+        "net",
+        "com",
+        "org",
+        "exe",
+        "dll",
+        "users",
+        "windows",
+        "program",
+        "system32",
+    }
+)
 
 _SKIP_NOVELTY_EVENT_TYPES = frozenset(
     {
@@ -150,10 +180,17 @@ def normalize_text(
         return ""
     s = text.strip().lower().replace("\\", "/")
     if host and len(host) >= 3:
-        s = s.replace(host.lower(), "<h>")
+        h_low = host.lower()
+        s = re.sub(rf"(?<![a-z0-9_-]){re.escape(h_low)}(?![a-z0-9_-])", "<h>", s)
     su = _short_user(user)
-    if su and len(su) >= 3 and su not in _SYSTEM_USERS and su not in _PRESERVED_WIN_USERS:
-        s = s.replace(su, "<u>")
+    if (
+        su
+        and len(su) >= 3
+        and su not in _SYSTEM_USERS
+        and su not in _PRESERVED_WIN_USERS
+        and su not in _PROTECTED_PATH_TOKENS
+    ):
+        s = re.sub(rf"(?<![a-z0-9_]){re.escape(su)}(?![a-z0-9_])", "<u>", s)
 
     def _win_u(m: re.Match[str]) -> str:
         val = m.group(1)
@@ -163,7 +200,6 @@ def normalize_text(
     s = _LNX_HOME_RE.sub("<u>", s)
     s = _UNC_HOST_RE.sub("//<h>/", s)
     s = _LOCAL_DOMAIN_RE.sub("<h>", s)
-    s = _ENTERPRISE_HOST_RE.sub("<h>", s)
     s = _PROFILE_DIR_RE.sub("/<prof>.default", s)
     s = _CACHE_DAT_RE.sub("<cache>.dat", s)
     s = _GUID_RE.sub("<guid>", s)
@@ -210,7 +246,7 @@ def _norm_domain(domain: str) -> str:
         return ""
     if _IPV4_RE.fullmatch(d):
         return f"<{ip_class(d)}_ip>"
-    if d.endswith(".local") or d.endswith(".example.local"):
+    if d.endswith((".local", ".internal", ".lan", ".home.arpa")):
         return "<local_dom>"
     parts = d.split(".")
     if len(parts) >= 3:
@@ -330,12 +366,12 @@ def build_template_key(event: NormalizedEvent) -> str | None:
         if eid in {"4768", "4769", "4771"}:
             enc = str(event.extra.get("TicketEncryptionType", "")).lower()
             pre = str(event.extra.get("PreAuthType", "")).lower()
-            svc = normalize_text(
-                event.target_path or str(event.extra.get("ServiceName", "")),
-                host=h,
-                user=u,
-                max_len=100,
-            )
+            raw_svc = (event.target_path or str(event.extra.get("ServiceName", ""))).strip().lower()
+            m_spn = _SPN_HOST_RE.match(raw_svc)
+            if m_spn:
+                svc = f"{m_spn.group(1)}/<h>"
+            else:
+                svc = normalize_text(raw_svc, host=h, user=u, max_len=100)
             return f"sec:{eid}|{enc}|{pre}|{svc}"
         tgt = normalize_text(event.target_path or event.command_line, host=h, user=u, max_len=160)
         return f"sec:{eid}|{tgt}"

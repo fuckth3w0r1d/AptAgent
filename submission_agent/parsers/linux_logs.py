@@ -7,6 +7,7 @@ from typing import Any
 
 from submission_agent.parsers.common import (
     clean_str,
+    extract_host_alias,
     normalize_host,
     normalize_ip,
     parse_clf_timestamp,
@@ -24,13 +25,14 @@ _RFC3164_RE = re.compile(
 _WEB_LOG_RE = re.compile(
     r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(\S+)\s+[^"]*"\s+(\d{3})\s+(\S+)(?:\s+"([^"]*)"\s+"([^"]*)")?'
 )
-_SQUID_LOG_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}T\S+)(?:\s+[+-]\d{4})?\s+(\S+)\s+([A-Z_]+)/(\d{3})\s+(\d+)\s+([A-Z]+)\s+(\S+)\s+(\S+)\s+(\S+)"
-)
 _SYSLOG_PAM_USER_RE = re.compile(r"\bsession\s+(?:opened|closed)\s+for\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
 _SYSLOG_LOGIND_USER_RE = re.compile(r"\bNew\s+session\s+(\S+)\s+of\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
 _SYSLOG_SSHD_AUTH_RE = re.compile(
     r"\b(Accepted|Failed)\s+\S+\s+for\s+(?:invalid\s+user\s+)?([A-Za-z0-9._-]+)\s+from\s+([^\s]+)(?:\s+port\s+(\d+))?",
+    re.IGNORECASE,
+)
+_SYSLOG_SSHD_INVALID_USER_RE = re.compile(
+    r"\bInvalid\s+user\s+([A-Za-z0-9._-]+)\s+from\s+([^\s]+)(?:\s+port\s+(\d+))?",
     re.IGNORECASE,
 )
 _SYSLOG_SUDO_RE = re.compile(
@@ -76,6 +78,7 @@ def parse_syslog_record(
 ) -> NormalizedEvent:
     line = str(raw.get("raw_text", ""))
     timestamp: float | None = None
+    raw_host = ""
     host = normalize_host("", ref.filepath)
     program = ""
     pid = ""
@@ -109,6 +112,9 @@ def parse_syslog_record(
     session_id = ""
     command_line = ""
     extra: dict[str, Any] = {}
+    host_alias = extract_host_alias(raw_host, host)
+    if host_alias:
+        extra["host_alias"] = host_alias
     prog_low = program.lower()
 
     m_sshd = _SYSLOG_SSHD_AUTH_RE.search(message)
@@ -117,6 +123,12 @@ def parse_syslog_record(
         src_ip = normalize_ip(raw_ip)
         src_port = clean_str(raw_port)
         extra["auth_outcome"] = outcome.lower()
+    elif (m_inv := _SYSLOG_SSHD_INVALID_USER_RE.search(message)) is not None:
+        user, raw_ip, raw_port = m_inv.groups()
+        src_ip = normalize_ip(raw_ip)
+        src_port = clean_str(raw_port)
+        extra["auth_outcome"] = "failed"
+        extra["invalid_user"] = True
     elif (m_pam := _SYSLOG_PAM_USER_RE.search(message)) is not None:
         user = clean_str(m_pam.group(1))
     elif (m_logind := _SYSLOG_LOGIND_USER_RE.search(message)) is not None:
@@ -191,33 +203,6 @@ def parse_web_access_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
             url=uri,
             summary=f"web:{method} {uri} status={status_code} src={norm_ip} ua={user_agent or '-'}",
             extra=extra,
-        )
-
-    ms = _SQUID_LOG_RE.match(line)
-    if ms:
-        ts_str, client_ip, cache_res, status_code, resp_bytes, method, target_url, user, peer = ms.groups()
-        timestamp = parse_iso_timestamp(ts_str)
-        norm_src = normalize_ip(client_ip)
-        dst_ip = normalize_ip(peer.split("/", 1)[1]) if "/" in peer else ""
-        domain = target_url.split("://")[-1].split("/", 1)[0].split(":", 1)[0]
-        dst_port = target_url.rsplit(":", 1)[1] if ":" in target_url and target_url.rsplit(":", 1)[1].isdigit() else ""
-        return NormalizedEvent(
-            physical_id=ref.physical_id,
-            filepath=ref.filepath,
-            linenumber=ref.linenumber,
-            source_type="web_access",
-            timestamp=timestamp,
-            host=host,
-            event_type=f"web:{method}",
-            action=status_code,
-            user=clean_str(user),
-            src_ip=norm_src,
-            dst_ip=dst_ip,
-            dst_port=dst_port,
-            domain=clean_str(domain),
-            url=target_url,
-            summary=f"proxy:{method} {target_url} status={status_code} src={norm_src} dst={dst_ip or '-'}",
-            extra={"status_code": status_code, "resp_bytes": resp_bytes, "cache_result": cache_res},
         )
 
     return NormalizedEvent(

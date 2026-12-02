@@ -409,13 +409,17 @@ class HarnessRunner:
                     self.llm_calls,
                     self.spent_cny,
                 )
+            if any(c.max_rule_score >= 0.85 for c in fallback_clusters):
+                dispute_companions = self._find_companion_clusters(fallback_clusters)
+                if dispute_companions:
+                    self.basket.register_visible_clusters([c.cluster_id for c in dispute_companions], is_initial=False)
+                    fallback_clusters = fallback_clusters + dispute_companions
             dispute_proposal = InvestigationProposal(
                 verdict="attack",
                 confirmed_clusters=fallback_clusters,
                 attack_summary=(
-                    f"Initial multi-sample vote ({vote.attack_votes}/{vote.total_valid} attack) flagged these clusters, "
-                    f"while the single tool investigator leaned benign ({proposal.attack_summary[:400] or '-'}). "
-                    "Review the concrete telemetry independently and decide objectively whether this is a genuine attack or benign."
+                    f"Initial multi-sample vote ({vote.attack_votes}/{vote.total_valid} attack): "
+                    f"{vote.summary or 'Review the concrete telemetry below independently.'}"
                 ),
                 confidence=vote.confidence,
                 tool_turns=proposal.tool_turns,
@@ -427,7 +431,26 @@ class HarnessRunner:
             verifier_meta = {**verifier_meta, "loop1_benign_disputed": True}
             proposal = dispute_proposal
         else:
-            final_clusters, final_extra, final_excluded, verifier_meta = self._run_verifier_vote(proposal)
+            ver_proposal = proposal
+            if any(c.max_rule_score >= 0.85 for c in proposal.confirmed_clusters):
+                unconfirmed_companions = self._find_companion_clusters(proposal.confirmed_clusters)
+                if unconfirmed_companions:
+                    self.basket.register_visible_clusters(
+                        [c.cluster_id for c in unconfirmed_companions],
+                        is_initial=False,
+                    )
+                    comp_pids = {pid for c in unconfirmed_companions for pid in c.event_ids}
+                    ver_proposal = InvestigationProposal(
+                        verdict=proposal.verdict,
+                        confirmed_clusters=list(proposal.confirmed_clusters) + unconfirmed_companions,
+                        extra_pids=list(proposal.extra_pids),
+                        excluded_pids=proposal.excluded_pids - comp_pids,
+                        attack_summary=proposal.attack_summary,
+                        confidence=proposal.confidence,
+                        draft_tactics=list(proposal.draft_tactics),
+                        tool_turns=proposal.tool_turns,
+                    )
+            final_clusters, final_extra, final_excluded, verifier_meta = self._run_verifier_vote(ver_proposal)
         logger.info(
             "[%s] Loop2 clusters=%s extra=%d excl=%d meta=%s",
             self.graph.scenario_name,
@@ -1052,7 +1075,16 @@ class HarnessRunner:
             else:
                 kept_clusters = list(proposal.confirmed_clusters)
 
-        merged_excl = set(proposal.excluded_pids)
+        kept_cids = {c.cluster_id for c in kept_clusters}
+        kept_cluster_pids = {pid for c in kept_clusters for pid in c.event_ids}
+        pruned_only_pids = {
+            pid
+            for c in proposal.confirmed_clusters
+            if c.cluster_id not in kept_cids
+            for pid in c.event_ids
+            if pid not in kept_cluster_pids
+        }
+        merged_excl = set(proposal.excluded_pids) | pruned_only_pids
         merged_extra = [pid for pid in proposal.extra_pids if pid not in merged_excl]
         return (
             kept_clusters,

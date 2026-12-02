@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from submission_agent.parsers.common import clean_str, normalize_host, normalize_ip
+from submission_agent.parsers.common import (
+    clean_str,
+    extract_host_alias,
+    normalize_host,
+    normalize_ip,
+)
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
 
@@ -93,13 +98,19 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     ]
     summary_parts = [p for p in (event_type, image_path, " | ".join(detail_parts[:3])) if p]
 
+    raw_hostname = clean_str(raw.get("hostname"))
+    host = normalize_host(raw_hostname, ref.filepath)
+    host_alias = extract_host_alias(raw_hostname, host)
+    if host_alias:
+        extra["host_alias"] = host_alias
+
     return NormalizedEvent(
         physical_id=ref.physical_id,
         filepath=ref.filepath,
         linenumber=ref.linenumber,
         source_type="ecar",
         timestamp=timestamp,
-        host=normalize_host(clean_str(raw.get("hostname")), ref.filepath),
+        host=host,
         event_type=event_type,
         action=action,
         user=clean_str(raw.get("principal")),
