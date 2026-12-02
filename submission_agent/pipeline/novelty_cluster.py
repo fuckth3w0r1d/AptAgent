@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 from submission_agent.graph import EntityCluster, ScenarioEntityGraph
+from submission_agent.harness import HarnessRunner
 from submission_agent.llm.catalog import select_available_model
 from submission_agent.llm.cluster_prompts import (
     build_cluster_triage_messages,
@@ -12,6 +13,7 @@ from submission_agent.llm.cluster_prompts import (
 )
 from submission_agent.novelty import CrossScenarioBaseline
 from submission_agent.pipeline.base import AnalyzerRegistry, BaseAnalyzer, ScenarioRunContext
+from submission_agent.pipeline.id_selection import cap_physical_ids
 from submission_agent.pipeline.ta_calibrator import (
     build_deterministic_tactics,
     calibrate_llm_tactics,
@@ -40,8 +42,8 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         det_cfg = ctx.config.detectors
         out_cfg = ctx.config.output
         ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
-        max_physical_ids = int(out_cfg.get("max_physical_ids", 180))
-        max_clusters_prompt = int(ctx.config.harness.get("max_clusters_in_prompt", 50))
+        max_physical_ids = int(out_cfg.get("max_physical_ids", 260))
+        max_clusters_prompt = int(ctx.config.harness.get("max_clusters_in_prompt", 75))
         max_events_prompt = int(ctx.config.harness.get("max_events_in_adjudicator", 120))
         scenario_deadline = (
             t0 + ctx.scenario_time_limit_seconds
@@ -103,13 +105,17 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 },
             )
 
-        min_time_for_llm = max(25.0, 8.0 * max(1, ctx.remaining_scenarios))
+        workers = max(1, int(ctx.config.scenario_workers))
+        tier = ctx.budget.execution_tier(ctx.remaining_scenarios, scenario_workers=workers)
+        min_time_for_llm = max(20.0, (8.0 * max(1, ctx.remaining_scenarios)) / workers)
         can_use_llm = (
             ctx.config.enable_llm
             and ctx.llm_client is not None
             and ctx.scenario_budget_cny > 0.0
             and ctx.budget.remaining_seconds >= min_time_for_llm
+            and tier < 4
         )
+        use_harness = bool(ctx.config.harness.get("enable_agent_harness", True))
 
         llm_calls = 0
         scenario_spent = 0.0
@@ -117,18 +123,45 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
 
         if can_use_llm:
             try:
-                prediction, llm_calls, scenario_spent = self._run_llm_adjudication(
-                    ctx=ctx,
-                    graph=graph,
-                    max_clusters=max_clusters_prompt,
-                    max_events=max_events_prompt,
-                    ta_limit=ta_limit,
-                    max_physical_ids=max_physical_ids,
-                    min_time_for_llm=min_time_for_llm,
-                    scenario_deadline=scenario_deadline,
-                )
+                run_harness = use_harness and tier in {1, 2}
+                if run_harness:
+                    runner = HarnessRunner(
+                        ctx=ctx,
+                        graph=graph,
+                        tier=tier,
+                        ta_limit=ta_limit,
+                        max_physical_ids=max_physical_ids,
+                        max_clusters=max_clusters_prompt,
+                        max_events=max_events_prompt,
+                        min_time_for_llm=min_time_for_llm,
+                        scenario_deadline=scenario_deadline,
+                    )
+                    prediction, llm_calls, scenario_spent = runner.run()
+                if prediction is None and (
+                    not run_harness
+                    or scenario_deadline is None
+                    or scenario_deadline - time.monotonic() >= min_time_for_llm + 30.0
+                ):
+                    if run_harness:
+                        logger.info("[%s] Harness produced no result; running two-stage adjudication", ctx.scenario_name)
+                    prediction, stage_calls, stage_spent = self._run_llm_adjudication(
+                        ctx=ctx,
+                        graph=graph,
+                        max_clusters=max_clusters_prompt,
+                        max_events=max_events_prompt,
+                        ta_limit=ta_limit,
+                        max_physical_ids=max_physical_ids,
+                        min_time_for_llm=min_time_for_llm,
+                        scenario_deadline=scenario_deadline,
+                    )
+                    llm_calls += stage_calls
+                    scenario_spent += stage_spent
             except Exception as err:
-                logger.warning("[%s] LLM adjudication failed (%s); falling back to deterministic.", ctx.scenario_name, err)
+                logger.warning(
+                    "[%s] LLM analysis failed (%s); falling back to deterministic.",
+                    ctx.scenario_name,
+                    err,
+                )
                 prediction = None
 
         if prediction is None:
@@ -141,6 +174,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         prediction.metadata.update(
             {
                 "analyzer": self.name,
+                "tier": tier,
                 "total_events": graph.total_events,
                 "clusters": len(graph.clusters),
                 "llm_calls": llm_calls,
@@ -180,8 +214,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             available = [
                 m
                 for m in ctx.runtime_env.openai_models
-                if m.strip().lower() not in ctx.llm_client.unavailable_models
-                and m.strip().lower() not in tried
+                if not ctx.llm_client.is_model_unavailable(m) and m.strip().lower() not in tried
             ]
             if not available:
                 return None
@@ -192,7 +225,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 return None
             tried.add(model.lower())
             effort = cur_effort or role.model_reasoning_effort.get(model.lower(), role.reasoning_effort)
-            resp = ctx.llm_client.chat_completion(
+            outcome = ctx.llm_client.chat_completion_outcome(
                 model=model,
                 messages=messages,
                 reasoning_effort=effort,
@@ -201,9 +234,9 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 scenario_budget_remaining_cny=scenario_budget_remaining,
                 max_wait_seconds=call_wait,
             )
-            if resp is not None:
-                return resp
-            if ctx.llm_client.last_call_timed_out and effort in {"high", "max"}:
+            if outcome.response is not None:
+                return outcome.response
+            if outcome.timed_out and effort in {"high", "max"}:
                 cur_effort = "low"
         return None
 
@@ -235,7 +268,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         calls += 1
         spent += resp.cost_cny
         rem = max(0.0, rem - resp.cost_cny)
-        if isinstance(resp.raw_json, dict):
+        if isinstance(resp.raw_json, dict) and resp.raw_json:
             return resp, resp.raw_json, calls, spent
 
         if rem < 0.005 or ctx.budget.remaining_seconds < 20.0:
@@ -259,7 +292,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             return resp, None, calls, spent
         calls += 1
         spent += retry_resp.cost_cny
-        if isinstance(retry_resp.raw_json, dict):
+        if isinstance(retry_resp.raw_json, dict) and retry_resp.raw_json:
             return retry_resp, retry_resp.raw_json, calls, spent
         return retry_resp, None, calls, spent
 
@@ -286,16 +319,21 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
 
         total_small_events = sum(len(c.event_ids) for c in graph.clusters)
         is_compact = len(graph.clusters) <= 4 and total_small_events <= max_events
+        was_triaged = not is_compact
         if is_compact:
             selected_clusters = list(graph.clusters)
             borderline_clusters: list[EntityCluster] = []
             triage_summary = "Direct event-level adjudication (compact untriaged candidate set)."
             triage_conf = 0.85
+            allowed_adj_ids = {c.cluster_id for c in selected_clusters}
         else:
+            shown_clusters = graph.select_stratified_clusters(max_clusters=max_clusters)
+            allowed_triage_ids = {c.cluster_id for c in shown_clusters}
             triage_msgs = build_cluster_triage_messages(
                 scenario_name=ctx.scenario_name,
                 graph=graph,
                 max_clusters=max_clusters,
+                clusters=shown_clusters,
             )
             triage_resp, triage_data, c_add, s_add = self._call_json_role(
                 ctx=ctx,
@@ -312,20 +350,27 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 return None, llm_calls, spent
 
             verdict = str(triage_data.get("verdict") or "").strip().lower()
+            if verdict not in {"attack", "benign"}:
+                return None, llm_calls, spent
             triage_summary = str(triage_data.get("attack_summary") or "").strip()
             try:
                 triage_conf = float(triage_data.get("confidence", 0.8))
             except (TypeError, ValueError):
                 triage_conf = 0.8
 
-            selected_clusters = _resolve_clusters(graph, triage_data.get("selected_clusters"))
+            selected_clusters = _resolve_clusters(
+                graph,
+                triage_data.get("selected_clusters"),
+                allowed_ids=allowed_triage_ids,
+            )
             borderline_clusters = _resolve_clusters(
                 graph,
                 triage_data.get("borderline_clusters"),
+                allowed_ids=allowed_triage_ids,
                 exclude={c.cluster_id for c in selected_clusters},
             )
 
-            strong_rule_clusters = [c for c in graph.clusters[:10] if c.max_rule_score >= 0.90]
+            strong_rule_clusters = [c for c in shown_clusters[:10] if c.max_rule_score >= 0.90]
             if verdict == "benign" and not selected_clusters:
                 if triage_conf >= 0.78 and not borderline_clusters and not strong_rule_clusters:
                     return (
@@ -357,7 +402,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
 
             if not selected_clusters and verdict == "attack":
                 det_cands = self._select_deterministic_clusters(graph)
-                selected_clusters = (det_cands or graph.clusters)[:2]
+                selected_clusters = (det_cands or shown_clusters)[:2]
 
             if not selected_clusters:
                 return (
@@ -371,7 +416,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 )
 
             compromised_hosts = {
-                h for c in selected_clusters for h in c.hosts if h and h != "sensor-net-01"
+                h for c in selected_clusters for h in c.hosts if h and not graph.is_sensor_host(h)
             }
             if compromised_hosts and len(borderline_clusters) < 2:
                 used_cids = {c.cluster_id for c in selected_clusters} | {
@@ -389,6 +434,9 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                         used_cids.add(cand.cluster_id)
                         if len(borderline_clusters) >= 2:
                             break
+            allowed_adj_ids = {c.cluster_id for c in selected_clusters} | {
+                c.cluster_id for c in borderline_clusters
+            }
 
         adj_msgs, alias_to_pid, _ = build_event_adjudicator_messages(
             scenario_name=ctx.scenario_name,
@@ -416,6 +464,8 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         spent += s_add
         rem_budget = max(0.0, rem_budget - s_add)
         if adj_resp is None or adj_data is None:
+            if not was_triaged:
+                return None, llm_calls, spent
             return (
                 self._materialize_from_clusters(
                     graph=graph,
@@ -429,6 +479,31 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             )
 
         adj_verdict = str(adj_data.get("verdict") or "").strip().lower()
+        if adj_verdict not in {"attack", "benign"}:
+            if rem_budget >= 0.005 and ctx.budget.remaining_seconds >= 20.0:
+                fix_msgs = [
+                    *adj_msgs,
+                    {"role": "assistant", "content": adj_resp.content[:600]},
+                    {"role": "user", "content": _JSON_REPAIR_PROMPT},
+                ]
+                fix_resp, fix_data, c_fix, s_fix = self._call_json_role(
+                    ctx=ctx,
+                    role_name="adjudicator",
+                    messages=fix_msgs,
+                    scenario_budget_remaining=rem_budget,
+                    escalate=False,
+                    effort_override="low",
+                    scenario_deadline=scenario_deadline,
+                )
+                llm_calls += c_fix
+                spent += s_fix
+                rem_budget = max(0.0, rem_budget - s_fix)
+                if fix_resp is not None and fix_data is not None:
+                    adj_data = fix_data
+                    adj_verdict = str(adj_data.get("verdict") or "").strip().lower()
+            if adj_verdict not in {"attack", "benign"}:
+                return None, llm_calls, spent
+
         has_strong_multisig = any(
             c.max_rule_score >= 0.90
             and (c.has_novel_image or len(c.modalities) >= 2 or len(c.hosts) >= 2)
@@ -457,8 +532,10 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             llm_calls += c_rec
             spent += s_rec
             if rec_resp is not None and rec_data is not None:
-                adj_data = rec_data
-                adj_verdict = str(adj_data.get("verdict") or "").strip().lower()
+                cand_verdict = str(rec_data.get("verdict") or "").strip().lower()
+                if cand_verdict in {"attack", "benign"}:
+                    adj_data = rec_data
+                    adj_verdict = cand_verdict
 
         if adj_verdict == "benign":
             return (
@@ -471,8 +548,14 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 spent,
             )
 
-        confirmed_clusters = _resolve_clusters(graph, adj_data.get("confirmed_clusters"))
+        confirmed_clusters = _resolve_clusters(
+            graph,
+            adj_data.get("confirmed_clusters"),
+            allowed_ids=allowed_adj_ids,
+        )
         if not confirmed_clusters:
+            if not was_triaged:
+                return None, llm_calls, spent
             confirmed_clusters = selected_clusters
 
         excluded_pids: set[str] = set()
@@ -526,10 +609,11 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             ta_evidence_limit=ta_limit,
             min_high_prior_conf=float(out_cfg.get("min_high_prior_ta_confidence", 0.60)),
             min_general_conf=float(out_cfg.get("min_general_ta_confidence", 0.72)),
+            min_unanchored_conf=float(out_cfg.get("min_unanchored_ta_confidence", 0.78)),
         )
 
         ta_must_keep = [pid for pids in ta_map.values() for pid in pids]
-        final_ids = _cap_physical_ids(
+        final_ids = cap_physical_ids(
             graph=graph,
             clusters=confirmed_clusters,
             excluded_pids=excluded_pids,
@@ -582,7 +666,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             ta_evidence_limit=ta_limit,
         )
         ta_must_keep = [pid for pids in ta_map.values() for pid in pids]
-        final_ids = _cap_physical_ids(
+        final_ids = cap_physical_ids(
             graph=graph,
             clusters=clusters,
             excluded_pids=set(),
@@ -655,84 +739,11 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         )
 
 
-def _cap_physical_ids(
-    *,
-    graph: ScenarioEntityGraph,
-    clusters: list[EntityCluster],
-    excluded_pids: set[str],
-    extra_ids: list[str],
-    must_keep_ids: list[str],
-    max_physical_ids: int,
-) -> list[str]:
-    ordered_all: list[str] = []
-    seen_all: set[str] = set()
-    per_cluster_ids: list[list[str]] = []
-    for c in clusters:
-        c_ids = [pid for pid in c.event_ids if pid not in excluded_pids]
-        per_cluster_ids.append(c_ids)
-        for pid in c_ids:
-            if pid not in seen_all:
-                seen_all.add(pid)
-                ordered_all.append(pid)
-    for pid in extra_ids:
-        if pid not in excluded_pids and pid not in seen_all:
-            seen_all.add(pid)
-            ordered_all.append(pid)
-
-    if len(ordered_all) <= max_physical_ids:
-        return ordered_all
-
-    selected: list[str] = []
-    chosen_set: set[str] = set()
-
-    def _take(pid: str) -> bool:
-        if len(selected) >= max_physical_ids:
-            return False
-        if pid in seen_all and pid not in chosen_set:
-            chosen_set.add(pid)
-            selected.append(pid)
-        return len(selected) < max_physical_ids
-
-    for pid in must_keep_ids:
-        if not _take(pid):
-            break
-
-    for c, c_ids in zip(clusters, per_cluster_ids, strict=False):
-        seed_set = set(c.seed_ids)
-        for pid in c_ids:
-            if (pid in seed_set or pid in graph.rule_hits_by_id) and not _take(pid):
-                break
-        if len(selected) >= max_physical_ids:
-            break
-
-    if len(selected) < max_physical_ids:
-        cursors = [0] * len(per_cluster_ids)
-        progressed = True
-        while len(selected) < max_physical_ids and progressed:
-            progressed = False
-            for idx, c_ids in enumerate(per_cluster_ids):
-                while cursors[idx] < len(c_ids):
-                    pid = c_ids[cursors[idx]]
-                    cursors[idx] += 1
-                    if pid not in chosen_set:
-                        _take(pid)
-                        progressed = True
-                        break
-                if len(selected) >= max_physical_ids:
-                    break
-
-    if len(selected) < max_physical_ids:
-        for pid in extra_ids:
-            if not _take(pid):
-                break
-
-    return [pid for pid in ordered_all if pid in chosen_set]
-
-
 def _resolve_clusters(
     graph: ScenarioEntityGraph,
     raw_ids: Any,
     *,
+    allowed_ids: set[str] | None = None,
     exclude: set[str] | None = None,
 ) -> list[EntityCluster]:
     if not isinstance(raw_ids, list):
@@ -754,6 +765,8 @@ def _resolve_clusters(
             if cid in excl or cid in seen:
                 cluster = None
                 break
+            if allowed_ids is not None and cid not in allowed_ids:
+                continue
             found = graph.get_cluster(cid)
             if found is not None:
                 cluster = found

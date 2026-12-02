@@ -19,6 +19,17 @@ _PS_SUSPICIOUS_DECODED_RE = re.compile(
     r"new-object\s+net\.|hidden|bypass|whoami|nltest|dsquery|lsass|invoke-command)",
     re.IGNORECASE,
 )
+_PS4104_PATTERNS = tuple(
+    re.compile(p, re.IGNORECASE | re.DOTALL)
+    for p in (
+        r"virtualalloc.*(?:marshal|memcpy|rtlmovememory|createthread|getdelegateforfunctionpointer|0x)",
+        r"\[byte\[\]\].*(?:0x[0-9a-f]{2}\s*,\s*){6,}",
+        r"frombase64string.*(?:invoke|assembly\]?::load|memorystream|iex\b|virtualalloc)",
+        r"amsiutils|amsiinitfailed|amsiscanbuffer",
+        r"(?:downloadstring|downloaddata|net\.webclient).*(?:invoke-expression|\biex\b|frombase64string)",
+        r"\b(?:invoke-mimikatz|invoke-kerberoast|invoke-bloodhound|invoke-reflectivepeinjection|powerview|powersploit)\b",
+    )
+)
 _IP_CN_RE = re.compile(r"CN=(?:\d{1,3}\.){3}\d{1,3}\b", re.IGNORECASE)
 _SUSPICIOUS_WEB_URI_RE = re.compile(
     r"(?:\.(?:jsp|jspx|asp|aspx|php|cgi|ashx)\?(?:cmd|exec|diag|c|q|action)=|"
@@ -33,10 +44,72 @@ _SUSPICIOUS_LINUX_EXEC_PATH_RE = re.compile(
     r"^(?:/dev/shm/|/tmp/|/var/tmp/)",
     re.IGNORECASE,
 )
+_IPV4_IN_TEXT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_CURL_UPLOAD_RE = re.compile(
+    r"\bcurl(?:\.exe)?\b.*(?:\s-T\s|\s--upload-file[\s=]|\s-F\s+\S+=@|\s--data-binary[\s=]@|\s-d\s+@|\s--data[\s=]@)",
+    re.IGNORECASE,
+)
+_SCP_UPLOAD_RE = re.compile(
+    r"\b(?:scp|rsync)\b.*(?:\.(?:tar|gz|tgz|zip|7z|rar|sql|bak|dump|db)\b|/etc/shadow|/tmp/|/dev/shm/|/var/tmp/).*\b(?:\d{1,3}\.){3}\d{1,3}:",
+    re.IGNORECASE,
+)
+_RCLONE_EXFIL_RE = re.compile(r"\brclone(?:\.exe)?\b.*\b(?:copy|sync|move)\b", re.IGNORECASE)
+_DCSYNC_GUIDS = (
+    "1131f6aa-9c07-11d1-f79f-00c04fc2dcd2",
+    "1131f6ad-9c07-11d1-f79f-00c04fc2dcd2",
+    "89e95b76-444d-4c62-991a-0facbeda640c",
+)
+_PRIV_GROUP_TOKENS = (
+    "domain admins",
+    "enterprise admins",
+    "administrators",
+    "schema admins",
+    "backup operators",
+    "account operators",
+    "remote desktop users",
+)
+_OFFICE_PARENTS = (
+    "\\winword.exe",
+    "\\excel.exe",
+    "\\powerpnt.exe",
+    "\\outlook.exe",
+    "\\msaccess.exe",
+    "\\mspub.exe",
+)
+_SCRIPT_CHILDREN = (
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "certutil.exe",
+    "regsvr32.exe",
+)
+_BENIGN_DNS_SUFFIXES = (
+    ".amazonaws.com",
+    ".cloudfront.net",
+    ".akamaiedge.net",
+    ".akadns.net",
+    ".akamai.net",
+    ".azure.com",
+    ".azureedge.net",
+    ".microsoft.com",
+    ".windowsupdate.com",
+    ".googleapis.com",
+    ".gstatic.com",
+    ".digicert.com",
+    ".apple.com",
+    ".mozilla.com",
+    ".in-addr.arpa",
+    ".ip6.arpa",
+)
 
 BG_SUPPRESSIBLE_RULES = frozenset(
     {
         "CRED_KERBEROAST_RC4",
+        "CRED_SHADOW_ACCESS",
         "EVASION_USER_PATH_DLL_LOAD",
         "EVASION_REMOTE_THREAD",
         "EXEC_TEMP_SHM_BINARY",
@@ -45,6 +118,9 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "DISCOVERY_RECON_TOOLS",
         "LATERAL_REMOTE_EXEC",
         "LATERAL_WINRM_SESSION",
+        "PERSIST_AD_PRIV_GROUP",
+        "COLLECT_ARCHIVE_SENSITIVE",
+        "C2_DNS_TUNNEL_SUSPICIOUS",
     }
 )
 
@@ -61,6 +137,44 @@ def _is_same_appdata_bundle(image_path: str, dll_path: str) -> bool:
     img_parts = [p for p in img.split("/appdata/", 1)[1].split("/") if p]
     dll_parts = [p for p in dll.split("/appdata/", 1)[1].split("/") if p]
     return len(img_parts) >= 3 and len(dll_parts) >= 3 and img_parts[:2] == dll_parts[:2]
+
+
+def _has_external_ip(text: str) -> bool:
+    return any(ip_class(m.group(0)) == "ext" for m in _IPV4_IN_TEXT_RE.finditer(text))
+
+
+def _has_external_url_or_ip(text: str) -> bool:
+    if _has_external_ip(text):
+        return True
+    for m in re.finditer(r"https?://([a-z0-9.-]+)", text, re.IGNORECASE):
+        host = m.group(1).lower().rstrip(".")
+        if not host or host == "localhost" or host.endswith(".local"):
+            continue
+        if _IPV4_IN_TEXT_RE.fullmatch(host):
+            if ip_class(host) == "ext":
+                return True
+            continue
+        if "." in host:
+            return True
+    return False
+
+
+def _is_suspicious_dns_tunnel(domain: str) -> bool:
+    d = (domain or "").strip().lower().rstrip(".")
+    if not d or d.endswith(".local") or d.endswith(".example.local"):
+        return False
+    if any(d.endswith(sfx) for sfx in _BENIGN_DNS_SUFFIXES):
+        return False
+    labels = d.split(".")
+    if len(labels) < 3:
+        return False
+    longest = max(labels[:-2], key=len)
+    if len(longest) < 38:
+        return False
+    uniq = len(set(longest))
+    has_digit = any(ch.isdigit() for ch in longest)
+    has_alpha = any(ch.isalpha() for ch in longest)
+    return uniq >= 14 and has_digit and has_alpha
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +227,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
     ),
     UniversalRule(
         rule_id="CRED_DUMP_AND_LSASS",
-        reason="Credential dumping tooling, LSASS dump, or SAM/NTDS/shadow extraction",
+        reason="Credential dumping tooling, LSASS dump, or SAM/NTDS/key extraction",
         score=0.95,
         tactics=("TA0006",),
         patterns=_rx(
@@ -122,7 +236,16 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\breg(?:\.exe)?\s+save\s+hklm\\(?:sam|security|system)\b",
             r"\bntdsutil\b.*(?:ifm|activate\s+instance\s+ntds|ac\s+i\s+ntds)",
             r"\bvssadmin(?:\.exe)?\s+create\s+shadow\b",
-            r"\b/etc/shadow\b.*(?:cat|grep|awk|cp|scp|curl|nc|base64)|(?:cat|grep|cp|scp)\b.*\b/etc/shadow\b",
+            r"(?:cat|cp|scp|tar|base64|curl)\b.*(?:\.ssh/id_rsa|\.aws/credentials|\.kube/config)\b",
+        ),
+    ),
+    UniversalRule(
+        rule_id="CRED_SHADOW_ACCESS",
+        reason="Linux /etc/shadow credential file access",
+        score=0.86,
+        tactics=("TA0006",),
+        patterns=_rx(
+            r"(?<![A-Za-z0-9_])/etc/shadow\b.*(?:cat|grep|awk|sed|head|tail|cp|scp|curl|nc|base64|tar|gzip)|(?:cat|grep|awk|sed|head|tail|cp|scp|tar|base64)\b.*(?<![A-Za-z0-9_])/etc/shadow\b",
         ),
     ),
     UniversalRule(
@@ -150,7 +273,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
     ),
     UniversalRule(
         rule_id="PERSIST_MECHANISM",
-        reason="Scheduled task, registry run key, service, cron, or SSH key persistence",
+        reason="Scheduled task, registry run key, service, cron, systemd, or SSH key persistence",
         score=0.86,
         tactics=("TA0003",),
         patterns=_rx(
@@ -160,6 +283,19 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r">>\s*~?/?(?:\.ssh/authorized_keys|/root/\.ssh/authorized_keys)",
             r"\bcrontab\b.*(?:/dev/shm/|/tmp/|/var/tmp/|curl\b|wget\b|base64\b)",
             r"/etc/ld\.so\.preload",
+            r"(?:tee|cp|mv|>)\s+/etc/systemd/system/[^\s]+\.service\b",
+            r"(?:tee|>>)\s+/etc/(?:crontab|cron\.d/\S+)\b",
+        ),
+    ),
+    UniversalRule(
+        rule_id="PRIV_LINUX_ESCALATION",
+        reason="Linux SUID bit, sudoers tampering, or privileged group addition",
+        score=0.88,
+        tactics=("TA0004", "TA0003"),
+        patterns=_rx(
+            r"\bchmod\s+(?:u\+s|\+s|47[57][57])\b",
+            r"(?:>>|tee)\s+/etc/sudoers(?:\.d/\S+)?\b",
+            r"\busermod\b.*-a?G\s*(?:sudo|wheel|root)\b",
         ),
     ),
     UniversalRule(
@@ -187,7 +323,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
     ),
     UniversalRule(
         rule_id="C2_REVERSE_SHELL_OR_STAGER",
-        reason="Reverse shell, script pipe execution, or staging binary into memory/temp path",
+        reason="Reverse shell, script pipe execution, SSH tunnel, or temp stager",
         score=0.92,
         tactics=("TA0011", "TA0002"),
         patterns=_rx(
@@ -196,6 +332,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\bpython[23]?\s+-c\b.*(?:socket\.socket|pty\.spawn|subprocess)",
             r"\b(?:curl|wget)\b.*\|\s*(?:ba)?sh\b",
             r"\b(?:curl|wget)\b.*(?:-o|-O)\s*(?:/dev/shm/|/tmp/|/var/tmp/)",
+            r"\bssh\b.*(?:\s-R\s+\d+:|\s-D\s+\d+)",
         ),
     ),
     UniversalRule(
@@ -208,6 +345,16 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\bnltest(?:\.exe)?\s+/(?:dclist|domain_trusts)\b",
             r"\bnet(?:\.exe)?\s+group\s+[\"']?(?:domain admins|enterprise admins)[\"']?\s+/domain\b",
             r"\bdsquery\s+(?:user|group|computer|subnet)\b",
+        ),
+    ),
+    UniversalRule(
+        rule_id="COLLECT_ARCHIVE_SENSITIVE",
+        reason="Archiving sensitive directories or staging archives into temp paths",
+        score=0.79,
+        tactics=("TA0009",),
+        patterns=_rx(
+            r"\b(?:tar|zip|7z|rar)\b.*(?:/tmp/|/dev/shm/|/var/tmp/|\\temp\\|\\public\\).*(?:/etc/|/home/|/var/www/|shadow|finance|secret|backup|\.sql\b|users\\)",
+            r"\bcompress-archive\b.*(?:\\temp\\|\\public\\|\\appdata\\)",
         ),
     ),
     UniversalRule(
@@ -330,6 +477,19 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             )
         return hits
 
+    if et in {"Sysmon:19", "Sysmon:20", "Sysmon:21"}:
+        hits.append(
+            CandidateHit(
+                physical_id=event.physical_id,
+                detector="universal_rules",
+                rule_id="PERSIST_WMI_SUBSCRIPTION",
+                score=0.89,
+                tactics=("TA0003",),
+                reason=f"WMI permanent event subscription activity ({et})",
+            )
+        )
+        return hits
+
     if et == "WinSec:4769":
         enc = str(event.extra.get("TicketEncryptionType", "")).lower()
         svc = str(event.target_path or event.extra.get("ServiceName", "")).lower()
@@ -374,6 +534,80 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             )
         return hits
 
+    if et in {"WinSys:7045", "WinSec:4697"}:
+        svc_bin = f"{event.target_path} {event.extra.get('ServiceFileName', '')} {event.extra.get('ImagePath', '')}".lower()
+        if any(
+            tok in svc_bin
+            for tok in (
+                "cmd.exe",
+                "powershell",
+                "mshta",
+                "rundll32",
+                "\\temp\\",
+                "\\appdata\\",
+                "\\programdata\\",
+                "\\public\\",
+                "\\users\\",
+            )
+        ):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="PERSIST_WIN_SERVICE_CREATE",
+                    score=0.90,
+                    tactics=("TA0003", "TA0002"),
+                    reason=f"Suspicious Windows service installed: {event.target_path[:120]}",
+                )
+            )
+        return hits
+
+    if et == "WinSec:4662":
+        props = str(event.extra.get("Properties", "")).lower()
+        if any(guid in props for guid in _DCSYNC_GUIDS):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="CRED_DCSYNC_REPLICATION",
+                    score=0.94,
+                    tactics=("TA0006",),
+                    reason="Active Directory replication rights access (DCSync GUID)",
+                )
+            )
+        return hits
+
+    if et == "WinSec:4624":
+        lt = str(event.extra.get("LogonType", "")).strip()
+        lproc = str(event.extra.get("LogonProcessName", "")).lower()
+        if lt == "9" and "seclogo" in lproc:
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="CRED_PTH_SECLOGO",
+                    score=0.88,
+                    tactics=("TA0006", "TA0008"),
+                    reason="Logon Type 9 with seclogo (NewCredentials / Pass-the-Hash indicator)",
+                )
+            )
+        return hits
+
+    if et in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}:
+        grp_text = f"{event.target_path} {event.user} {event.summary}".lower()
+        if any(tok in grp_text for tok in _PRIV_GROUP_TOKENS):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="PERSIST_AD_PRIV_GROUP",
+                    score=0.84,
+                    tactics=("TA0003", "TA0004"),
+                    reason=f"Privileged security group membership modification ({et})",
+                )
+            )
+        return hits
+
     if et == "WinSec:1102":
         hits.append(
             CandidateHit(
@@ -388,9 +622,14 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         return hits
 
     if et in {"eCAR:MODULE:LOAD", "Sysmon:7"}:
-        if _SUSPICIOUS_DLL_PATH_RE.search(event.target_path) and not _is_same_appdata_bundle(
-            event.image_path,
-            event.target_path,
+        tgt_low = event.target_path.replace("/", "\\").lower()
+        if (
+            _SUSPICIOUS_DLL_PATH_RE.search(event.target_path)
+            and "\\programdata\\microsoft\\windows defender\\" not in tgt_low
+            and not _is_same_appdata_bundle(
+                event.image_path,
+                event.target_path,
+            )
         ):
             hits.append(
                 CandidateHit(
@@ -450,6 +689,53 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 )
         return hits
 
+    if src == "zeek_dce_rpc":
+        ep = str(event.extra.get("endpoint", "")).lower()
+        op = str(event.extra.get("operation", "")).lower()
+        if "drsuapi" in ep or "drsgetncchanges" in op:
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="CRED_DCSYNC_REPLICATION",
+                    score=0.93,
+                    tactics=("TA0006",),
+                    reason=f"Zeek DCE-RPC DCSync operation: {ep}/{op}",
+                )
+            )
+        return hits
+
+    if src in {"zeek_smb_files", "zeek_smb_mapping"}:
+        tgt_low = event.target_path.lower()
+        if any(sh in tgt_low for sh in ("\\admin$", "\\c$")) and any(
+            tgt_low.endswith(ext) for ext in (".exe", ".dll", ".ps1", ".bat", ".vbs", ".msi")
+        ):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="LATERAL_SMB_ADMIN_SHARE",
+                    score=0.88,
+                    tactics=("TA0008",),
+                    reason=f"Executable/script transferred over administrative SMB share: {event.target_path[:120]}",
+                )
+            )
+        return hits
+
+    if src == "zeek_dns" or et == "Sysmon:22":
+        if event.domain and _is_suspicious_dns_tunnel(event.domain):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="C2_DNS_TUNNEL_SUSPICIOUS",
+                    score=0.80,
+                    tactics=("TA0011",),
+                    reason=f"High-entropy long subdomain DNS query: {event.domain[:100]}",
+                )
+            )
+        return hits
+
     if src == "syslog" and event.action.lower() == "sshd":
         if event.extra.get("auth_outcome") == "accepted" and ip_class(event.src_ip) == "ext":
             hits.append(
@@ -472,7 +758,16 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         img_low = event.image_path.lower()
         if any(
             w in pimg_low
-            for w in ("\\w3wp.exe", "\\httpd.exe", "\\nginx.exe", "\\tomcat", "/httpd", "/nginx", "/apache2")
+            for w in (
+                "\\w3wp.exe",
+                "\\httpd.exe",
+                "\\nginx.exe",
+                "\\tomcat",
+                "/httpd",
+                "/nginx",
+                "/apache2",
+                "php-fpm",
+            )
         ) and any(
             sh in img_low
             for sh in ("cmd.exe", "powershell.exe", "pwsh.exe", "/sh", "/bash", "/dash", "whoami", "net.exe")
@@ -485,6 +780,19 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     score=0.93,
                     tactics=("TA0002", "TA0001"),
                     reason=f"Web server spawned shell/command process: {event.image_path}",
+                )
+            )
+        if any(op in pimg_low for op in _OFFICE_PARENTS) and any(
+            img_low.endswith(ch) or f"\\{ch}" in img_low for ch in _SCRIPT_CHILDREN
+        ):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="EXEC_OFFICE_MACRO_CHILD",
+                    score=0.91,
+                    tactics=("TA0002", "TA0001"),
+                    reason=f"Office application spawned scripting/shell child: {event.image_path}",
                 )
             )
         if _SUSPICIOUS_LINUX_EXEC_PATH_RE.match(event.image_path):
@@ -502,6 +810,34 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
     cmd_text = event.command_line or event.summary
     if not cmd_text:
         return hits
+
+    if et == "WinPS:4104":
+        script_text = str(event.extra.get("ScriptBlockText") or cmd_text)
+        if any(pat.search(script_text) for pat in _PS4104_PATTERNS):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="EXEC_PS4104_MALICIOUS_SCRIPT",
+                    score=0.93,
+                    tactics=("TA0002", "TA0005"),
+                    reason=f"Suspicious PowerShell 4104 script block: {script_text[:100]}",
+                )
+            )
+
+    if (_CURL_UPLOAD_RE.search(cmd_text) and _has_external_url_or_ip(cmd_text)) or (
+        _SCP_UPLOAD_RE.search(cmd_text) and _has_external_ip(cmd_text)
+    ) or _RCLONE_EXFIL_RE.search(cmd_text):
+        hits.append(
+            CandidateHit(
+                physical_id=event.physical_id,
+                detector="universal_rules",
+                rule_id="EXFIL_CMD_UPLOAD",
+                score=0.89,
+                tactics=("TA0010",),
+                reason=f"Command-line file upload/exfiltration: {cmd_text[:110]}",
+            )
+        )
 
     if "powershell" in cmd_text.lower():
         m = _PS_ENCODED_RE.search(cmd_text)

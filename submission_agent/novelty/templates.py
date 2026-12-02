@@ -93,6 +93,15 @@ _COMMON_PORTS = frozenset(
 )
 
 
+_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
 def ip_class(ip: str) -> str:
     text = (ip or "").strip()
     if not text or text == "-":
@@ -105,7 +114,7 @@ def ip_class(ip: str) -> str:
         return "other"
     if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
         return "local"
-    if addr.is_private:
+    if any(addr in net for net in _PRIVATE_NETWORKS):
         return "int"
     return "ext"
 

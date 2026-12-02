@@ -1,5 +1,3 @@
-"""Global cost (CNY) and wall-clock time budget guard across all scenarios."""
-
 from __future__ import annotations
 
 import threading
@@ -15,21 +13,21 @@ class UsageSummary:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     spent_cny: float = 0.0
+    reserved_cny: float = 0.0
     per_model_calls: dict[str, int] = field(default_factory=dict)
 
 
 class BudgetTracker:
-    """Thread-safe tracker enforcing hard CNY spend and runtime caps."""
-
     def __init__(
         self,
         *,
         max_budget_cny: float = 3.0,
         total_time_limit_seconds: float = 3300.0,
-        safety_margin_ratio: float = 0.95,
+        safety_margin_ratio: float = 0.92,
     ) -> None:
         self.max_budget_cny = max(0.0, float(max_budget_cny))
-        self.effective_budget_cny = self.max_budget_cny * safety_margin_ratio
+        self.safety_margin_ratio = max(0.5, min(1.0, float(safety_margin_ratio)))
+        self.effective_budget_cny = self.max_budget_cny * self.safety_margin_ratio
         self.total_time_limit_seconds = max(1.0, float(total_time_limit_seconds))
         self._start_monotonic = time.monotonic()
         self._lock = threading.Lock()
@@ -49,45 +47,56 @@ class BudgetTracker:
             return self._usage.spent_cny
 
     @property
+    def reserved_cny(self) -> float:
+        with self._lock:
+            return self._usage.reserved_cny
+
+    @property
     def remaining_cny(self) -> float:
         with self._lock:
-            return max(0.0, self.effective_budget_cny - self._usage.spent_cny)
+            committed = self._usage.spent_cny + self._usage.reserved_cny
+            return max(0.0, self.effective_budget_cny - committed)
 
     def can_spend(self, estimated_cny: float, *, min_remaining_seconds: float = 15.0) -> bool:
         if self.remaining_seconds < min_remaining_seconds:
             return False
+        est = max(0.0, float(estimated_cny))
         with self._lock:
-            return (self._usage.spent_cny + max(0.0, estimated_cny)) <= self.effective_budget_cny
+            return (self._usage.spent_cny + self._usage.reserved_cny + est) <= self.effective_budget_cny
 
-    def allocate_scenario_budget(
+    def reserve(
         self,
-        remaining_scenarios: int,
+        estimated_cny: float,
         *,
-        default_per_scenario_cny: float = 0.14,
-    ) -> float:
-        rem = max(1, remaining_scenarios)
-        rem_cny = self.remaining_cny
-        fair_share = rem_cny / rem
-        return max(0.0, min(rem_cny, default_per_scenario_cny * 1.45, fair_share * 1.25))
+        min_remaining_seconds: float = 15.0,
+    ) -> float | None:
+        if self.remaining_seconds < min_remaining_seconds:
+            return None
+        est = max(0.0, float(estimated_cny))
+        with self._lock:
+            if (self._usage.spent_cny + self._usage.reserved_cny + est) > self.effective_budget_cny:
+                return None
+            self._usage.reserved_cny += est
+            return est
 
-    def allocate_scenario_time_seconds(
-        self,
-        remaining_scenarios: int,
-        *,
-        max_per_scenario_seconds: float = 240.0,
-    ) -> float:
-        rem = max(1, remaining_scenarios)
-        fair_share = (self.remaining_seconds / rem) * 1.35
-        return max(15.0, min(max_per_scenario_seconds, fair_share, self.remaining_seconds))
+    def release(self, reserved_cny: float) -> None:
+        rel = max(0.0, float(reserved_cny))
+        if rel <= 0.0:
+            return
+        with self._lock:
+            self._usage.reserved_cny = max(0.0, self._usage.reserved_cny - rel)
 
-    def record_usage(
+    def settle(
         self,
+        reserved_cny: float,
         model_name: str,
         prompt_tokens: int,
         completion_tokens: int,
     ) -> float:
         cost = estimate_cost_cny(model_name, prompt_tokens, completion_tokens)
+        rel = max(0.0, float(reserved_cny))
         with self._lock:
+            self._usage.reserved_cny = max(0.0, self._usage.reserved_cny - rel)
             self._usage.calls += 1
             self._usage.prompt_tokens += max(0, prompt_tokens)
             self._usage.completion_tokens += max(0, completion_tokens)
@@ -97,6 +106,63 @@ class BudgetTracker:
             )
         return cost
 
+    def allocate_scenario_budget(
+        self,
+        remaining_scenarios: int,
+        *,
+        default_per_scenario_cny: float = 1.0,
+        tail_reserve_per_scenario: float = 0.12,
+        max_per_scenario_cny: float = 1.35,
+    ) -> float:
+        rem = max(1, int(remaining_scenarios))
+        rem_cny = self.remaining_cny
+        if rem_cny <= 0.0:
+            return 0.0
+        fair_share = rem_cny / rem
+        tail_reserve = tail_reserve_per_scenario * max(0, rem - 1)
+        pool_cap = max(fair_share, rem_cny - tail_reserve)
+        cap_from_default = max(0.0, float(default_per_scenario_cny)) * 1.65
+        return max(0.0, min(rem_cny, pool_cap, fair_share * 1.65, max_per_scenario_cny, cap_from_default))
+
+    def allocate_scenario_time_seconds(
+        self,
+        remaining_scenarios: int,
+        *,
+        scenario_workers: int = 1,
+        max_per_scenario_seconds: float = 380.0,
+    ) -> float:
+        rem = max(1, int(remaining_scenarios))
+        workers = max(1, int(scenario_workers))
+        fair_share = (self.remaining_seconds * workers / rem) * 1.45
+        return max(15.0, min(max_per_scenario_seconds, fair_share, self.remaining_seconds))
+
+    def execution_tier(
+        self,
+        remaining_scenarios: int,
+        *,
+        scenario_workers: int = 1,
+    ) -> int:
+        rem = max(1, int(remaining_scenarios))
+        workers = max(1, int(scenario_workers))
+        rem_s = self.remaining_seconds
+        avg_cny = self.remaining_cny / rem
+        eff_time = (rem_s * workers) / rem
+        if rem_s < 20.0 or avg_cny < 0.03 or eff_time < 25.0:
+            return 4
+        if avg_cny < 0.10 or eff_time < 65.0:
+            return 3
+        if avg_cny < 0.25 or eff_time < 140.0:
+            return 2
+        return 1
+
+    def record_usage(
+        self,
+        model_name: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+    ) -> float:
+        return self.settle(0.0, model_name, prompt_tokens, completion_tokens)
+
     def snapshot(self) -> dict[str, object]:
         with self._lock:
             return {
@@ -104,7 +170,9 @@ class BudgetTracker:
                 "prompt_tokens": self._usage.prompt_tokens,
                 "completion_tokens": self._usage.completion_tokens,
                 "spent_cny": round(self._usage.spent_cny, 6),
+                "reserved_cny": round(self._usage.reserved_cny, 6),
                 "max_budget_cny": self.max_budget_cny,
+                "effective_budget_cny": round(self.effective_budget_cny, 4),
                 "elapsed_seconds": round(self.elapsed_seconds, 2),
                 "remaining_seconds": round(self.remaining_seconds, 2),
                 "per_model_calls": dict(self._usage.per_model_calls),

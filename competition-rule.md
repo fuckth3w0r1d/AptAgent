@@ -335,8 +335,7 @@ models = value if isinstance(value, list) else [value]
 
 | `模型名称`          | `关闭思考`                            | `reasoning_effort取值`                 |
 | ------------------- | ------------------------------------- | -------------------------------------- |
-| deepseek-v4.1-flash | 可以，传 none                         | none、low、medium、high、max           |
-| `deepseek-v4-pro`   | 不可以，传 `none` 返回200，但仍会思考 | `none`、`low`、`medium`、`high`、`max` |
+| deepseek-v4.1-flash | 可以，传 none                         | none、low、medium、high、ma            |
 | `glm-5.3-flash`     | 不可以，传 `none` 返回 400            | `low`、`medium`、`high`、`max`         |
 | `glm-5.3`           | 不可以，传 `none` 返回 400            | `low`、`medium`、`high`、`max`         |
 | `hy4`               | 可以，传 `none`                       | `none`、`low`、`medium`、`high`、`max` |
@@ -376,13 +375,13 @@ models = value if isinstance(value, list) else [value]
 
 费用按实际 token 用量计算，输入和输出 token 分别按对应单价（元/百万 token）计费，两部分相加。例如 `hy4`：输入 247,228 token、输出 3,391 token，费用约为 1.544 元。
 
-每个智能体运行一次（一个容器从启动到结束）的模型费用限额为 **3元**。请注意控制上下文长度、输出长度、调用次数和思考强度，确保总费用不超过限额。
+每个智能体运行一次（一个容器从启动到结束）的模型费用限额为 A榜：**3元**；B榜：**21元**。请注意控制上下文长度、输出长度、调用次数和思考强度，确保总费用不超过限额。
 
 ------
 
 ## 附录 A 附件与参考资料
 
-- `参赛者初始Docker.zip`：初始工程，包含 `README.md`、本地评分脚本与字段说明。
-- `train.zip`：A 榜 3 个训练场景，包含日志、`Label_Index.json` 和 `Label.json`。
-- 数据说明、输入与输出格式、评分规则及 Docker 提交和运行等具体要求，以及常见错误与排查步骤，请参阅 `参赛者初始Docker``/README.md` 及其引用的相关文档。
+- `train/`：A 榜 3 个训练场景，包含日志、`Label_Index.json` 和 `Label.json`。
+
+  
 

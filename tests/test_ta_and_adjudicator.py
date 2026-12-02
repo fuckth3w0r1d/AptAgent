@@ -185,9 +185,9 @@ class TestTAAndAdjudicator(unittest.TestCase):
         from submission_agent.graph import EntityCluster, ScenarioEntityGraph
         from submission_agent.llm.client import OpenAICompatClient
         from submission_agent.pipeline.base import ScenarioRunContext
+        from submission_agent.pipeline.id_selection import cap_physical_ids
         from submission_agent.pipeline.novelty_cluster import (
             NoveltyClusterAnalyzer,
-            _cap_physical_ids,
             _resolve_clusters,
         )
 
@@ -222,7 +222,7 @@ class TestTAAndAdjudicator(unittest.TestCase):
 
         self.assertEqual([c.cluster_id for c in _resolve_clusters(graph, ["C1", "[c02]"])], ["C001", "C002"])
 
-        capped = _cap_physical_ids(
+        capped = cap_physical_ids(
             graph=graph,
             clusters=graph.clusters[:3],
             excluded_pids=set(),

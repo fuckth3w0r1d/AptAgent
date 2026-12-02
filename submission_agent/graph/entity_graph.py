@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from submission_agent.detectors.universal_rules import (
     BG_SUPPRESSIBLE_RULES,
@@ -107,15 +109,104 @@ _NON_INTERACTIVE_CMD_TOKENS = (
     " -w hidden",
 )
 _WEB_SERVER_BASENAMES = frozenset({"w3wp.exe", "httpd", "httpd.exe", "nginx", "nginx.exe", "apache2", "tomcat", "java"})
+_WEB_SERVER_PREFIXES = ("php-fpm", "httpd", "nginx", "apache", "tomcat", "uwsgi", "gunicorn")
 _SYSTEM_LOGON_IDS = frozenset({"", "0x3e7", "0x3e4", "0x3e5", "0x0"})
 _LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _GENERIC_CACHE_EXTS = frozenset({".tmp", ".log", ".dat", ".ldb", ".sqlite", ".journal", ".wal", ".cache", ".lock"})
+_ALWAYS_RETAIN_SYSLOG_PROGS = frozenset(
+    {
+        "sshd",
+        "login",
+        "systemd-logind",
+        "sudo",
+        "su",
+        "usermod",
+        "useradd",
+        "passwd",
+        "chpasswd",
+        "groupadd",
+        "visudo",
+        "ufw",
+        "iptables",
+        "firewalld",
+        "rsyslogd",
+        "rsyslog",
+        "auditd",
+        "polkitd",
+    }
+)
+_CONDITIONAL_SYSLOG_PROGS = frozenset({"systemd", "cron", "crond", "anacron", "nginx", "apache2", "httpd", "dockerd", "kernel"})
+_SYSLOG_SIGNAL_TOKENS = (
+    "session opened",
+    "new session",
+    "accepted ",
+    "failed ",
+    "command=",
+    "stopped ",
+    "disabled",
+    "stopping ",
+    "started ",
+    "reloaded",
+    "authentication failure",
+    "promiscuous",
+    "denied",
+    "sudo",
+    "root",
+    "sshd",
+    "ufw",
+    "iptables",
+    "rsyslog",
+    "auditd",
+)
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_LOW_RULE_MODALITIES = frozenset(
+    {
+        "zeek_conn",
+        "zeek_dns",
+        "zeek_http",
+        "zeek_ssl",
+        "zeek_files",
+        "zeek_x509",
+        "zeek_smtp",
+        "zeek_smb_files",
+        "zeek_smb_mapping",
+        "zeek_dce_rpc",
+        "web_access",
+        "bash_history",
+        "syslog",
+    }
+)
+_LOW_RULE_EVENT_TYPES = frozenset(
+    {
+        "WinSec:4769",
+        "WinSec:4698",
+        "WinSec:1102",
+        "WinSec:4662",
+        "WinSec:4697",
+        "WinSys:7045",
+        "WinPS:4104",
+        "Sysmon:19",
+        "Sysmon:20",
+        "Sysmon:21",
+    }
+)
+
+
+def _is_web_server_basename(base: str) -> bool:
+    if not base:
+        return False
+    return base in _WEB_SERVER_BASENAMES or base.startswith(_WEB_SERVER_PREFIXES)
 
 
 def _is_interactive_shell_node(node: ProcessNode) -> bool:
     base = _basename(node.image)
     if base in _INTERACTIVE_SHELL_BASENAMES:
-        return True
+        if any(h.score >= 0.85 for h in node.rule_hits):
+            return False
+        if _is_web_server_basename(_basename(node.parent_image)):
+            return False
+        cmd_pad = f" {node.command_line.lower()} "
+        return " -c " not in cmd_pad
     if base not in _WIN_INTERACTIVE_SHELL_BASENAMES:
         return False
     if _basename(node.parent_image) not in _WIN_TERMINAL_PARENTS:
@@ -265,7 +356,132 @@ class ScenarioEntityGraph:
         self.bash_by_host_user: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.web_by_host: dict[str, list[str]] = defaultdict(list)
         self.ext_ip_total_hits: dict[str, int] = defaultdict(int)
+        self.source_counts: Counter[str] = Counter()
+        self.sensor_hosts: set[str] = set()
+        self.endpoint_hosts: set[str] = set()
         self.clusters: list[EntityCluster] = []
+        self.cluster_by_id: dict[str, EntityCluster] = {}
+        self.cross_cluster_links: list[dict[str, Any]] = []
+
+    def is_sensor_host(self, host: str) -> bool:
+        if not host:
+            return False
+        low = host.strip().lower()
+        return low in self.sensor_hosts or low.startswith("sensor-")
+
+    def host_cohesion_filter(
+        self,
+        pids: list[str],
+        *,
+        strong_score: float = 0.85,
+        window_before_s: float = 1800.0,
+        window_after_s: float = 60.0,
+        max_routine_pair_records: int = 8,
+    ) -> tuple[list[str], set[str]]:
+        host_events: dict[str, list[NormalizedEvent]] = defaultdict(list)
+        for pid in pids:
+            ev = self.events.get(pid)
+            if ev is not None and ev.host and not self.is_sensor_host(ev.host):
+                host_events[ev.host].append(ev)
+        if len(host_events) < 2:
+            return list(pids), set()
+
+        strength = {
+            h: max(
+                (hit.score for ev in evs for hit in self.rule_hits_by_id.get(ev.physical_id, ())),
+                default=0.0,
+            )
+            for h, evs in host_events.items()
+        }
+        linked = {h for h, s in strength.items() if s >= strong_score}
+        if not linked:
+            return list(pids), set()
+
+        def _rare_ext(ip: str) -> bool:
+            return bool(ip) and ip_class(ip) == "ext" and self.ext_ip_total_hits.get(ip, 0) <= 20
+
+        ext_by_host = {
+            h: {ip for ev in evs for ip in (ev.src_ip, ev.dst_ip) if _rare_ext(ip)}
+            for h, evs in host_events.items()
+        }
+        windows: dict[str, tuple[float, float]] = {}
+        for h, evs in host_events.items():
+            ts = [ev.timestamp for ev in evs if ev.timestamp is not None]
+            if ts:
+                windows[h] = (min(ts) - window_before_s, max(ts) + window_after_s)
+
+        link_pairs: set[tuple[str, str]] = set()
+        for lk in self.cross_cluster_links:
+            a = self.cluster_by_id.get(str(lk.get("src", "")))
+            b = self.cluster_by_id.get(str(lk.get("dst", "")))
+            if a is None or b is None:
+                continue
+            for ha in a.hosts:
+                for hb in b.hosts:
+                    if ha != hb:
+                        link_pairs.add((ha, hb))
+                        link_pairs.add((hb, ha))
+
+        candidates = set(host_events)
+
+        def _lateral_pair(ev: NormalizedEvent) -> tuple[str, str] | None:
+            src_h = self.ip_to_host.get(ev.src_ip, "") if ev.src_ip else ""
+            if ev.dst_ip and ev.dst_port in _LATERAL_PORTS:
+                dst_h = self.ip_to_host.get(ev.dst_ip, "")
+            elif ev.src_ip and "login" in ev.event_type.lower() and not self.is_sensor_host(ev.host):
+                dst_h = ev.host
+            else:
+                return None
+            if not src_h or not dst_h or src_h == dst_h or src_h not in candidates or dst_h not in candidates:
+                return None
+            return src_h, dst_h
+
+        for pid in pids:
+            ev = self.events.get(pid)
+            pair = _lateral_pair(ev) if ev is not None else None
+            if pair:
+                link_pairs.add(pair)
+                link_pairs.add((pair[1], pair[0]))
+
+        pair_records: dict[tuple[str, str], list[float]] = defaultdict(list)
+        for ev in self.events.values():
+            pair = _lateral_pair(ev)
+            if pair and ev.timestamp is not None:
+                pair_records[(min(pair), max(pair))].append(ev.timestamp)
+        for (ha, hb), stamps in pair_records.items():
+            if len(stamps) > max_routine_pair_records:
+                continue
+            for ts in stamps:
+                if any(windows.get(h) and windows[h][0] <= ts <= windows[h][1] for h in (ha, hb)):
+                    link_pairs.add((ha, hb))
+                    link_pairs.add((hb, ha))
+                    break
+
+        changed = True
+        while changed:
+            changed = False
+            for h in candidates - linked:
+                if any((a, h) in link_pairs or (ext_by_host[a] & ext_by_host[h]) for a in linked):
+                    linked.add(h)
+                    changed = True
+
+        pruned_hosts = candidates - linked
+        if not pruned_hosts:
+            return list(pids), set()
+        kept: list[str] = []
+        for pid in pids:
+            ev = self.events.get(pid)
+            if ev is None or not ev.host:
+                kept.append(pid)
+                continue
+            if self.is_sensor_host(ev.host):
+                touched = {self.ip_to_host.get(ip, "") for ip in (ev.src_ip, ev.dst_ip) if ip}
+                if touched & pruned_hosts and not touched & linked:
+                    continue
+                kept.append(pid)
+            elif ev.host in linked:
+                kept.append(pid)
+        return kept, pruned_hosts
 
     @classmethod
     def build(
@@ -291,9 +507,17 @@ class ScenarioEntityGraph:
         retained_winsec: list[NormalizedEvent] = []
         retained_ecar_ops: list[NormalizedEvent] = []
         retained_ecar_terms: list[NormalizedEvent] = []
+        zeek_hosts: set[str] = set()
+        endpoint_hosts: set[str] = set()
 
         for ev in iter_normalized_events(index_path, data_dir):
             graph.total_events += 1
+            graph.source_counts[ev.source_type] += 1
+            if ev.host:
+                if ev.source_type.startswith("zeek_"):
+                    zeek_hosts.add(ev.host.lower())
+                else:
+                    endpoint_hosts.add(ev.host.lower())
             if deadline is not None and (graph.total_events & 8191) == 0 and time.monotonic() >= deadline:
                 break
             tpl = build_template_key(ev)
@@ -302,6 +526,12 @@ class ScenarioEntityGraph:
                 computed_local_counts[tpl_hash] += 1
 
             is_strong_bg = bool(tpl_hash and baseline.is_strong_background(scenario_name, tpl_hash))
+
+            if ev.source_type == "zeek_dhcp":
+                dhcp_ip = str(ev.extra.get("assigned_addr") or ev.src_ip or "").strip()
+                dhcp_host = str(ev.extra.get("host_name") or "").strip().lower().split(".", 1)[0]
+                if dhcp_ip and dhcp_host and ip_class(dhcp_ip) == "int":
+                    ip_votes[dhcp_ip][dhcp_host] += 2
 
             if ev.event_type == "WinSec:4769":
                 enc = str(ev.extra.get("TicketEncryptionType", "")).lower()
@@ -340,7 +570,15 @@ class ScenarioEntityGraph:
             if ev.source_type == "ecar" and ev.event_type == "eCAR:FLOW:CONNECT":
                 direction = str(ev.extra.get("direction", "")).upper()
                 if ev.src_ip and ip_class(ev.src_ip) == "int" and direction != "INBOUND":
-                    ip_votes[ev.src_ip][ev.host] += 1
+                    ip_votes[ev.src_ip][ev.host] += 3
+            elif ev.source_type == "sysmon" and ev.action == "3":
+                initiated = str(ev.extra.get("Initiated", "")).strip().lower()
+                if ev.src_ip and ip_class(ev.src_ip) == "int" and initiated != "false":
+                    ip_votes[ev.src_ip][ev.host] += 2
+            elif ev.source_type == "win_security" and ev.action == "4624":
+                ws = str(ev.extra.get("WorkstationName", "")).strip().lower().split(".", 1)[0]
+                if ws and ws != "-" and ev.src_ip and ip_class(ev.src_ip) == "int":
+                    ip_votes[ev.src_ip][ws] += 1
 
             is_hit = bool(rule_hits or ev.physical_id in graph.novelty_scores)
             if not is_hit and ev.event_type in _DROP_BACKGROUND_EVENT_TYPES:
@@ -348,9 +586,12 @@ class ScenarioEntityGraph:
             if not is_hit and ev.source_type == "syslog":
                 prog = ev.action.lower()
                 low_sum = ev.summary.lower()
-                if prog not in {"sshd", "login", "systemd-logind", "sudo", "su", "cron", "usermod", "useradd"} and not (
-                    "session opened" in low_sum or "new session" in low_sum or "accepted " in low_sum
-                ):
+                keep_syslog = (
+                    prog in _ALWAYS_RETAIN_SYSLOG_PROGS
+                    or (prog in _CONDITIONAL_SYSLOG_PROGS and any(tok in low_sum for tok in _SYSLOG_SIGNAL_TOKENS))
+                    or any(tok in low_sum for tok in ("session opened", "new session", "accepted ", "command="))
+                )
+                if not keep_syslog:
                     continue
 
             graph.events[ev.physical_id] = ev
@@ -412,6 +653,9 @@ class ScenarioEntityGraph:
                 )
                 if nscore > 0.0:
                     graph.novelty_scores[pid] = nscore
+
+        graph.endpoint_hosts = endpoint_hosts
+        graph.sensor_hosts = zeek_hosts - endpoint_hosts
 
         for ip, host_counts in ip_votes.items():
             best_host = max(host_counts.items(), key=lambda item: item[1])[0]
@@ -1063,7 +1307,7 @@ class ScenarioEntityGraph:
 
         for pkey in list(seed_proc_keys):
             node = self.procs[pkey]
-            if _basename(node.parent_image) in _WEB_SERVER_BASENAMES and node.create_ts is not None:
+            if _is_web_server_basename(_basename(node.parent_image)) and node.create_ts is not None:
                 for wpid in self.web_by_host.get(node.host, ()):
                     if wpid not in self.novelty_scores and wpid not in self.rule_hits_by_id:
                         continue
@@ -1084,43 +1328,100 @@ class ScenarioEntityGraph:
                                     node.zeek_uids.add(zuid)
 
         lateral_login_ids_by_proc: dict[str, list[str]] = defaultdict(list)
+        known_endpoint_hosts = sorted((h for h in self.endpoint_hosts if len(h) >= 4), key=len, reverse=True)
         for pkey in list(seed_proc_keys):
             if pkey in weak_read_procs:
                 continue
             node = self.procs[pkey]
+            src_ips = set(self.host_to_ips.get(node.host, set()))
+            has_lateral_rule = any(
+                h.rule_id in {"LATERAL_REMOTE_EXEC", "LATERAL_WINRM_SESSION", "LATERAL_SMB_ADMIN_SHARE"}
+                for h in node.rule_hits
+            )
+            lateral_attempts: list[tuple[str, float, set[str]]] = []
             for fev in node.flow_events:
                 if ip_class(fev.dst_ip) != "int" or fev.dst_port not in _LATERAL_PORTS:
                     continue
-                target_host = self.ip_to_host.get(fev.dst_ip)
-                if not target_host or target_host == node.host:
-                    continue
-                src_ips = self.host_to_ips.get(node.host, set())
-                if fev.src_ip:
-                    src_ips = src_ips | {fev.src_ip}
-                ft = fev.timestamp or 0.0
+                attempt_src_ips = src_ips | ({fev.src_ip} if fev.src_ip else set())
+                ft = fev.timestamp if fev.timestamp is not None else (node.create_ts or 0.0)
+                target_host = self.ip_to_host.get(fev.dst_ip, "")
+                if not target_host:
+                    cmd_low = node.command_line.lower()
+                    for eh in known_endpoint_hosts:
+                        if eh != node.host and eh in cmd_low:
+                            target_host = eh
+                            break
+                if not target_host and attempt_src_ips:
+                    for (cand_host, cand_sip), lpids in self.logins_by_host_src_ip.items():
+                        if cand_host == node.host or cand_sip not in attempt_src_ips:
+                            continue
+                        if any(
+                            self.events[lpid].timestamp is not None
+                            and -5.0 <= (self.events[lpid].timestamp - ft) <= 30.0
+                            for lpid in lpids
+                        ):
+                            target_host = cand_host
+                            break
+                if target_host and target_host != node.host:
+                    lateral_attempts.append((target_host, ft, attempt_src_ips))
+            if not lateral_attempts and has_lateral_rule and node.command_line:
+                cmd_low = node.command_line.lower()
+                ft = node.create_ts or 0.0
+                for eh in known_endpoint_hosts:
+                    if eh != node.host and eh in cmd_low:
+                        lateral_attempts.append((eh, ft, src_ips))
+                        break
+
+            for target_host, ft, attempt_src_ips in lateral_attempts:
                 matched_logon_ids: set[str] = set()
+                matched_login_users: set[str] = set()
                 matched_logins: list[str] = []
-                for sip in src_ips:
+                for sip in attempt_src_ips:
                     for lpid in self.logins_by_host_src_ip.get((target_host, sip), ()):
                         lev = self.events[lpid]
-                        if lev.timestamp is not None and -5.0 <= (lev.timestamp - ft) <= 25.0:
+                        if lev.timestamp is not None and -5.0 <= (lev.timestamp - ft) <= 45.0:
                             matched_logins.append(lpid)
                             if lev.logon_id and lev.logon_id not in _SYSTEM_LOGON_IDS:
                                 matched_logon_ids.add(lev.logon_id)
-                if matched_logins:
-                    target_procs: list[str] = []
-                    for tkey in list(seed_proc_keys):
-                        tnode = self.procs[tkey]
-                        if tnode.host != target_host:
-                            continue
-                        if tnode.logon_id and tnode.logon_id in matched_logon_ids or tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= 60.0:
-                            target_procs.append(tkey)
-                    if target_procs:
-                        for lpid in matched_logins:
+                            lsu = _short_user(lev.user)
+                            if lsu:
+                                matched_login_users.add(lsu)
+                target_procs: list[str] = []
+                for tkey in list(seed_proc_keys):
+                    tnode = self.procs[tkey]
+                    if tnode.host != target_host:
+                        continue
+                    t_high = tnode.has_novel_image or any(h.score >= 0.85 for h in tnode.rule_hits)
+                    win = 90.0 if t_high else 60.0
+                    in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
+                    t_su = _short_user(tnode.user)
+                    user_compatible = (
+                        not matched_login_users
+                        or not t_su
+                        or t_su in matched_login_users
+                        or t_su in {"system", "root", "administrator"}
+                    )
+                    if (
+                        (tnode.logon_id and tnode.logon_id in matched_logon_ids)
+                        or (matched_logins and in_win and user_compatible)
+                        or (
+                            not matched_logins
+                            and has_lateral_rule
+                            and t_high
+                            and tnode.create_ts is not None
+                            and -2.0 <= (tnode.create_ts - ft) <= 45.0
+                            and _basename(tnode.parent_image) in {"wsmprovhost.exe", "wmiprvse.exe", "sshd", "services.exe"}
+                        )
+                    ):
+                        target_procs.append(tkey)
+                if matched_logins and (target_procs or has_lateral_rule):
+                    for lpid in matched_logins:
+                        if lpid not in lateral_login_ids_by_proc[pkey]:
                             lateral_login_ids_by_proc[pkey].append(lpid)
-                            claimed_event_ids.add(lpid)
-                        for tkey in target_procs:
-                            dsu.union(f"P:{pkey}", f"P:{tkey}")
+                        claimed_event_ids.add(lpid)
+                if target_procs:
+                    for tkey in target_procs:
+                        dsu.union(f"P:{pkey}", f"P:{tkey}")
 
         ext_ep_flows: dict[tuple[str, str], list[tuple[float | None, str]]] = defaultdict(list)
         ext_ip_flows: dict[str, list[tuple[float | None, str]]] = defaultdict(list)
@@ -1237,6 +1538,92 @@ class ScenarioEntityGraph:
                 for pkey, _ in sorted(web_matches.items(), key=lambda item: (item[1], item[0]))[:2]:
                     dsu.union(snode, f"P:{pkey}")
 
+        rare_ip_nodes: dict[str, list[tuple[float, str]]] = defaultdict(list)
+        rare_ip_high_rule: set[str] = set()
+        rare_ip_web_victims: dict[str, list[tuple[str, float]]] = defaultdict(list)
+
+        def _register_ext_ip_tag(ip: str, ts: float | None, tag: str, has_high: bool) -> None:
+            if not ip or ip_class(ip) != "ext":
+                return
+            if self.ext_ip_total_hits.get(ip, 0) > 15:
+                return
+            rare_ip_nodes[ip].append((ts if ts is not None else 0.0, tag))
+            if has_high:
+                rare_ip_high_rule.add(ip)
+
+        for tag in list(dsu.parent):
+            if tag.startswith("P:"):
+                pkey = tag[2:]
+                if pkey in weak_read_procs or pkey not in self.procs:
+                    continue
+                node = self.procs[pkey]
+                if _basename(node.image) in _CONTAINER_BASENAMES and not any(h.score >= 0.85 for h in node.rule_hits):
+                    continue
+                p_high = any(h.score >= 0.85 for h in node.rule_hits)
+                for fev in node.flow_events:
+                    _register_ext_ip_tag(fev.dst_ip, fev.timestamp or node.create_ts, tag, p_high)
+                for aux_id in node.aux_ids:
+                    aev = self.events.get(aux_id)
+                    if aev is not None:
+                        a_high = p_high or any(h.score >= 0.85 for h in self.rule_hits_by_id.get(aux_id, ()))
+                        for cand_ip in (aev.src_ip, aev.dst_ip):
+                            _register_ext_ip_tag(cand_ip, aev.timestamp or node.create_ts, tag, a_high)
+                for zuid in node.zeek_uids:
+                    for zpid in self._expand_zeek_uid(zuid):
+                        zev = self.events.get(zpid)
+                        if zev is not None:
+                            z_high = p_high or any(h.score >= 0.85 for h in self.rule_hits_by_id.get(zpid, ()))
+                            for cand_ip in (zev.src_ip, zev.dst_ip):
+                                _register_ext_ip_tag(cand_ip, zev.timestamp or node.create_ts, tag, z_high)
+                if node.command_line and p_high:
+                    for m in _IPV4_RE.finditer(node.command_line):
+                        _register_ext_ip_tag(m.group(0), node.create_ts, tag, True)
+            elif tag.startswith("Z:"):
+                zuid = tag[2:]
+                for zpid in self._expand_zeek_uid(zuid):
+                    zev = self.events.get(zpid)
+                    if zev is None:
+                        continue
+                    z_high = any(h.score >= 0.85 for h in self.rule_hits_by_id.get(zpid, ()))
+                    for cand_ip in (zev.src_ip, zev.dst_ip):
+                        _register_ext_ip_tag(cand_ip, zev.timestamp, tag, z_high)
+                    if z_high and zev.source_type == "zeek_http" and ip_class(zev.src_ip) == "ext":
+                        victim_h = self.ip_to_host.get(zev.dst_ip, "")
+                        if victim_h and zev.timestamp is not None:
+                            rare_ip_web_victims[zev.src_ip].append((victim_h, zev.timestamp))
+            elif tag.startswith("E:"):
+                pid = tag[2:]
+                ev = self.events.get(pid)
+                if ev is None:
+                    continue
+                e_high = any(h.score >= 0.85 for h in self.rule_hits_by_id.get(pid, ()))
+                for cand_ip in (ev.src_ip, ev.dst_ip):
+                    _register_ext_ip_tag(cand_ip, ev.timestamp, tag, e_high)
+                if e_high and ev.source_type == "web_access" and ip_class(ev.src_ip) == "ext" and ev.host and ev.timestamp is not None:
+                    rare_ip_web_victims[ev.src_ip].append((ev.host, ev.timestamp))
+
+        for ip in rare_ip_high_rule:
+            for victim_h, wts in rare_ip_web_victims.get(ip, ()):
+                for pkey in seed_proc_keys:
+                    if pkey in weak_read_procs:
+                        continue
+                    node = self.procs[pkey]
+                    if node.host != victim_h or node.create_ts is None:
+                        continue
+                    if _basename(node.image) in _CONTAINER_BASENAMES:
+                        continue
+                    if not (node.has_novel_image or any(h.score >= 0.78 for h in node.rule_hits)):
+                        continue
+                    if -5.0 <= (node.create_ts - wts) <= 180.0:
+                        rare_ip_nodes[ip].append((node.create_ts, f"P:{pkey}"))
+            entries = sorted(set(rare_ip_nodes.get(ip, ())), key=lambda item: (item[0], item[1]))
+            if 2 <= len(entries) <= 12:
+                prev_ts, prev_tag = entries[0]
+                for cur_ts, cur_tag in entries[1:]:
+                    if abs(cur_ts - prev_ts) <= 300.0:
+                        dsu.union(prev_tag, cur_tag)
+                    prev_ts, prev_tag = cur_ts, cur_tag
+
         components: dict[str, list[str]] = defaultdict(list)
         for tag in dsu.parent:
             components[dsu.find(tag)].append(tag)
@@ -1257,6 +1644,8 @@ class ScenarioEntityGraph:
                 raw_clusters.append(cluster)
 
         self.clusters = self._dedupe_and_rank_clusters(raw_clusters)
+        self.cluster_by_id = {c.cluster_id: c for c in self.clusters}
+        self._build_cross_cluster_links()
 
     def _collect_process_events(self, node: ProcessNode) -> list[str]:
         ids: list[str] = []
@@ -1498,7 +1887,7 @@ class ScenarioEntityGraph:
         evs.sort(key=lambda e: (e.timestamp if e.timestamp is not None else 0.0, e.physical_id))
         ordered_ids = [e.physical_id for e in evs]
         ts_vals = [e.timestamp for e in evs if e.timestamp is not None]
-        hosts = sorted({e.host for e in evs if e.host and e.host != "sensor-net-01"})
+        hosts = sorted({e.host for e in evs if e.host and not self.is_sensor_host(e.host)})
         if not hosts:
             hosts = sorted({e.host for e in evs if e.host})
         modalities = sorted({e.source_type for e in evs})
@@ -1687,14 +2076,192 @@ class ScenarioEntityGraph:
             c.card_summary = c.card_summary.replace(old_prefix, f"[{c.cluster_id}]{rep_note}", 1)
         return merged
 
-    def render_cluster_cards(self, *, max_clusters: int = 80) -> str:
-        lines: list[str] = []
-        for c in self.clusters[:max_clusters]:
-            lines.append(c.card_summary)
+    def _build_cross_cluster_links(self) -> None:
+        self.cross_cluster_links = []
+        if len(self.clusters) < 2:
+            return
+        clusters_by_host: dict[str, list[EntityCluster]] = defaultdict(list)
+        clusters_by_ext_ip: dict[str, list[EntityCluster]] = defaultdict(list)
+        for c in self.clusters[:120]:
+            for h in c.hosts:
+                if not self.is_sensor_host(h):
+                    clusters_by_host[h].append(c)
+            seen_ips: set[str] = set()
+            for pid in c.event_ids[:80]:
+                ev = self.events.get(pid)
+                if ev is None:
+                    continue
+                for ip in (ev.src_ip, ev.dst_ip):
+                    if ip and ip not in seen_ips and ip_class(ip) == "ext" and self.ext_ip_total_hits.get(ip, 0) <= 20:
+                        seen_ips.add(ip)
+                        clusters_by_ext_ip[ip].append(c)
+
+        seen_edges: set[tuple[str, str, str]] = set()
+        for ip, group in clusters_by_ext_ip.items():
+            if 2 <= len(group) <= 6:
+                for i in range(len(group)):
+                    for j in range(i + 1, len(group)):
+                        a, b = group[i].cluster_id, group[j].cluster_id
+                        key = (min(a, b), max(a, b), f"ext_ip:{ip}")
+                        if key not in seen_edges:
+                            seen_edges.add(key)
+                            self.cross_cluster_links.append(
+                                {"src": a, "dst": b, "type": "shared_rare_ext_ip", "indicator": ip}
+                            )
+
+        for c in self.clusters[:80]:
+            for pkey in c.process_keys:
+                node = self.procs.get(pkey)
+                if node is None:
+                    continue
+                for fev in node.flow_events:
+                    if ip_class(fev.dst_ip) != "int" or fev.dst_port not in _LATERAL_PORTS:
+                        continue
+                    target_host = self.ip_to_host.get(fev.dst_ip, "")
+                    if not target_host or target_host == node.host:
+                        continue
+                    ft = fev.timestamp or 0.0
+                    for tc in clusters_by_host.get(target_host, ()):
+                        if tc.cluster_id == c.cluster_id:
+                            continue
+                        if tc.start_ts is not None and -10.0 <= (tc.start_ts - ft) <= 300.0:
+                            key = (c.cluster_id, tc.cluster_id, f"lateral:{fev.dst_port}")
+                            if key not in seen_edges:
+                                seen_edges.add(key)
+                                self.cross_cluster_links.append(
+                                    {
+                                        "src": c.cluster_id,
+                                        "dst": tc.cluster_id,
+                                        "type": "lateral_flow",
+                                        "indicator": f"{node.host}->{target_host}:{fev.dst_port}",
+                                    }
+                                )
+
+    def select_stratified_clusters(self, max_clusters: int = 75) -> list[EntityCluster]:
+        limit = max(1, int(max_clusters))
+        if len(self.clusters) <= limit:
+            return list(self.clusters)
+
+        selected: list[EntityCluster] = []
+        seen: set[str] = set()
+
+        def _take(c: EntityCluster) -> bool:
+            if len(selected) >= limit or c.cluster_id in seen:
+                return False
+            seen.add(c.cluster_id)
+            selected.append(c)
+            return True
+
+        primary_quota = min(35, limit)
+        for c in self.clusters[:primary_quota]:
+            _take(c)
+
+        host_quota = min(16, max(0, limit - len(selected)))
+        if host_quota > 0:
+            by_host: dict[str, list[EntityCluster]] = defaultdict(list)
+            for c in self.clusters:
+                for h in c.hosts:
+                    if h and not self.is_sensor_host(h):
+                        by_host[h].append(c)
+            added_host = 0
+            for pass_idx in (0, 1):
+                if added_host >= host_quota or len(selected) >= limit:
+                    break
+                for h in sorted(by_host):
+                    if added_host >= host_quota or len(selected) >= limit:
+                        break
+                    cands = [c for c in by_host[h] if c.cluster_id not in seen]
+                    if cands and (pass_idx == 0 or len(by_host) <= 8) and _take(cands[0]):
+                        added_host += 1
+
+        entity_quota = min(12, max(0, limit - len(selected)))
+        if entity_quota > 0:
+            added_ent = 0
+            for c in self.clusters:
+                if added_ent >= entity_quota or len(selected) >= limit:
+                    break
+                if c.cluster_id in seen:
+                    continue
+                if (c.has_novel_image or len(c.hosts) >= 2 or len(c.modalities) >= 2) and _take(c):
+                    added_ent += 1
+
+        low_rule_quota = min(12, max(0, limit - len(selected)))
+        if low_rule_quota > 0:
+            low_rule_cands: list[EntityCluster] = []
+            for c in self.clusters:
+                if c.cluster_id in seen:
+                    continue
+                has_mod = any(m in _LOW_RULE_MODALITIES for m in c.modalities)
+                has_et = any(
+                    self.events[pid].event_type in _LOW_RULE_EVENT_TYPES
+                    for pid in c.event_ids[:16]
+                    if pid in self.events
+                )
+                if has_mod or has_et:
+                    low_rule_cands.append(c)
+            low_rule_cands.sort(key=lambda c: (-c.max_novelty, -c.score, c.cluster_id))
+            added_low = 0
+            for c in low_rule_cands:
+                if added_low >= low_rule_quota or len(selected) >= limit:
+                    break
+                if _take(c):
+                    added_low += 1
+
+        for c in self.clusters:
+            if len(selected) >= limit:
+                break
+            _take(c)
+
+        return selected
+
+    def render_scenario_overview(self) -> str:
+        endpoint_list = sorted(
+            h for h in (self.endpoint_hosts | set(self.host_to_ips.keys())) if h and not self.is_sensor_host(h)
+        )
+        host_entries: list[str] = []
+        for h in endpoint_list[:20]:
+            ips = sorted(self.host_to_ips.get(h, ()))
+            host_entries.append(f"{h}({','.join(ips[:2])})" if ips else h)
+        src_parts = [f"{k}:{v}" for k, v in self.source_counts.most_common(12)]
+        rare_ext = sorted(
+            ((ip, cnt) for ip, cnt in self.ext_ip_total_hits.items() if cnt <= 20),
+            key=lambda item: (item[1], item[0]),
+        )[:12]
+        rule_counts: Counter[str] = Counter()
+        for hits in self.rule_hits_by_id.values():
+            for h in hits:
+                rule_counts[h.rule_id] += 1
+        top_rules = [f"{r}:{cnt}" for r, cnt in rule_counts.most_common(12)]
+        lines = [
+            f"Scenario: {self.scenario_name}",
+            f"Total raw events scanned: {self.total_events} | Retained in memory: {len(self.events)} | Candidate clusters: {len(self.clusters)}",
+            f"Endpoint hosts ({len(endpoint_list)}): {', '.join(host_entries) or '-'}",
+            f"Telemetry sources: {', '.join(src_parts) or '-'}",
+            f"Top behavioral rule hits: {', '.join(top_rules) or 'none'}",
+            f"Rare external IPs (<=20 hits): {', '.join(f'{ip}({cnt})' for ip, cnt in rare_ext) or 'none'}",
+        ]
+        if self.cross_cluster_links:
+            link_strs = [
+                f"{lk['src']}<->{lk['dst']}({lk['type']}:{lk['indicator']})"
+                for lk in self.cross_cluster_links[:10]
+            ]
+            lines.append(f"Cross-cluster hints: {'; '.join(link_strs)}")
         return "\n".join(lines)
+
+    def render_cluster_cards(
+        self,
+        *,
+        max_clusters: int = 75,
+        clusters: list[EntityCluster] | None = None,
+    ) -> str:
+        chosen = clusters if clusters is not None else self.select_stratified_clusters(max_clusters=max_clusters)
+        return "\n".join(c.card_summary for c in chosen)
 
     def get_cluster(self, cluster_id: str) -> EntityCluster | None:
         target = cluster_id.strip().upper()
+        found = self.cluster_by_id.get(target)
+        if found is not None:
+            return found
         for c in self.clusters:
             if c.cluster_id == target:
                 return c

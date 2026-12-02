@@ -64,8 +64,12 @@ class PipelineConfig:
     analyzer: str = "novelty_cluster"
     enable_llm: bool = True
     max_budget_cny: float = 3.0
-    per_scenario_budget_cny: float = 0.14
+    per_scenario_budget_cny: float = 1.0
+    auto_scale_budget: bool = True
+    budget_explicit: bool = False
+    budget_safety_margin: float = 0.92
     total_time_limit_seconds: float = 3300.0
+    scenario_workers: int = 3
     detectors: dict[str, Any] = field(default_factory=dict)
     correlator: dict[str, Any] = field(default_factory=dict)
     harness: dict[str, Any] = field(default_factory=dict)
@@ -121,24 +125,40 @@ class PipelineConfig:
                 "yes",
                 "on",
             }
+        budget_explicit = False
         if env.get("AGENT_BUDGET_CNY", "").strip():
             merged["max_budget_cny"] = float(env["AGENT_BUDGET_CNY"])
+            budget_explicit = True
         if env.get("AGENT_TIME_LIMIT_SECONDS", "").strip():
             merged["total_time_limit_seconds"] = float(env["AGENT_TIME_LIMIT_SECONDS"])
+        if env.get("AGENT_SCENARIO_WORKERS", "").strip():
+            merged["scenario_workers"] = max(1, int(env["AGENT_SCENARIO_WORKERS"]))
 
         return cls(
             profile_name=str(merged.get("profile_name", selected_profile or "default")),
             analyzer=str(merged.get("analyzer", "novelty_cluster")),
             enable_llm=bool(merged.get("enable_llm", True)),
             max_budget_cny=float(merged.get("max_budget_cny", 3.0)),
-            per_scenario_budget_cny=float(merged.get("per_scenario_budget_cny", 0.14)),
+            per_scenario_budget_cny=float(merged.get("per_scenario_budget_cny", 1.0)),
+            auto_scale_budget=bool(merged.get("auto_scale_budget", True)),
+            budget_explicit=budget_explicit,
+            budget_safety_margin=float(merged.get("budget_safety_margin", 0.92)),
             total_time_limit_seconds=float(merged.get("total_time_limit_seconds", 3300.0)),
+            scenario_workers=max(1, int(merged.get("scenario_workers", 3))),
             detectors=dict(merged.get("detectors", {})),
             correlator=dict(merged.get("correlator", {})),
             harness=dict(merged.get("harness", {})),
             llm=dict(merged.get("llm", {})),
             output=dict(merged.get("output", {})),
         )
+
+    def effective_max_budget_cny(self, num_scenarios: int) -> float:
+        if not self.enable_llm or self.max_budget_cny <= 0.0:
+            return max(0.0, self.max_budget_cny)
+        if self.budget_explicit or not self.auto_scale_budget:
+            return self.max_budget_cny
+        scaled = min(21.0, max(3.0, 1.0 * max(1, num_scenarios)))
+        return max(self.max_budget_cny, scaled) if num_scenarios > 3 else scaled
 
     def resolve_llm_role(self, role: str) -> LLMRoleConfig:
         llm_cfg = self.llm

@@ -1,5 +1,3 @@
-"""Strict prediction sanitization and validation matching ``score_predictions_v2.py``."""
-
 from __future__ import annotations
 
 import re
@@ -17,14 +15,6 @@ def sanitize_prediction(
     valid_ids: Collection[str] | None = None,
     ta_evidence_limit: int = DEFAULT_TA_EVIDENCE_LIMIT,
 ) -> dict[str, Any]:
-    """Normalize prediction before writing ``predict.json``.
-
-    - Drops unknown/blank IDs (when ``valid_ids`` is provided).
-    - Deduplicates ``physical_id_set`` preserving order.
-    - Deduplicates each TA's candidate list and keeps at most ``ta_evidence_limit``
-      top-ranked unique IDs so duplicates never waste one of the 3 scoring slots.
-    - Removes TAs with zero valid candidates and guarantees exact two top-level keys.
-    """
     raw_tactics = prediction.get("ta_physical_ids", {})
     raw_physical = prediction.get("physical_id_set", [])
 
@@ -72,7 +62,6 @@ def validate_prediction(
     *,
     valid_ids: Collection[str] | None = None,
 ) -> None:
-    """Validate prediction against the official scorer v2 schema contract."""
     if not isinstance(prediction, dict):
         raise ValueError("predict.json 必须是 JSON 对象")
     if set(prediction) != ALLOWED_TOP_LEVEL_KEYS:

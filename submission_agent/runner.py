@@ -3,8 +3,10 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
+import threading
 import traceback
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,8 @@ from submission_agent.config import PipelineConfig, RuntimeEnv
 from submission_agent.llm import BudgetTracker, OpenAICompatClient
 from submission_agent.novelty import CrossScenarioBaseline
 from submission_agent.parsers import iter_raw_records_grouped, load_valid_id_set
-from submission_agent.pipeline import AnalyzerRegistry, NoveltyClusterAnalyzer, ScenarioRunContext
+from submission_agent.pipeline import AnalyzerRegistry, ScenarioRunContext
+from submission_agent.pipeline.novelty_cluster import NoveltyClusterAnalyzer
 from submission_agent.utils.logging_utils import get_logger
 from submission_agent.validation import sanitize_prediction, validate_prediction
 
@@ -83,7 +86,9 @@ def _fallback_deterministic(
         enable_llm=False,
         max_budget_cny=0.0,
         per_scenario_budget_cny=0.0,
+        auto_scale_budget=False,
         total_time_limit_seconds=config.total_time_limit_seconds,
+        scenario_workers=1,
         detectors=dict(config.detectors),
         correlator=dict(config.correlator),
         harness=dict(config.harness),
@@ -140,9 +145,12 @@ def run_scenarios(
         return 1, {}
 
     answer_root.mkdir(parents=True, exist_ok=True)
+    total = len(scenarios)
+    effective_max_budget = cfg.effective_max_budget_cny(total)
     budget = BudgetTracker(
-        max_budget_cny=cfg.max_budget_cny,
+        max_budget_cny=effective_max_budget,
         total_time_limit_seconds=cfg.total_time_limit_seconds,
+        safety_margin_ratio=cfg.budget_safety_margin,
     )
     llm_client: OpenAICompatClient | None = None
     if cfg.enable_llm and env.llm_configured:
@@ -150,13 +158,18 @@ def run_scenarios(
             base_url=env.openai_base_url,
             api_key=env.openai_api_key,
             budget=budget,
-            timeout_seconds=float(cfg.llm.get("timeout_seconds", 90.0)),
-            max_retries=int(cfg.llm.get("max_retries", 1)),
+            timeout_seconds=float(cfg.llm.get("timeout_seconds", 120.0)),
+            high_effort_timeout_seconds=float(cfg.llm.get("high_effort_timeout_seconds", 210.0)),
+            max_retries=int(cfg.llm.get("max_retries", 2)),
+            max_inflight_requests=int(cfg.llm.get("max_inflight_requests", 4)),
         )
         logger.info(
-            "LLM enabled: models=%s max_budget=%.2f CNY",
+            "LLM enabled: models=%s max_budget=%.2f CNY (effective=%.2f) scenarios=%d workers=%d",
             env.openai_models,
-            cfg.max_budget_cny,
+            effective_max_budget,
+            budget.effective_budget_cny,
+            total,
+            min(cfg.scenario_workers, total),
         )
     else:
         logger.info(
@@ -183,26 +196,35 @@ def run_scenarios(
 
     analyzer = AnalyzerRegistry.create(cfg.analyzer)
     ta_limit = int(cfg.output.get("ta_evidence_limit", 3))
+    scenario_workers = min(max(1, int(cfg.scenario_workers)), total)
+
+    state_lock = threading.Lock()
+    remaining_counter = total
     failures = 0
     run_meta: dict[str, dict[str, Any]] = {}
-    total = len(scenarios)
 
-    for idx, (name, index_path, data_dir) in enumerate(scenarios):
+    def _run_one(idx: int, name: str, index_path: Path, data_dir: Path) -> tuple[str, bool, dict[str, Any]]:
+        nonlocal remaining_counter
         target_dir = answer_root / name
-        remaining = total - idx
+        with state_lock:
+            remaining = max(1, remaining_counter)
         scenario_budget = budget.allocate_scenario_budget(
             remaining,
             default_per_scenario_cny=cfg.per_scenario_budget_cny,
         )
-        scenario_time_limit = budget.allocate_scenario_time_seconds(remaining)
+        scenario_time_limit = budget.allocate_scenario_time_seconds(
+            remaining,
+            scenario_workers=scenario_workers,
+        )
         try:
             logger.info(
-                "[%d/%d] scenario=%s budget=%.4f CNY time_slice=%.0fs",
+                "[%d/%d] scenario=%s budget=%.4f CNY time_slice=%.0fs tier=%d",
                 idx + 1,
                 total,
                 name,
                 scenario_budget,
                 scenario_time_limit,
+                budget.execution_tier(remaining, scenario_workers=scenario_workers),
             )
             ctx = ScenarioRunContext(
                 scenario_name=name,
@@ -227,13 +249,13 @@ def run_scenarios(
             )
             validate_prediction(cleaned, valid_ids=valid_ids)
             write_prediction_atomic(target_dir / "predict.json", cleaned)
-            run_meta[name] = {
+            meta = {
                 **result.metadata,
                 "submitted_ta": len(cleaned["ta_physical_ids"]),
                 "submitted_ids": len(cleaned["physical_id_set"]),
             }
+            return name, False, meta
         except Exception:
-            failures += 1
             logger.error("场景 %s 运行失败，尝试确定性回退:\n%s", name, traceback.format_exc())
             fallback_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
             if budget.remaining_seconds >= max(20.0, 4.0 * remaining):
@@ -250,10 +272,31 @@ def run_scenarios(
                     )
             with contextlib.suppress(Exception):
                 write_prediction_atomic(target_dir / "predict.json", fallback_pred)
-            run_meta[name] = {
+            return name, True, {
                 "error": True,
                 "fallback_ids": len(fallback_pred.get("physical_id_set", [])),
             }
+        finally:
+            with state_lock:
+                remaining_counter = max(0, remaining_counter - 1)
+
+    if scenario_workers > 1 and total > 1:
+        with ThreadPoolExecutor(max_workers=scenario_workers) as pool:
+            futures = [
+                pool.submit(_run_one, idx, name, index_path, data_dir)
+                for idx, (name, index_path, data_dir) in enumerate(scenarios)
+            ]
+            for fut in as_completed(futures):
+                name, failed, meta = fut.result()
+                if failed:
+                    failures += 1
+                run_meta[name] = meta
+    else:
+        for idx, (name, index_path, data_dir) in enumerate(scenarios):
+            s_name, failed, meta = _run_one(idx, name, index_path, data_dir)
+            if failed:
+                failures += 1
+            run_meta[s_name] = meta
 
     mark_done(answer_root)
     logger.info("Finished all scenarios. Budget snapshot: %s", budget.snapshot())

@@ -3,13 +3,17 @@
   "analyzer": "novelty_cluster",
   "enable_llm": true,
   "max_budget_cny": 3.0,
-  "per_scenario_budget_cny": 0.14,
+  "per_scenario_budget_cny": 1.0,
+  "auto_scale_budget": true,
+  "budget_safety_margin": 0.92,
   "total_time_limit_seconds": 3300,
+  "scenario_workers": 3,
   "detectors": {
     "use_a_board_prior": true
   },
   "harness": {
-    "max_clusters_in_prompt": 50,
+    "enable_agent_harness": true,
+    "max_clusters_in_prompt": 75,
     "max_events_in_adjudicator": 120
   },
   "llm": {
@@ -17,10 +21,18 @@
     "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
     "reasoning_effort": "low",
     "timeout_seconds": 120,
+    "high_effort_timeout_seconds": 210,
     "max_retries": 2,
+    "max_inflight_requests": 4,
     "max_tokens": 3072,
     "temperature": 0.0,
     "roles": {
+      "investigator": {
+        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "reasoning_effort": "low",
+        "max_tokens": 3072
+      },
       "triage": {
         "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
         "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
@@ -32,6 +44,24 @@
         "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
         "max_tokens": 4608
+      },
+      "verifier": {
+        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "reasoning_effort": "low",
+        "max_tokens": 3072
+      },
+      "arbiter": {
+        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "reasoning_effort": "high",
+        "max_tokens": 4096
+      },
+      "ta_specialist": {
+        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "reasoning_effort": "low",
+        "max_tokens": 3584
       }
     }
   },
@@ -39,6 +69,7 @@
     "ta_evidence_limit": 3,
     "min_high_prior_ta_confidence": 0.60,
     "min_general_ta_confidence": 0.72,
-    "max_physical_ids": 180
+    "min_unanchored_ta_confidence": 0.78,
+    "max_physical_ids": 260
   }
 }

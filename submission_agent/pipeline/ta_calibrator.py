@@ -72,44 +72,99 @@ def build_semantic_ta_pool(
         if (
             (src in {"web_access", "zeek_http"} and ip_class(ev.src_ip) == "ext")
             or (src == "zeek_smtp" and ip_class(ev.src_ip) == "ext")
-            or (src == "syslog" and ev.action.lower() == "sshd" and ev.extra.get("auth_outcome") == "accepted" and ip_class(ev.src_ip) == "ext")
+            or (
+                src == "syslog"
+                and ev.action.lower() == "sshd"
+                and ev.extra.get("auth_outcome") == "accepted"
+                and ip_class(ev.src_ip) == "ext"
+            )
         ):
             _add("TA0001", pid)
 
         if (
-            et == "WinSec:4698"
+            et in {"WinSec:4698", "WinSys:7045", "WinSec:4697", "Sysmon:19", "Sysmon:20", "Sysmon:21"}
             or (
                 (et.startswith("eCAR:REGISTRY:") or et in {"Sysmon:12", "Sysmon:13", "Sysmon:14"})
                 and any(tok in tgt_low for tok in ("\\currentversion\\run", "\\services\\", "image file execution"))
             )
-            or any(tok in cmd_low for tok in ("schtasks", "crontab", "authorized_keys", "systemctl enable", "ld.so.preload"))
+            or any(
+                tok in cmd_low
+                for tok in (
+                    "schtasks",
+                    "crontab",
+                    "authorized_keys",
+                    "systemctl enable",
+                    "ld.so.preload",
+                    "/etc/systemd/system/",
+                    "/etc/cron",
+                )
+            )
         ):
             _add("TA0003", pid)
 
         if (
             (src == "syslog" and ev.action.lower() in {"sudo", "su"})
             or "sudo " in cmd_low
+            or "chmod +s" in cmd_low
+            or "chmod u+s" in cmd_low
+            or "/etc/sudoers" in cmd_low
+            or et in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}
         ):
             _add("TA0004", pid)
 
         if (
-            et in {"eCAR:MODULE:LOAD", "Sysmon:7", "Sysmon:8", "eCAR:THREAD:REMOTE_CREATE", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:DELETE", "Sysmon:11"}
-            or any(tok in cmd_low for tok in ("-enc", "frombase64string", "history -c", "shred"))
+            et
+            in {
+                "eCAR:MODULE:LOAD",
+                "Sysmon:7",
+                "Sysmon:8",
+                "eCAR:THREAD:REMOTE_CREATE",
+                "eCAR:FILE:CREATE",
+                "eCAR:FILE:WRITE",
+                "eCAR:FILE:DELETE",
+                "Sysmon:11",
+                "WinPS:4104",
+            }
+            or any(tok in cmd_low for tok in ("-enc", "frombase64string", "history -c", "shred", "amsi"))
         ):
             _add("TA0005", pid)
 
         if (
-            et == "WinSec:4769"
+            et in {"WinSec:4769", "WinSec:4662"}
+            or src == "zeek_dce_rpc"
             or (et in {"Sysmon:10", "eCAR:PROCESS:OPEN"} and tgt_low.endswith("lsass.exe"))
-            or any(tok in cmd_low for tok in ("lsass", "ntds", "/etc/shadow", "mimikatz", "sekurlsa", "reg save hklm"))
+            or any(
+                tok in cmd_low
+                for tok in ("lsass", "ntds", "/etc/shadow", "mimikatz", "sekurlsa", "reg save hklm", "id_rsa", ".aws/credentials")
+            )
         ):
             _add("TA0006", pid)
 
+        if any(
+            tok in cmd_low
+            for tok in ("whoami", "nltest", "dsquery", "sharphound", "bloodhound", "adfind", "seatbelt", "winpeas", "linpeas", "net group")
+        ):
+            _add("TA0007", pid)
+
         if (
             ((et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}) and ip_class(ev.dst_ip) == "int" and ev.dst_port in _LATERAL_PORTS)
-            or ((et in {"WinSec:4624", "eCAR:USER_SESSION:LOGIN"} or (src == "syslog" and ev.action.lower() == "sshd")) and ip_class(ev.src_ip) == "int")
+            or (
+                (et in {"WinSec:4624", "eCAR:USER_SESSION:LOGIN"} or (src == "syslog" and ev.action.lower() == "sshd"))
+                and ip_class(ev.src_ip) == "int"
+            )
+            or src in {"zeek_smb_files", "zeek_smb_mapping"}
+            or any(tok in cmd_low for tok in ("invoke-command", "enter-pssession", "psexec", "wmiexec", "winrs"))
         ):
             _add("TA0008", pid)
+
+        if any(tok in cmd_low for tok in ("tar ", "zip ", "7z ", "compress-archive")):
+            _add("TA0009", pid)
+
+        if (
+            (src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and int(ev.extra.get("orig_bytes") or 0) >= 5_000_000)
+            or any(tok in cmd_low for tok in (" -t ", "--upload-file", "--data-binary", "rclone ", "scp "))
+        ):
+            _add("TA0010", pid)
 
         if (
             ((et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or src.startswith("zeek_")) and ip_class(ev.dst_ip) == "ext")
@@ -119,7 +174,18 @@ def build_semantic_ta_pool(
 
         if (
             et == "WinSec:1102"
-            or any(tok in cmd_low for tok in ("wevtutil cl", "wevtutil clear-log", "systemctl stop", "systemctl disable", "iptables -f", "ufw disable", "set-mppreference"))
+            or any(
+                tok in cmd_low
+                for tok in (
+                    "wevtutil cl",
+                    "wevtutil clear-log",
+                    "systemctl stop",
+                    "systemctl disable",
+                    "iptables -f",
+                    "ufw disable",
+                    "set-mppreference",
+                )
+            )
         ):
             _add("TA0112", pid)
 
@@ -189,6 +255,7 @@ def calibrate_llm_tactics(
     ta_evidence_limit: int = 3,
     min_high_prior_conf: float = 0.60,
     min_general_conf: float = 0.72,
+    min_unanchored_conf: float = 0.78,
 ) -> dict[str, list[str]]:
     confirmed_set = set(confirmed_ids)
     if not confirmed_set:
@@ -253,7 +320,13 @@ def calibrate_llm_tactics(
     out: dict[str, list[str]] = {}
     for ta, conf, llm_cands in parsed_entries:
         has_rule_support = ta in rule_tactics
-        threshold = min_high_prior_conf if (ta in HIGH_PRIOR_TACTICS or has_rule_support) else min_general_conf
+        has_sem_support = bool(semantic_pool.get(ta))
+        if ta in HIGH_PRIOR_TACTICS or has_rule_support:
+            threshold = min_high_prior_conf
+        elif has_sem_support:
+            threshold = min_general_conf
+        else:
+            threshold = max(min_general_conf, min_unanchored_conf)
         if conf < threshold:
             continue
         merged_cands = list(llm_cands)
@@ -351,7 +424,7 @@ def build_deterministic_tactics(
                 out[ta] = picked
         elif ta in {"TA0001", "TA0003", "TA0112"}:
             has_strong = any(
-                events_by_id[pid].event_type in {"WinSec:4698", "WinSec:1102"}
+                events_by_id[pid].event_type in {"WinSec:4698", "WinSys:7045", "WinSec:4697", "WinSec:1102"}
                 or (
                     events_by_id[pid].source_type == "syslog"
                     and events_by_id[pid].action.lower() == "sshd"
