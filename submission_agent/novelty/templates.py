@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
+from collections.abc import Iterable
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from submission_agent.schema import NormalizedEvent
@@ -11,7 +13,7 @@ _GUID_RE = re.compile(r"\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _USERS_SEG_RE = re.compile(r"(?<=/users/)([^/]+)(?=/)")
 _LNX_HOME_RE = re.compile(r"(?<=/home/)([^/]+)(?=/)")
-_UNC_HOST_RE = re.compile(r"^//([^/]+)/")
+_UNC_HOST_RE = re.compile(r"(?<![a-z0-9:/])//([a-z0-9_.-]+)/")
 _SPN_HOST_RE = re.compile(r"^([a-z0-9_.-]+)/([a-z0-9_.-]+)(?::\d+)?$")
 _LOCAL_DOMAIN_RE = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home\.arpa)\b")
 _HEX_PREFIX_RE = re.compile(r"\b0x[0-9a-f]{2,}\b")
@@ -81,12 +83,9 @@ _PROTECTED_PATH_TOKENS = frozenset(
     }
 )
 
-_SKIP_NOVELTY_EVENT_TYPES = frozenset(
+DROP_BACKGROUND_EVENT_TYPES = frozenset(
     {
-        "eCAR:PROCESS:TERMINATE",
         "eCAR:USER_SESSION:LOGOUT",
-        "Sysmon:5",
-        "WinSec:4689",
         "WinSec:4634",
         "WinSec:4647",
         "WinSec:4672",
@@ -97,6 +96,14 @@ _SKIP_NOVELTY_EVENT_TYPES = frozenset(
         "WinSec:5156",
         "zeek:dhcp",
         "zeek:ocsp",
+    }
+)
+
+_SKIP_NOVELTY_EVENT_TYPES = DROP_BACKGROUND_EVENT_TYPES | frozenset(
+    {
+        "eCAR:PROCESS:TERMINATE",
+        "Sysmon:5",
+        "WinSec:4689",
     }
 )
 
@@ -160,7 +167,7 @@ def _replace_ipv4(match: re.Match[str]) -> str:
     return match.group(0)
 
 
-def _short_user(user: str) -> str:
+def short_user(user: str) -> str:
     low = (user or "").strip().lower()
     if "\\" in low:
         low = low.rsplit("\\", 1)[-1]
@@ -169,20 +176,52 @@ def _short_user(user: str) -> str:
     return low
 
 
+def compile_host_pattern(hosts: Iterable[str]) -> re.Pattern[str] | None:
+    uniq: set[str] = set()
+    for raw in hosts:
+        h = (raw or "").strip().lower()
+        if not h:
+            continue
+        if "." in h and not h.replace(".", "").isdigit():
+            h = h.split(".", 1)[0]
+        if len(h) >= 4 and h != "localhost" and h not in _PROTECTED_PATH_TOKENS:
+            uniq.add(h)
+    if not uniq:
+        return None
+    ordered = sorted(uniq, key=len, reverse=True)
+    return re.compile(rf"(?<![a-z0-9_-])(?:{'|'.join(re.escape(h) for h in ordered)})(?![a-z0-9_-])")
+
+
+def discover_scenario_host_pattern(data_dir: Path) -> re.Pattern[str] | None:
+    if not data_dir.is_dir():
+        return None
+    try:
+        names = [entry.name for entry in data_dir.iterdir() if entry.is_dir()]
+    except OSError:
+        return None
+    return compile_host_pattern(names)
+
+
 def normalize_text(
     text: str,
     *,
     host: str = "",
     user: str = "",
     max_len: int = 220,
+    host_pattern: re.Pattern[str] | None = None,
 ) -> str:
     if not text:
         return ""
     s = text.strip().lower().replace("\\", "/")
+    s = _UNC_HOST_RE.sub("//<h>/", s)
+    s = _LOCAL_DOMAIN_RE.sub("<h>", s)
+    if host_pattern is not None:
+        s = host_pattern.sub("<h>", s)
     if host and len(host) >= 3:
         h_low = host.lower()
-        s = re.sub(rf"(?<![a-z0-9_-]){re.escape(h_low)}(?![a-z0-9_-])", "<h>", s)
-    su = _short_user(user)
+        if host_pattern is None or not host_pattern.fullmatch(h_low):
+            s = re.sub(rf"(?<![a-z0-9_-]){re.escape(h_low)}(?![a-z0-9_-])", "<h>", s)
+    su = short_user(user)
     if (
         su
         and len(su) >= 3
@@ -198,8 +237,6 @@ def normalize_text(
 
     s = _USERS_SEG_RE.sub(_win_u, s)
     s = _LNX_HOME_RE.sub("<u>", s)
-    s = _UNC_HOST_RE.sub("//<h>/", s)
-    s = _LOCAL_DOMAIN_RE.sub("<h>", s)
     s = _PROFILE_DIR_RE.sub("/<prof>.default", s)
     s = _CACHE_DAT_RE.sub("<cache>.dat", s)
     s = _GUID_RE.sub("<guid>", s)
@@ -212,12 +249,22 @@ def normalize_text(
     return s[:max_len]
 
 
-def build_image_key(event: NormalizedEvent) -> str | None:
+def build_image_key(
+    event: NormalizedEvent,
+    *,
+    host_pattern: re.Pattern[str] | None = None,
+) -> str | None:
     if event.event_type not in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688"}:
         return None
     if not event.image_path:
         return None
-    norm_img = normalize_text(event.image_path, host=event.host, user=event.user, max_len=140)
+    norm_img = normalize_text(
+        event.image_path,
+        host=event.host,
+        user=event.user,
+        max_len=140,
+        host_pattern=host_pattern,
+    )
     if not norm_img:
         return None
     return f"img|{norm_img}"
@@ -257,7 +304,13 @@ def _norm_domain(domain: str) -> str:
     return d
 
 
-def _norm_url_path(raw_url: str, *, host: str = "", user: str = "") -> str:
+def _norm_url_path(
+    raw_url: str,
+    *,
+    host: str = "",
+    user: str = "",
+    host_pattern: re.Pattern[str] | None = None,
+) -> str:
     if not raw_url:
         return ""
     parsed = urlsplit(
@@ -267,7 +320,7 @@ def _norm_url_path(raw_url: str, *, host: str = "", user: str = "") -> str:
     )
     path = parsed.path or "/"
     q_flag = "?q" if parsed.query else ""
-    norm_p = normalize_text(path, host=host, user=user, max_len=140)
+    norm_p = normalize_text(path, host=host, user=user, max_len=140, host_pattern=host_pattern)
     norm_p = _LONG_URL_SEG_RE.sub("/<b64_seg>", norm_p)
     return f"{norm_p[:120]}{q_flag}"
 
@@ -281,7 +334,11 @@ def _norm_ua(ua: str) -> str:
     return normalize_text(low, max_len=60)
 
 
-def build_template_key(event: NormalizedEvent) -> str | None:
+def build_template_key(
+    event: NormalizedEvent,
+    *,
+    host_pattern: re.Pattern[str] | None = None,
+) -> str | None:
     et = event.event_type
     if et in _SKIP_NOVELTY_EVENT_TYPES:
         return None
@@ -289,13 +346,14 @@ def build_template_key(event: NormalizedEvent) -> str | None:
     src = event.source_type
     h = event.host
     u = event.user
+    hp = host_pattern
+
+    def _nt(val: str, max_len: int, *, use_hp: bool = False) -> str:
+        return normalize_text(val, host=h, user=u, max_len=max_len, host_pattern=hp if use_hp else None)
 
     if src == "ecar":
         if et == "eCAR:PROCESS:CREATE":
-            img = normalize_text(event.image_path, host=h, user=u, max_len=120)
-            pimg = normalize_text(event.parent_image, host=h, user=u, max_len=100)
-            cmd = normalize_text(event.command_line, host=h, user=u, max_len=180)
-            return f"ecar:pc|{img}|{pimg}|{cmd}"
+            return f"ecar:pc|{_nt(event.image_path, 120)}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
         if et == "eCAR:MODULE:LOAD":
             img_low = event.image_path.replace("\\", "/").lower()
             tgt_low = event.target_path.replace("\\", "/").lower()
@@ -304,77 +362,55 @@ def build_template_key(event: NormalizedEvent) -> str | None:
                 or img_low.startswith("c:/program files")
             ):
                 return None
-            img = normalize_text(event.image_path, host=h, user=u, max_len=120)
-            tgt = normalize_text(event.target_path, host=h, user=u, max_len=140)
-            return f"ecar:ml|{img}|{tgt}"
+            return f"ecar:ml|{_nt(event.image_path, 120)}|{_nt(event.target_path, 140)}"
         if et.startswith("eCAR:FILE:"):
-            img = normalize_text(event.image_path, host=h, user=u, max_len=100)
-            tgt = normalize_text(event.target_path, host=h, user=u, max_len=150)
-            return f"ecar:f:{event.action.lower()}|{img}|{tgt}"
+            return f"ecar:f:{event.action.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 150)}"
         if et == "eCAR:FLOW:CONNECT":
-            img = normalize_text(event.image_path, host=h, user=u, max_len=100)
-            cmd = normalize_text(event.command_line, host=h, user=u, max_len=120)
             dcls = ip_class(event.dst_ip)
             dp = _port_bucket(event.dst_port)
-            return f"ecar:fl|{img}|{cmd}|{dcls}:{dp}"
+            return f"ecar:fl|{_nt(event.image_path, 100)}|{_nt(event.command_line, 120, use_hp=True)}|{dcls}:{dp}"
         if et.startswith("eCAR:REGISTRY:"):
-            img = normalize_text(event.image_path, host=h, user=u, max_len=100)
-            tgt = normalize_text(event.target_path, host=h, user=u, max_len=150)
-            return f"ecar:rg:{event.action.lower()}|{img}|{tgt}"
+            return f"ecar:rg:{event.action.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 150)}"
         if et == "eCAR:USER_SESSION:LOGIN":
             scls = ip_class(event.src_ip)
             lt = str(event.extra.get("logon_type", ""))
             out = str(event.extra.get("outcome", "")).lower()
             return f"ecar:login|{scls}|{lt}|{out}"
-        img = normalize_text(event.image_path, host=h, user=u, max_len=100)
-        tgt = normalize_text(event.target_path, host=h, user=u, max_len=120)
         acc = str(event.extra.get("granted_access") or event.extra.get("access_mask") or "").lower()
-        return f"ecar:{et.lower()}|{img}|{tgt}|{acc}"
+        return f"ecar:{et.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 120)}|{acc}"
 
     if src == "sysmon":
         eid = event.action
-        img = normalize_text(event.image_path, host=h, user=u, max_len=120)
+        img = _nt(event.image_path, 120)
         if eid == "1":
-            pimg = normalize_text(event.parent_image, host=h, user=u, max_len=100)
-            cmd = normalize_text(event.command_line, host=h, user=u, max_len=180)
-            return f"sys:1|{img}|{pimg}|{cmd}"
+            return f"sys:1|{img}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
         if eid == "3":
             return f"sys:3|{img}|{ip_class(event.dst_ip)}:{_port_bucket(event.dst_port)}"
         if eid in {"7", "8", "11", "12", "13", "14"}:
-            tgt = normalize_text(event.target_path, host=h, user=u, max_len=150)
-            return f"sys:{eid}|{img}|{tgt}"
+            return f"sys:{eid}|{img}|{_nt(event.target_path, 150)}"
         if eid == "10":
-            tgt = normalize_text(event.target_path, host=h, user=u, max_len=120)
             acc = str(event.extra.get("GrantedAccess", "")).lower()
-            return f"sys:10|{img}|{tgt}|{acc}"
+            return f"sys:10|{img}|{_nt(event.target_path, 120)}|{acc}"
         if eid == "22":
             return f"sys:22|{img}|{_norm_domain(event.domain)}"
-        return f"sys:{eid}|{img}|{normalize_text(event.target_path, host=h, user=u, max_len=120)}"
+        return f"sys:{eid}|{img}|{_nt(event.target_path, 120)}"
 
     if src in {"win_security", "win_xml"}:
         eid = event.action
         if eid == "4688":
-            img = normalize_text(event.image_path, host=h, user=u, max_len=120)
-            pimg = normalize_text(event.parent_image, host=h, user=u, max_len=100)
-            cmd = normalize_text(event.command_line, host=h, user=u, max_len=180)
-            return f"sec:4688|{img}|{pimg}|{cmd}"
+            return f"sec:4688|{_nt(event.image_path, 120)}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
         if eid in {"4624", "4625", "4648"}:
             scls = ip_class(event.src_ip)
             lt = str(event.extra.get("LogonType", ""))
-            img = normalize_text(event.image_path, host=h, user=u, max_len=100)
-            return f"sec:{eid}|{scls}|{lt}|{img}"
+            return f"sec:{eid}|{scls}|{lt}|{_nt(event.image_path, 100)}"
         if eid in {"4768", "4769", "4771"}:
             enc = str(event.extra.get("TicketEncryptionType", "")).lower()
             pre = str(event.extra.get("PreAuthType", "")).lower()
             raw_svc = (event.target_path or str(event.extra.get("ServiceName", ""))).strip().lower()
             m_spn = _SPN_HOST_RE.match(raw_svc)
-            if m_spn:
-                svc = f"{m_spn.group(1)}/<h>"
-            else:
-                svc = normalize_text(raw_svc, host=h, user=u, max_len=100)
+            svc = f"{m_spn.group(1)}/<h>" if m_spn else _nt(raw_svc, 100, use_hp=True)
             return f"sec:{eid}|{enc}|{pre}|{svc}"
-        tgt = normalize_text(event.target_path or event.command_line, host=h, user=u, max_len=160)
-        return f"sec:{eid}|{tgt}"
+        return f"sec:{eid}|{_nt(event.target_path or event.command_line, 160, use_hp=True)}"
 
     if src.startswith("zeek_"):
         stream = src[5:]
@@ -403,7 +439,7 @@ def build_template_key(event: NormalizedEvent) -> str | None:
             if self_signed and cn_is_ip:
                 return "zeek:x509|self_signed_ip"
             tag = "self" if self_signed else "ca"
-            return f"zeek:x509|{tag}|{normalize_text(subj, host=h, user=u, max_len=100)}"
+            return f"zeek:x509|{tag}|{_nt(subj, 100)}"
         if stream == "smtp":
             mf = str(event.extra.get("mailfrom", "")).strip().lower()
             dom = mf.split("@", 1)[-1] if "@" in mf else mf
@@ -413,11 +449,11 @@ def build_template_key(event: NormalizedEvent) -> str | None:
             mime = str(event.extra.get("mime_type", "")).lower()
             scls = ip_class(event.src_ip)
             dcls = ip_class(event.dst_ip)
-            fn = normalize_text(event.target_path, host=h, user=u, max_len=100)
+            fn = _nt(event.target_path, 100)
             if fsrc == "smb" and scls == "int" and dcls == "int":
                 fn = _OFFICE_DOC_TAIL_RE.sub(r"/<doc>.\1", fn)
             return f"zeek:files|{fsrc}|{mime}|{scls}|{dcls}|{fn}"
-        return f"zeek:{stream}|{event.action.lower()}|{ip_class(event.dst_ip)}:{_port_bucket(event.dst_port)}|{normalize_text(event.target_path or event.domain, host=h, user=u, max_len=100)}"
+        return f"zeek:{stream}|{event.action.lower()}|{ip_class(event.dst_ip)}:{_port_bucket(event.dst_port)}|{_nt(event.target_path or event.domain, 100)}"
 
     if src == "web_access":
         ua = _norm_ua(str(event.extra.get("user_agent", "")))
@@ -426,13 +462,12 @@ def build_template_key(event: NormalizedEvent) -> str | None:
 
     if src == "syslog":
         prog = event.action.lower()
-        msg = normalize_text(event.summary, host=h, user=u, max_len=160)
-        return f"syslog|{prog}|{msg}"
+        return f"syslog|{prog}|{_nt(event.summary, 160, use_hp=True)}"
 
     if src == "bash_history":
-        return f"bash|{normalize_text(event.command_line, host=h, user=u, max_len=180)}"
+        return f"bash|{_nt(event.command_line, 180, use_hp=True)}"
 
-    return f"other|{src}|{normalize_text(event.summary, host=h, user=u, max_len=140)}"
+    return f"other|{src}|{_nt(event.summary, 140, use_hp=True)}"
 
 
 def hash_template(template_key: str) -> str:

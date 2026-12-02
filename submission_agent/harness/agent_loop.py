@@ -740,7 +740,11 @@ class HarnessRunner:
                 call_timeout_seconds=70.0,
             )
             if resp is None or data is None:
-                return self._abort_investigation("llm_call_failed", best_attack)
+                return self._abort_investigation(
+                    "json_parse_failed" if resp is not None else "llm_call_failed",
+                    best_attack,
+                    resp.content if resp is not None else "",
+                )
 
             action = str(data.get("action") or "").strip().lower()
             verdict = _normalize_verdict(data.get("verdict"))

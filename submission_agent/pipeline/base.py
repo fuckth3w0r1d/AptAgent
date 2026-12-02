@@ -29,6 +29,8 @@ class ScenarioRunContext:
     prebuilt_store_from_cache: bool = False
     cross_scenario_baseline: Any = None
     remaining_scenarios: int = 1
+    prebuilt_graph: Any = None
+    prebuilt_graph_seconds: float = 0.0
 
 
 class BaseAnalyzer(ABC):

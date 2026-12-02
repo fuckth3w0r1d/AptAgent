@@ -14,10 +14,10 @@ from submission_agent.detectors.universal_rules import evaluate_universal_rules
 from submission_agent.graph import EntityCluster, ScenarioEntityGraph
 from submission_agent.harness import EvidenceBasket, ForensicToolbox, HarnessRunner
 from submission_agent.llm.budget import BudgetTracker
-from submission_agent.llm.client import LLMResponse, OpenAICompatClient
+from submission_agent.llm.client import CallOutcome, LLMResponse, OpenAICompatClient
 from submission_agent.novelty import CrossScenarioBaseline, hash_template, ip_class
 from submission_agent.pipeline.base import ScenarioRunContext
-from submission_agent.pipeline.novelty_cluster import NoveltyClusterAnalyzer, _resolve_clusters
+from submission_agent.pipeline.novelty_cluster import NoveltyClusterAnalyzer
 from submission_agent.runner import run_scenarios
 from submission_agent.schema import CandidateHit, NormalizedEvent
 
@@ -283,7 +283,11 @@ class TestV7HarnessAndSafety(unittest.TestCase):
         graph.clusters = [c1, c2]
         graph.cluster_by_id = {"C001": c1, "C002": c2}
 
-        self.assertEqual(_resolve_clusters(graph, ["C001", "C002"], allowed_ids={"C001"}), [c1])
+        basket = EvidenceBasket(graph)
+        basket.register_visible_clusters(["C001"], is_initial=True)
+        resolved, rejected = basket.resolve_clusters(["C001", "C002"])
+        self.assertEqual(resolved, [c1])
+        self.assertEqual(rejected, ["C002"])
 
         budget = BudgetTracker(max_budget_cny=3.0, total_time_limit_seconds=600.0)
         client = OpenAICompatClient(base_url="http://localhost:9999/v1", api_key="k", budget=budget)
@@ -302,29 +306,35 @@ class TestV7HarnessAndSafety(unittest.TestCase):
         )
 
         analyzer = NoveltyClusterAnalyzer()
-        with mock.patch.object(client, "chat_completion", return_value=None):
-            pred, _, _ = analyzer._run_llm_adjudication(
-                ctx=ctx,
-                graph=graph,
-                max_clusters=75,
-                max_events=120,
-                ta_limit=3,
-                max_physical_ids=260,
-                min_time_for_llm=20.0,
-            )
+        runner = HarnessRunner(
+            ctx=ctx,
+            graph=graph,
+            tier=1,
+            ta_limit=3,
+            max_physical_ids=260,
+            max_clusters=75,
+            max_events=120,
+            min_time_for_llm=20.0,
+            scenario_deadline=time.monotonic() + 120.0,
+        )
+        with mock.patch.object(client, "chat_completion_outcome", return_value=CallOutcome(response=None)):
+            pred, _, _ = runner.run()
         self.assertIsNone(pred)
 
-        empty_resp = LLMResponse("{}", "deepseek-v4.1-flash", "low", 100, 10, 0.001, {})
-        with mock.patch.object(client, "chat_completion", return_value=empty_resp):
-            pred_empty, _, _ = analyzer._run_llm_adjudication(
-                ctx=ctx,
-                graph=graph,
-                max_clusters=75,
-                max_events=120,
-                ta_limit=3,
-                max_physical_ids=260,
-                min_time_for_llm=20.0,
-            )
+        empty_resp = CallOutcome(response=LLMResponse("{}", "deepseek-v4.1-flash", "low", 100, 10, 0.001, {}))
+        runner_empty = HarnessRunner(
+            ctx=ctx,
+            graph=graph,
+            tier=1,
+            ta_limit=3,
+            max_physical_ids=260,
+            max_clusters=75,
+            max_events=120,
+            min_time_for_llm=20.0,
+            scenario_deadline=time.monotonic() + 120.0,
+        )
+        with mock.patch.object(client, "chat_completion_outcome", return_value=empty_resp):
+            pred_empty, _, _ = runner_empty.run()
         self.assertIsNone(pred_empty)
 
         det = analyzer._emit_deterministic(graph=graph, ta_limit=3, max_physical_ids=260)
@@ -463,8 +473,10 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             scenario_time_limit_seconds=360.0,
         )
 
-        def _resp(payload: dict[str, object]) -> LLMResponse:
-            return LLMResponse(json.dumps(payload), "deepseek-v4.1-flash", "low", 500, 100, 0.002, payload)
+        def _resp(payload: dict[str, object]) -> CallOutcome:
+            return CallOutcome(
+                response=LLMResponse(json.dumps(payload), "deepseek-v4.1-flash", "low", 500, 100, 0.002, payload)
+            )
 
         vote_attack = _resp(
             {"verdict": "attack", "confirmed_clusters": ["C001"], "suspect_clusters": ["C004"], "confidence": 0.90}
@@ -506,7 +518,7 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             }
         )
 
-        def _dispatch_ok(**kwargs: object) -> LLMResponse:
+        def _dispatch_ok(**kwargs: object) -> CallOutcome:
             msgs = kwargs.get("messages")
             sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
             if "first-pass incident triage" in sys_txt:
@@ -530,7 +542,7 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             min_time_for_llm=20.0,
             scenario_deadline=time.monotonic() + 360.0,
         )
-        with mock.patch.object(client, "chat_completion", side_effect=_dispatch_ok):
+        with mock.patch.object(client, "chat_completion_outcome", side_effect=_dispatch_ok):
             pred, calls, _ = runner.run()
 
         self.assertIsNotNone(pred)
@@ -542,7 +554,7 @@ class TestV7HarnessAndSafety(unittest.TestCase):
 
         ver_benign = _resp({"action": "verdict", "verdict": "benign", "confirmed_clusters": [], "confidence": 0.92})
 
-        def _dispatch_veto(**kwargs: object) -> LLMResponse:
+        def _dispatch_veto(**kwargs: object) -> CallOutcome:
             msgs = kwargs.get("messages")
             sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
             if "first-pass incident triage" in sys_txt:
@@ -562,7 +574,7 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             min_time_for_llm=20.0,
             scenario_deadline=time.monotonic() + 360.0,
         )
-        with mock.patch.object(client, "chat_completion", side_effect=_dispatch_veto):
+        with mock.patch.object(client, "chat_completion_outcome", side_effect=_dispatch_veto):
             pred2, _, _ = runner2.run()
         self.assertIsNotNone(pred2)
         assert pred2 is not None
@@ -571,12 +583,12 @@ class TestV7HarnessAndSafety(unittest.TestCase):
 
         vote_both = _resp({"verdict": "attack", "confirmed_clusters": ["C001", "C004"], "confidence": 0.9})
 
-        def _dispatch_anytime(**kwargs: object) -> LLMResponse | None:
+        def _dispatch_anytime(**kwargs: object) -> CallOutcome:
             msgs = kwargs.get("messages")
             sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
             if "first-pass incident triage" in sys_txt:
                 return vote_both
-            return None
+            return CallOutcome(response=None)
 
         runner3 = HarnessRunner(
             ctx=ctx,
@@ -589,7 +601,7 @@ class TestV7HarnessAndSafety(unittest.TestCase):
             min_time_for_llm=20.0,
             scenario_deadline=time.monotonic() + 360.0,
         )
-        with mock.patch.object(client, "chat_completion", side_effect=_dispatch_anytime):
+        with mock.patch.object(client, "chat_completion_outcome", side_effect=_dispatch_anytime):
             pred3, _, _ = runner3.run()
         self.assertIsNotNone(pred3)
         assert pred3 is not None
@@ -601,7 +613,7 @@ class TestV7HarnessAndSafety(unittest.TestCase):
                 *args: object,
                 _inv_v: str = inv_verdict,
                 **kwargs: object,
-            ) -> LLMResponse | None:
+            ) -> CallOutcome:
                 del args
                 msgs = kwargs.get("messages")
                 sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
@@ -633,7 +645,7 @@ class TestV7HarnessAndSafety(unittest.TestCase):
                 min_time_for_llm=20.0,
                 scenario_deadline=time.monotonic() + 360.0,
             )
-            with mock.patch.object(client, "chat_completion", side_effect=_dispatch_strong_recheck):
+            with mock.patch.object(client, "chat_completion_outcome", side_effect=_dispatch_strong_recheck):
                 pred4, _, _ = runner4.run()
             assert pred4 is not None
             self.assertEqual(pred4.physical_id_set, expected)

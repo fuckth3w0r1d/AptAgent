@@ -14,6 +14,7 @@ from submission_agent.novelty.templates import ip_class
 
 _LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _CLUSTER_NUM_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
+_ALIAS_NUM_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
 _SHOWN_ALIAS_RE = re.compile(r"(?:\[E(\d+)\]|(?:^|\n)\s*E(\d+)\s*\|)")
 _SHOWN_CLUSTER_RE = re.compile(r"\bC0*(\d+)\b")
 _HIGH_VALUE_TIMELINE_TYPES = frozenset(
@@ -56,8 +57,6 @@ class ToolBatchResult:
     rendered_text: str
     executed_calls: int
     cached_calls: int
-    new_clusters: int
-    new_events: int
 
 
 def _parse_ts(value: float | int | str | None) -> float | None:
@@ -514,6 +513,16 @@ class ForensicToolbox:
             key = str(k).strip().lower()
             if tool_name == "inspect_cluster" and key in {"cluster_id", "id"}:
                 norm_args["cluster_id"] = _normalize_cluster_id(v)
+            elif tool_name == "expand_event_context" and key in {"alias", "event_alias"}:
+                raw_a = str(v or "").strip()
+                m_a = _ALIAS_NUM_RE.fullmatch(raw_a)
+                norm_args["alias"] = f"E{int(m_a.group(1))}" if m_a else raw_a.upper()
+            elif tool_name == "search_indicator" and key in {"indicator", "query"}:
+                norm_args["indicator"] = str(v or "").strip().lower()
+            elif tool_name == "search_host_timeline" and key in {"center_ts", "timestamp"}:
+                norm_args["center_ts"] = str(v or "").strip().lower()
+            elif key == "host" and isinstance(v, str):
+                norm_args["host"] = self._resolve_host_key(v)
             elif isinstance(v, str):
                 norm_args[key] = v.strip().lower()
             else:
@@ -530,15 +539,13 @@ class ForensicToolbox:
         query_cache: dict[str, str] | None = None,
     ) -> ToolBatchResult:
         if not isinstance(calls, list) or not calls:
-            return ToolBatchResult("No valid tool calls provided.", 0, 0, 0, 0)
+            return ToolBatchResult("No valid tool calls provided.", 0, 0)
 
         cache = self.query_cache if query_cache is None else query_cache
         blocks: list[str] = []
         total_chars = 0
         executed = 0
         cached = 0
-        new_clusters = 0
-        new_events = 0
 
         for idx, raw_call in enumerate(calls[:max_calls], start=1):
             if not isinstance(raw_call, dict):
@@ -570,9 +577,9 @@ class ForensicToolbox:
             prev_pids = set(self.basket.pid_to_alias.keys())
 
             try:
-                out_text, add_c, add_e = self._dispatch(tool_name, raw_args)
+                out_text, _, _ = self._dispatch(tool_name, raw_args)
             except Exception as err:
-                out_text, add_c, add_e = f"{tool_name} error: {err}", 0, 0
+                out_text = f"{tool_name} error: {err}"
 
             executed += 1
             if len(out_text) > remaining_budget:
@@ -606,14 +613,10 @@ class ForensicToolbox:
                             self.basket.visible_cluster_ids.discard(cid)
                 for cid in list(self.basket.inspected_cluster_ids - prev_insp_c):
                     self.basket.inspected_cluster_ids.discard(cid)
-                add_c = len(self.basket.discovered_cluster_ids - prev_disc_c)
-                add_e = len(self.basket.discovered_event_ids - prev_disc_e)
                 out_text = shown_prefix + "\n  ... [truncated at batch char limit]"
             else:
                 cache[cache_key] = out_text
 
-            new_clusters += add_c
-            new_events += add_e
             blocks.append(f"[Call {idx}]\n{out_text}")
             total_chars += len(out_text)
 
@@ -621,8 +624,6 @@ class ForensicToolbox:
             rendered_text="\n\n".join(blocks) if blocks else "No valid tool calls executed.",
             executed_calls=executed,
             cached_calls=cached,
-            new_clusters=new_clusters,
-            new_events=new_events,
         )
 
     def _dispatch(self, tool_name: str, args: dict[str, Any]) -> tuple[str, int, int]:

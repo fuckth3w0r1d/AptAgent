@@ -3,12 +3,18 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import time
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from submission_agent.novelty.templates import build_image_key, build_template_key, hash_template
+from submission_agent.novelty.templates import (
+    build_image_key,
+    build_template_key,
+    discover_scenario_host_pattern,
+    hash_template,
+)
 from submission_agent.parsers import iter_normalized_events
 from submission_agent.utils.logging_utils import get_logger
 
@@ -22,13 +28,15 @@ def _scan_scenario_templates(args: tuple[str, str, str]) -> tuple[str, dict[str,
     counts: Counter[str] = Counter()
     images: set[str] = set()
     try:
-        for ev in iter_normalized_events(Path(index_str), Path(data_str)):
-            tpl = build_template_key(ev)
+        data_dir = Path(data_str)
+        host_pat = discover_scenario_host_pattern(data_dir)
+        for ev in iter_normalized_events(Path(index_str), data_dir):
+            tpl = build_template_key(ev, host_pattern=host_pat)
             if tpl is not None:
                 h = hash_template(tpl)
                 if counts[h] < 100:
                     counts[h] += 1
-            img_k = build_image_key(ev)
+            img_k = build_image_key(ev, host_pattern=host_pat)
             if img_k is not None:
                 images.add(hash_template(img_k))
     except Exception as err:
@@ -70,6 +78,7 @@ class CrossScenarioBaseline:
         use_prior: bool = True,
         prior_path: Path | None = None,
         max_workers: int | None = None,
+        deadline: float | None = None,
     ) -> CrossScenarioBaseline:
         prior_n, prior_df, prior_img_df = cls.load_prior(prior_path) if use_prior else (0, {}, {})
         baseline = cls(
@@ -82,18 +91,32 @@ class CrossScenarioBaseline:
             return baseline
 
         tasks = [(name, str(idx_p), str(data_p)) for name, idx_p, data_p in scenarios]
-        workers = max_workers if max_workers is not None else min(len(tasks), max(1, min(os.cpu_count() or 2, 4)))
+        workers = max_workers if max_workers is not None else min(len(tasks), max(1, min(os.cpu_count() or 2, 6)))
         results: list[tuple[str, dict[str, int], set[str], str]] = []
         if workers > 1 and len(tasks) > 1:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                futures = [(task[0], pool.submit(_scan_scenario_templates, task)) for task in tasks]
-                for sc_name, fut in futures:
-                    try:
-                        results.append(fut.result())
-                    except Exception as err:
-                        logger.warning("基线扫描场景 %s 进程异常，跳过该场景: %s", sc_name, err)
+            pool = ProcessPoolExecutor(max_workers=workers)
+            try:
+                fut_to_name = {pool.submit(_scan_scenario_templates, task): task[0] for task in tasks}
+                timeout = max(1.0, deadline - time.monotonic()) if deadline is not None else None
+                try:
+                    for fut in as_completed(fut_to_name, timeout=timeout):
+                        sc_name = fut_to_name[fut]
+                        try:
+                            results.append(fut.result())
+                        except Exception as err:
+                            logger.warning("基线扫描场景 %s 进程异常，跳过该场景: %s", sc_name, err)
+                except TimeoutError:
+                    pending_names = [n for f, n in fut_to_name.items() if not f.done()]
+                    logger.warning("基线扫描触及截止时间，跳过未完成场景: %s", pending_names)
+                    for fut in fut_to_name:
+                        fut.cancel()
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
         else:
             for task in tasks:
+                if deadline is not None and time.monotonic() >= deadline:
+                    logger.warning("基线扫描触及截止时间，提前结束剩余场景")
+                    break
                 try:
                     results.append(_scan_scenario_templates(task))
                 except Exception as err:
@@ -112,6 +135,21 @@ class CrossScenarioBaseline:
             for ih in images:
                 baseline.online_image_df[ih] += 1
         return baseline
+
+    def slice_for_scenario(self, scenario_name: str) -> CrossScenarioBaseline:
+        sc_counts = self.per_scenario_counts.get(scenario_name)
+        sc_images = self.per_scenario_images.get(scenario_name)
+        return CrossScenarioBaseline(
+            num_online_scenarios=self.num_online_scenarios,
+            num_prior_scenarios=self.num_prior_scenarios,
+            prior_df=self.prior_df,
+            prior_image_df=self.prior_image_df,
+            online_df=self.online_df,
+            online_image_df=self.online_image_df,
+            online_total=self.online_total,
+            per_scenario_counts={scenario_name: sc_counts} if sc_counts is not None else {},
+            per_scenario_images={scenario_name: sc_images} if sc_images is not None else {},
+        )
 
     def scenario_local_count(self, scenario_name: str, tpl_hash: str) -> int:
         sc = self.per_scenario_counts.get(scenario_name)
@@ -252,13 +290,14 @@ def build_and_save_a_board_prior(
         gold_ids = set(json.loads(label_path.read_text(encoding="utf-8")).get("physical_id_set", []))
         seen_in_scen: set[str] = set()
         seen_imgs: set[str] = set()
+        host_pat = discover_scenario_host_pattern(data_dir)
         for ev in iter_normalized_events(index_path, data_dir):
             if ev.physical_id in gold_ids:
                 continue
-            tpl = build_template_key(ev)
+            tpl = build_template_key(ev, host_pattern=host_pat)
             if tpl is not None:
                 seen_in_scen.add(hash_template(tpl))
-            img_k = build_image_key(ev)
+            img_k = build_image_key(ev, host_pattern=host_pat)
             if img_k is not None:
                 seen_imgs.add(hash_template(img_k))
         for h in seen_in_scen:

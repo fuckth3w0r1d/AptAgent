@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import random
 import re
@@ -102,18 +103,9 @@ class OpenAICompatClient:
         self.max_retries = max(0, int(max_retries))
         self._state_lock = threading.Lock()
         self._inflight_sem = threading.Semaphore(max(1, int(max_inflight_requests)))
-        self._local = threading.local()
         self.unavailable_models: set[str] = set()
         self._provider_cooldown_until: dict[str, float] = {}
         self._stream_supported = True
-
-    @property
-    def last_call_timed_out(self) -> bool:
-        return bool(getattr(self._local, "last_call_timed_out", False))
-
-    @last_call_timed_out.setter
-    def last_call_timed_out(self, value: bool) -> None:
-        self._local.last_call_timed_out = bool(value)
 
     def is_model_unavailable(self, model_name: str) -> bool:
         key = model_name.strip().lower()
@@ -149,29 +141,6 @@ class OpenAICompatClient:
             return self.base_url
         return f"{self.base_url}/chat/completions"
 
-    def chat_completion(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, str]],
-        reasoning_effort: str = "low",
-        max_tokens: int = 2400,
-        temperature: float | None = 0.0,
-        scenario_budget_remaining_cny: float | None = None,
-        max_wait_seconds: float | None = None,
-    ) -> LLMResponse | None:
-        outcome = self._execute_chat_completion(
-            model=model,
-            messages=messages,
-            reasoning_effort=reasoning_effort,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            scenario_budget_remaining_cny=scenario_budget_remaining_cny,
-            max_wait_seconds=max_wait_seconds,
-        )
-        self._local.last_outcome = outcome
-        return outcome.response
-
     def chat_completion_outcome(
         self,
         *,
@@ -183,33 +152,6 @@ class OpenAICompatClient:
         scenario_budget_remaining_cny: float | None = None,
         max_wait_seconds: float | None = None,
     ) -> CallOutcome:
-        self._local.last_outcome = None
-        resp = self.chat_completion(
-            model=model,
-            messages=messages,
-            reasoning_effort=reasoning_effort,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            scenario_budget_remaining_cny=scenario_budget_remaining_cny,
-            max_wait_seconds=max_wait_seconds,
-        )
-        recorded = getattr(self._local, "last_outcome", None)
-        if isinstance(recorded, CallOutcome):
-            return recorded
-        return CallOutcome(response=resp, timed_out=self.last_call_timed_out)
-
-    def _execute_chat_completion(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, str]],
-        reasoning_effort: str = "low",
-        max_tokens: int = 2400,
-        temperature: float | None = 0.0,
-        scenario_budget_remaining_cny: float | None = None,
-        max_wait_seconds: float | None = None,
-    ) -> CallOutcome:
-        self.last_call_timed_out = False
         model_key = model.strip().lower()
         if self.is_model_unavailable(model_key):
             return CallOutcome(response=None, timed_out=False, error="model_unavailable")
@@ -291,7 +233,8 @@ class OpenAICompatClient:
                     return CallOutcome(response=None, timed_out=False, error="semaphore_timeout")
 
                 try:
-                    remaining_cap = self.budget.remaining_seconds - 5.0
+                    global_rem = self.budget.remaining_seconds - 5.0
+                    remaining_cap = global_rem
                     if max_wait_seconds is not None:
                         remaining_cap = min(remaining_cap, max_wait_seconds)
                     base_timeout = (
@@ -314,7 +257,7 @@ class OpenAICompatClient:
                         sock_timeout = req_timeout
                     req_start = time.monotonic()
                     deadline = req_start + req_timeout
-                    content_grace = min(30.0, max(0.0, remaining_cap - req_timeout))
+                    content_grace = min(15.0, max(0.0, global_rem - req_timeout))
 
                     with urllib.request.urlopen(request, timeout=sock_timeout) as resp:
                         ctype = ""
@@ -413,7 +356,6 @@ class OpenAICompatClient:
                         return CallOutcome(response=None, timed_out=False, error=last_err)
                 except _SSEDeadlineError as err:
                     last_err = f"TimeoutError: {err} (r_chars={err.reasoning_chars}, c_chars={err.content_chars})"
-                    self.last_call_timed_out = True
                     obs_tokens = (err.reasoning_chars + err.content_chars) // 3
                     charged_out = max(400, obs_tokens) if obs_tokens > 0 else expected_out_tokens
                     charged = self.budget.settle(reserved, model, approx_in_tokens, charged_out)
@@ -422,15 +364,13 @@ class OpenAICompatClient:
                     return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except TimeoutError as err:
                     last_err = f"{type(err).__name__}: {err}"
-                    self.last_call_timed_out = True
                     charged = self.budget.settle(reserved, model, approx_in_tokens, expected_out_tokens)
                     settled = True
                     logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
                     return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
-                except (urllib.error.URLError, json.JSONDecodeError, OSError) as err:
+                except (urllib.error.URLError, json.JSONDecodeError, OSError, http.client.HTTPException) as err:
                     last_err = f"{type(err).__name__}: {err}"
                     if isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError):
-                        self.last_call_timed_out = True
                         charged = self.budget.settle(reserved, model, approx_in_tokens, expected_out_tokens)
                         settled = True
                         logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
@@ -444,7 +384,7 @@ class OpenAICompatClient:
                     time.sleep(backoff)
                 retry_count += 1
 
-            if last_err.startswith(("HTTP 5", "HTTP 429", "URLError", "OSError")):
+            if last_err.startswith(("HTTP 5", "HTTP 429", "URLError", "OSError", "IncompleteRead", "RemoteDisconnected")):
                 self._mark_provider_cooling(model)
             logger.warning("LLM call failed after retries (model=%s, err=%s)", model, last_err)
             return CallOutcome(response=None, timed_out=False, error=last_err)
@@ -560,7 +500,7 @@ def _try_parse_json_dict(raw: str) -> dict[str, Any] | None:
         return None
     for candidate in (raw, _TRAILING_COMMA_RE.sub(r"\1", raw)):
         try:
-            parsed = json.loads(candidate)
+            parsed = json.loads(candidate, strict=False)
             if isinstance(parsed, dict):
                 return parsed
         except json.JSONDecodeError:
@@ -569,7 +509,7 @@ def _try_parse_json_dict(raw: str) -> dict[str, Any] | None:
 
 
 def _scan_balanced_json_dicts(text: str) -> list[dict[str, Any]]:
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
     found: list[dict[str, Any]] = []
     pos = 0
     length = len(text)

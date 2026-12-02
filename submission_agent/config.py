@@ -54,8 +54,6 @@ class LLMRoleConfig:
     model_reasoning_effort: dict[str, str]
     max_tokens: int
     temperature: float | None
-    max_events_in_prompt: int
-    routine_models: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -184,11 +182,6 @@ class PipelineConfig:
             or _resolve_model_list(llm_cfg)
             or ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"]
         )
-        routine_models = (
-            _resolve_model_list(role_cfg, key="routine_models")
-            or _resolve_model_list(llm_cfg, key="routine_models")
-            or list(models)
-        )
 
         raw_temp = role_cfg.get("temperature", llm_cfg.get("temperature", 0.0))
         temperature = float(raw_temp) if raw_temp is not None else None
@@ -202,10 +195,6 @@ class PipelineConfig:
             model_reasoning_effort=merged_efforts,
             max_tokens=int(role_cfg.get("max_tokens", llm_cfg.get("max_tokens", 3072))),
             temperature=temperature,
-            max_events_in_prompt=int(
-                role_cfg.get("max_events_in_prompt", llm_cfg.get("max_events_in_prompt", 120))
-            ),
-            routine_models=routine_models,
         )
 
     @staticmethod

@@ -12,9 +12,14 @@ from submission_agent.config import PipelineConfig, RuntimeEnv
 from submission_agent.graph import EntityCluster, ScenarioEntityGraph
 from submission_agent.harness import EvidenceBasket, ForensicToolbox, HarnessRunner
 from submission_agent.llm.budget import BudgetTracker
-from submission_agent.llm.client import LLMResponse, OpenAICompatClient, extract_json_object
+from submission_agent.llm.client import (
+    CallOutcome,
+    LLMResponse,
+    OpenAICompatClient,
+    extract_json_object,
+)
 from submission_agent.llm.cluster_prompts import (
-    SYSTEM_EVENT_ADJUDICATOR_PROMPT,
+    SYSTEM_INITIAL_VOTE_PROMPT,
     SYSTEM_INVESTIGATOR_PROMPT,
     SYSTEM_VERIFIER_PROMPT,
 )
@@ -214,7 +219,11 @@ class TestV8PhaseA(unittest.TestCase):
             0.001,
             repaired_data,
         )
-        with mock.patch.object(client, "chat_completion", side_effect=[bad_resp, good_resp]):
+        with mock.patch.object(
+            client,
+            "chat_completion_outcome",
+            side_effect=[CallOutcome(response=bad_resp), CallOutcome(response=good_resp)],
+        ):
             resp, parsed = runner._call_json_role(
                 role_name="investigator",
                 messages=[{"role": "user", "content": "check"}],
@@ -224,7 +233,7 @@ class TestV8PhaseA(unittest.TestCase):
         self.assertEqual(runner.llm_calls, 2)
 
     def test_a4_prompts_use_accurate_symmetric_scoring(self) -> None:
-        for prompt in (SYSTEM_INVESTIGATOR_PROMPT, SYSTEM_VERIFIER_PROMPT, SYSTEM_EVENT_ADJUDICATOR_PROMPT):
+        for prompt in (SYSTEM_INITIAL_VOTE_PROMPT, SYSTEM_INVESTIGATOR_PROMPT, SYSTEM_VERIFIER_PROMPT):
             self.assertNotIn("70%", prompt)
             self.assertIn("30 * F1_TA + 20 * F1_ID + 50 * StepScore", prompt)
         self.assertIn("inspect at least the highest-ranked rule cluster", SYSTEM_INVESTIGATOR_PROMPT)

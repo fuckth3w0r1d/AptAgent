@@ -19,35 +19,20 @@ from submission_agent.schema import IndexedRef, NormalizedEvent
 
 RecordParser = Callable[[IndexedRef, dict[str, Any]], NormalizedEvent]
 
-ZEEK_STREAMS = {
-    "conn",
-    "dns",
-    "http",
-    "ssl",
-    "files",
-    "x509",
-    "ocsp",
-    "dhcp",
-    "smtp",
-    "pe",
-    "smb_files",
-    "smb_mapping",
-    "kerberos",
-    "ntlm",
-    "dce_rpc",
-    "ssh",
-    "rdp",
-    "ftp",
-    "weird",
-    "notice",
-    "tunnel",
-    "sip",
-    "mysql",
-    "dpd",
-    "software",
-    "known_hosts",
-    "known_services",
-}
+ZEEK_STREAMS = frozenset(
+    {
+        "conn",
+        "dhcp",
+        "dns",
+        "files",
+        "http",
+        "ocsp",
+        "pe",
+        "smtp",
+        "ssl",
+        "x509",
+    }
+)
 
 _ZEEK_INDICATOR_KEYS = (
     "id.orig_h",
@@ -67,23 +52,9 @@ def _parse_json_auto(ref: IndexedRef, raw: dict[str, Any], *, stream_hint: str) 
 
 
 class ParserRegistry:
-    _custom_matchers: list[tuple[Callable[[Path], bool], RecordParser]] = []
-
-    @classmethod
-    def register(cls, matcher: Callable[[Path], bool]) -> Callable[[RecordParser], RecordParser]:
-        def decorator(func: RecordParser) -> RecordParser:
-            cls._custom_matchers.append((matcher, func))
-            return func
-
-        return decorator
-
     @classmethod
     def resolve(cls, filepath: str) -> RecordParser:
         path = Path(filepath)
-        for matcher, parser in cls._custom_matchers:
-            if matcher(path):
-                return parser
-
         name = path.name.lower()
         stem = path.stem.lower()
         suffix = path.suffix.lower()

@@ -14,30 +14,53 @@ from submission_agent.detectors.universal_rules import (
 )
 from submission_agent.novelty.baseline import CrossScenarioBaseline
 from submission_agent.novelty.templates import (
+    DROP_BACKGROUND_EVENT_TYPES,
     build_image_key,
     build_template_key,
+    discover_scenario_host_pattern,
     hash_template,
     ip_class,
     normalize_text,
 )
+from submission_agent.novelty.templates import (
+    short_user as _short_user,
+)
 from submission_agent.parsers import iter_normalized_events
 from submission_agent.schema import CandidateHit, NormalizedEvent, decode_ps_encoded_command
 
-_DROP_BACKGROUND_EVENT_TYPES = frozenset(
+_COMPACT_RETAIN_TYPES = frozenset(
     {
-        "eCAR:USER_SESSION:LOGOUT",
-        "WinSec:4634",
-        "WinSec:4647",
-        "WinSec:4672",
-        "WinSec:4770",
-        "WinSec:4776",
-        "WinSec:4800",
-        "WinSec:4801",
-        "WinSec:5156",
-        "zeek:dhcp",
-        "zeek:ocsp",
+        "eCAR:PROCESS:CREATE",
+        "eCAR:PROCESS:TERMINATE",
+        "eCAR:USER_SESSION:LOGIN",
+        "eCAR:THREAD:REMOTE_CREATE",
+        "eCAR:PROCESS:OPEN",
+        "Sysmon:1",
+        "Sysmon:5",
+        "Sysmon:8",
+        "Sysmon:10",
+        "Sysmon:19",
+        "Sysmon:20",
+        "Sysmon:21",
+        "WinSec:4624",
+        "WinSec:4625",
+        "WinSec:4648",
+        "WinSec:4662",
+        "WinSec:4688",
+        "WinSec:4689",
+        "WinSec:4697",
+        "WinSec:4698",
+        "WinSec:4720",
+        "WinSec:4728",
+        "WinSec:4732",
+        "WinSec:4756",
+        "WinSec:1102",
+        "WinSys:7045",
+        "WinPS:4104",
+        "bash_history",
     }
 )
+_CMD_TOKEN_RE = re.compile(r"[a-z0-9_.-]+")
 
 _CONTAINER_BASENAMES = frozenset(
     {
@@ -331,15 +354,6 @@ def _norm_exact_path(path: str) -> str:
     if not path:
         return ""
     return path.strip().replace("\\", "/").lower()
-
-
-def _short_user(user: str) -> str:
-    low = (user or "").strip().lower()
-    if "\\" in low:
-        low = low.rsplit("\\", 1)[-1]
-    if "@" in low:
-        low = low.split("@", 1)[0]
-    return low
 
 
 def _format_duration(start_ts: float | None, end_ts: float | None) -> str:
@@ -852,6 +866,7 @@ class ScenarioEntityGraph:
         retained_ecar_terms: list[NormalizedEvent] = []
         zeek_hosts: set[str] = set()
         endpoint_hosts: set[str] = set()
+        host_pat = discover_scenario_host_pattern(data_dir)
 
         for ev in iter_normalized_events(index_path, data_dir):
             graph.total_events += 1
@@ -871,7 +886,7 @@ class ScenarioEntityGraph:
                     graph.host_aliases[h_alias] = ev.host.lower()
             if deadline is not None and (graph.total_events & 8191) == 0 and time.monotonic() >= deadline:
                 break
-            tpl = build_template_key(ev)
+            tpl = build_template_key(ev, host_pattern=host_pat)
             tpl_hash = hash_template(tpl) if tpl is not None else ""
             if local_tpl_counts is None and tpl_hash:
                 computed_local_counts[tpl_hash] += 1
@@ -933,7 +948,7 @@ class ScenarioEntityGraph:
             elif tpl_hash:
                 pending_tpl_hashes.append((ev.physical_id, tpl_hash))
 
-            img_k = build_image_key(ev)
+            img_k = build_image_key(ev, host_pattern=host_pat)
             if img_k is not None and baseline.is_novel_image(scenario_name, hash_template(img_k)):
                 graph.novel_image_ids.add(ev.physical_id)
 
@@ -960,7 +975,7 @@ class ScenarioEntityGraph:
                 _record_ip_vote(ev.src_ip, ws, 1, ev.timestamp)
 
             is_hit = bool(rule_hits or ev.physical_id in graph.novelty_scores)
-            if not is_hit and ev.event_type in _DROP_BACKGROUND_EVENT_TYPES:
+            if not is_hit and ev.event_type in DROP_BACKGROUND_EVENT_TYPES:
                 continue
             if not is_hit and ev.source_type == "syslog":
                 prog = ev.action.lower()
@@ -1075,7 +1090,101 @@ class ScenarioEntityGraph:
         graph._mark_process_signals()
         graph._build_clusters()
         graph._build_lateral_pair_index()
+        graph._compact_post_build()
         return graph
+
+    def _compact_post_build(self) -> None:
+        if len(self.events) <= 25_000:
+            return
+        keep_ids: set[str] = set()
+        for c in self.clusters:
+            keep_ids.update(c.event_ids)
+        keep_ids.update(self.novelty_scores.keys())
+        keep_ids.update(self.rule_hits_by_id.keys())
+        keep_ids.update(self.novel_image_ids)
+
+        for pid, ev in self.events.items():
+            if pid in keep_ids:
+                continue
+            if (
+                ev.event_type in _COMPACT_RETAIN_TYPES
+                or ev.source_type in {"syslog", "web_access", "bash_history"}
+            ):
+                keep_ids.add(pid)
+                continue
+            if (
+                ev.dst_port in _LATERAL_PORTS
+                and ip_class(ev.dst_ip) == "int"
+                and (ev.event_type in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or ev.source_type == "zeek_conn")
+            ):
+                keep_ids.add(pid)
+                continue
+            if (
+                (ev.dst_ip and ip_class(ev.dst_ip) == "ext" and self.ext_ip_total_hits.get(ev.dst_ip, 0) <= _RARE_EXT_IP_MAX_HITS)
+                or (ev.src_ip and ip_class(ev.src_ip) == "ext" and self.ext_ip_total_hits.get(ev.src_ip, 0) <= _RARE_EXT_IP_MAX_HITS)
+            ):
+                keep_ids.add(pid)
+
+        keep_uids: set[str] = set()
+        keep_fuids: set[str] = set()
+        for pid in list(keep_ids):
+            ev = self.events.get(pid)
+            if ev is None or not ev.source_type.startswith("zeek_"):
+                continue
+            if ev.uid:
+                keep_uids.add(ev.uid)
+            conn_uids = ev.extra.get("conn_uids")
+            if isinstance(conn_uids, list):
+                for cu in conn_uids:
+                    if cu:
+                        keep_uids.add(str(cu))
+            if ev.object_id:
+                keep_fuids.add(ev.object_id)
+                keep_uids.update(self.zeek_fuid_to_uids.get(ev.object_id, ()))
+            certs = ev.extra.get("cert_chain_fuids")
+            if isinstance(certs, list):
+                for cf in certs:
+                    if cf:
+                        keep_fuids.add(str(cf))
+        for uid in keep_uids:
+            for zpid in self.zeek_by_uid.get(uid, ()):
+                keep_ids.add(zpid)
+                zev = self.events.get(zpid)
+                if zev is not None:
+                    if zev.object_id:
+                        keep_fuids.add(zev.object_id)
+                    certs = zev.extra.get("cert_chain_fuids")
+                    if isinstance(certs, list):
+                        for cf in certs:
+                            if cf:
+                                keep_fuids.add(str(cf))
+        for fuid in keep_fuids:
+            for zpid in self.zeek_by_fuid.get(fuid, ()):
+                keep_ids.add(zpid)
+
+        if len(keep_ids) >= len(self.events):
+            return
+
+        self.events = {pid: ev for pid, ev in self.events.items() if pid in keep_ids}
+        self.zeek_by_uid = defaultdict(
+            list,
+            {u: kept for u, pids in self.zeek_by_uid.items() if (kept := [p for p in pids if p in keep_ids])},
+        )
+        self.zeek_by_fuid = defaultdict(
+            list,
+            {f: kept for f, pids in self.zeek_by_fuid.items() if (kept := [p for p in pids if p in keep_ids])},
+        )
+        self.zeek_conn_by_tuple.clear()
+        self.zeek_dns_by_src_dom.clear()
+        for node in self.procs.values():
+            if node.action_ids:
+                node.action_ids = [p for p in node.action_ids if p in keep_ids]
+            if node.module_events:
+                node.module_events = [m for m in node.module_events if m.physical_id in keep_ids]
+            if node.flow_events:
+                node.flow_events = [f for f in node.flow_events if f.physical_id in keep_ids]
+            if node.aux_ids:
+                node.aux_ids = [p for p in node.aux_ids if p in keep_ids]
 
     def _detect_bruteforce_bursts(
         self,
@@ -1446,35 +1555,25 @@ class ScenarioEntityGraph:
 
     def _mark_process_signals(self) -> None:
         for node in self.procs.values():
-            for cid in node.create_ids:
-                ns = self.novelty_scores.get(cid, 0.0)
-                rh = self.rule_hits_by_id.get(cid, [])
-                if cid in self.novel_image_ids:
+            for pid in node.create_ids:
+                if pid in self.novel_image_ids:
                     node.has_novel_image = True
+                ns = self.novelty_scores.get(pid, 0.0)
+                rh = self.rule_hits_by_id.get(pid, [])
                 if ns > 0.0 or rh:
                     node.is_create_seed = True
-                    node.seed_ids.append(cid)
+                    node.seed_ids.append(pid)
                     node.max_novelty = max(node.max_novelty, ns)
                     node.rule_hits.extend(rh)
-            for aid in node.action_ids:
-                ns = self.novelty_scores.get(aid, 0.0)
-                rh = self.rule_hits_by_id.get(aid, [])
+            for pid in (
+                *node.action_ids,
+                *(mev.physical_id for mev in node.module_events),
+                *(fev.physical_id for fev in node.flow_events),
+            ):
+                ns = self.novelty_scores.get(pid, 0.0)
+                rh = self.rule_hits_by_id.get(pid, [])
                 if ns > 0.0 or rh:
-                    node.seed_ids.append(aid)
-                    node.max_novelty = max(node.max_novelty, ns)
-                    node.rule_hits.extend(rh)
-            for mev in node.module_events:
-                ns = self.novelty_scores.get(mev.physical_id, 0.0)
-                rh = self.rule_hits_by_id.get(mev.physical_id, [])
-                if ns > 0.0 or rh:
-                    node.seed_ids.append(mev.physical_id)
-                    node.max_novelty = max(node.max_novelty, ns)
-                    node.rule_hits.extend(rh)
-            for fev in node.flow_events:
-                ns = self.novelty_scores.get(fev.physical_id, 0.0)
-                rh = self.rule_hits_by_id.get(fev.physical_id, [])
-                if ns > 0.0 or rh:
-                    node.seed_ids.append(fev.physical_id)
+                    node.seed_ids.append(pid)
                     node.max_novelty = max(node.max_novelty, ns)
                     node.rule_hits.extend(rh)
 
@@ -1586,43 +1685,64 @@ class ScenarioEntityGraph:
                 if pbase not in _CONTAINER_BASENAMES and not _is_interactive_shell_node(pnode):
                     dsu.union(f"P:{pkey}", f"P:{node.parent_key}")
 
+        bash_ts_by_host_user: dict[tuple[str, str], tuple[list[float], list[str]]] = {}
+        for key, bpids in self.bash_by_host_user.items():
+            rows = sorted(
+                ((self.events[b].timestamp, b) for b in bpids if self.events[b].timestamp is not None),
+                key=lambda item: item[0],
+            )
+            if rows:
+                bash_ts_by_host_user[key] = ([r[0] for r in rows], [r[1] for r in rows])
+
+        sudo_ts_by_host: dict[str, tuple[list[float], list[str]]] = {}
+        for h, spids in self.syslog_sudo_by_host.items():
+            rows = sorted(
+                ((self.events[s].timestamp, s) for s in spids if self.events[s].timestamp is not None),
+                key=lambda item: item[0],
+            )
+            if rows:
+                sudo_ts_by_host[h] = ([r[0] for r in rows], [r[1] for r in rows])
+
         for pkey in list(seed_proc_keys):
             node = self.procs[pkey]
             if node.create_ts is None:
                 continue
+            cts = node.create_ts
             su = _short_user(node.user)
             if su:
-                for bpid in self.bash_by_host_user.get((node.host, su), ()):
-                    bev = self.events[bpid]
-                    if (
-                        bev.timestamp is not None
-                        and abs(bev.timestamp - node.create_ts) <= 5.0
-                        and (
+                b_idx = bash_ts_by_host_user.get((node.host, su))
+                if b_idx is not None:
+                    bts, bpids = b_idx
+                    lo = bisect.bisect_left(bts, cts - 5.0)
+                    hi = bisect.bisect_right(bts, cts + 5.0)
+                    img_base = _basename(node.image) if node.image else ""
+                    for i in range(lo, hi):
+                        bpid = bpids[i]
+                        bev = self.events[bpid]
+                        if (
                             bpid in self.novelty_scores
                             or bpid in self.rule_hits_by_id
-                            or (node.image and _basename(node.image) in bev.command_line.lower())
-                        )
-                    ):
-                        node.aux_ids.append(bpid)
-                        node.rule_hits.extend(self.rule_hits_by_id.get(bpid, []))
-                        claimed_event_ids.add(bpid)
-            for spid in self.syslog_sudo_by_host.get(node.host, ()):
-                sev = self.events[spid]
-                if (
-                    sev.timestamp is not None
-                    and abs(sev.timestamp - node.create_ts) <= 5.0
-                    and (
+                            or (img_base and img_base in bev.command_line.lower())
+                        ):
+                            node.aux_ids.append(bpid)
+                            node.rule_hits.extend(self.rule_hits_by_id.get(bpid, []))
+                            claimed_event_ids.add(bpid)
+            s_idx = sudo_ts_by_host.get(node.host)
+            if s_idx is not None:
+                sts, spids = s_idx
+                lo = bisect.bisect_left(sts, cts - 5.0)
+                hi = bisect.bisect_right(sts, cts + 5.0)
+                node_cmd_low = node.command_line.lower() if node.command_line else ""
+                for i in range(lo, hi):
+                    spid = spids[i]
+                    sev = self.events[spid]
+                    if (
                         (sev.pid and sev.pid == node.pid)
-                        or (
-                            node.command_line
-                            and sev.command_line
-                            and sev.command_line.lower() in node.command_line.lower()
-                        )
-                    )
-                ):
-                    node.aux_ids.append(spid)
-                    node.rule_hits.extend(self.rule_hits_by_id.get(spid, []))
-                    claimed_event_ids.add(spid)
+                        or (node_cmd_low and sev.command_line and sev.command_line.lower() in node_cmd_low)
+                    ):
+                        node.aux_ids.append(spid)
+                        node.rule_hits.extend(self.rule_hits_by_id.get(spid, []))
+                        claimed_event_ids.add(spid)
 
         high_signal_shell_groups: dict[str, list[str]] = defaultdict(list)
         for pkey in list(seed_proc_keys):
@@ -1657,6 +1777,17 @@ class ScenarioEntityGraph:
                         if len(npath) >= 12 and len(fname) >= 4:
                             file_prods_by_host[node.host].append((fname, npath, pkey))
 
+        file_prods_by_host_tok: dict[str, dict[str, list[tuple[str, str, str]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for h, prods in file_prods_by_host.items():
+            if len(prods) > 16:
+                tok_map = file_prods_by_host_tok[h]
+                for fname, fpath, prod_k in prods:
+                    toks = _CMD_TOKEN_RE.findall(fname)
+                    key_tok = toks[-1] if toks else fname
+                    tok_map[key_tok].append((fname, fpath, prod_k))
+
         weak_read_procs: set[str] = set()
         file_bridged_seeds: list[str] = []
         for pkey, node in self.procs.items():
@@ -1668,9 +1799,16 @@ class ScenarioEntityGraph:
             host_prods = file_prods_by_host.get(node.host)
             if host_prods and node.command_line:
                 cmd_low = node.command_line.replace("\\", "/").lower()
-                for fname, fpath, prod_k in host_prods:
-                    if prod_k != pkey and fname in cmd_low and fpath in cmd_low:
-                        matched_strong.add(prod_k)
+                if len(host_prods) <= 16:
+                    for fname, fpath, prod_k in host_prods:
+                        if prod_k != pkey and fname in cmd_low and fpath in cmd_low:
+                            matched_strong.add(prod_k)
+                else:
+                    tok_map = file_prods_by_host_tok[node.host]
+                    for tok in set(_CMD_TOKEN_RE.findall(cmd_low)):
+                        for fname, fpath, prod_k in tok_map.get(tok, ()):
+                            if prod_k != pkey and fname in cmd_low and fpath in cmd_low:
+                                matched_strong.add(prod_k)
             for mev in node.module_events:
                 mp = _norm_exact_path(mev.target_path)
                 if mp and (node.host, mp) in file_prod_by_path:
@@ -1732,6 +1870,21 @@ class ScenarioEntityGraph:
                         fb_queue.append(ckey)
                     dsu.union(f"P:{pkey}", f"P:{ckey}")
 
+        seed_procs_by_host_all: dict[str, list[str]] = defaultdict(list)
+        seed_procs_ts_by_host: dict[str, tuple[list[float], list[str]]] = {}
+        seed_procs_by_host_logon: dict[tuple[str, str], list[str]] = defaultdict(list)
+        tmp_seed_rows: dict[str, list[tuple[float, str]]] = defaultdict(list)
+        for pkey in seed_proc_keys:
+            node = self.procs[pkey]
+            seed_procs_by_host_all[node.host].append(pkey)
+            if node.create_ts is not None:
+                tmp_seed_rows[node.host].append((node.create_ts, pkey))
+            if node.logon_id and node.logon_id not in _SYSTEM_LOGON_IDS:
+                seed_procs_by_host_logon[(node.host, node.logon_id)].append(pkey)
+        for h, rows in tmp_seed_rows.items():
+            rows.sort(key=lambda item: item[0])
+            seed_procs_ts_by_host[h] = ([r[0] for r in rows], [r[1] for r in rows])
+
         for pid, ev in self.events.items():
             if ev.event_type != "WinSec:4698":
                 continue
@@ -1744,14 +1897,13 @@ class ScenarioEntityGraph:
                     linked_k = prod_k
                     break
             if linked_k is None:
-                for pkey in seed_proc_keys:
+                for pkey in seed_procs_by_host_all.get(ev.host, ()):
                     node = self.procs[pkey]
-                    if node.host == ev.host and node.image and _norm_exact_path(node.image) in tcontent:
+                    if node.image and _norm_exact_path(node.image) in tcontent:
                         linked_k = pkey
                         break
                     if (
-                        node.host == ev.host
-                        and _basename(node.image) == "schtasks.exe"
+                        _basename(node.image) == "schtasks.exe"
                         and node.create_ts is not None
                         and ev.timestamp is not None
                         and abs(ev.timestamp - node.create_ts) <= 15.0
@@ -1763,27 +1915,69 @@ class ScenarioEntityGraph:
                 self.procs[linked_k].rule_hits.extend(self.rule_hits_by_id.get(pid, []))
                 claimed_event_ids.add(pid)
 
+        sig_web_ts_by_host: dict[str, tuple[list[float], list[str]]] = {}
+        for h, wpids in self.web_by_host.items():
+            rows = sorted(
+                (
+                    (self.events[w].timestamp, w)
+                    for w in wpids
+                    if (w in self.novelty_scores or w in self.rule_hits_by_id)
+                    and self.events[w].timestamp is not None
+                ),
+                key=lambda item: item[0],
+            )
+            if rows:
+                sig_web_ts_by_host[h] = ([r[0] for r in rows], [r[1] for r in rows])
+
+        zeek_http_ts_by_src_ip: dict[str, tuple[list[float], list[str]]] = {}
+        tmp_zhttp: dict[str, list[tuple[float, str]]] = defaultdict(list)
+        for zuid in seed_zeek_uids:
+            for zpid in self.zeek_by_uid.get(zuid, ()):
+                zev = self.events[zpid]
+                if zev.source_type == "zeek_http" and zev.src_ip and zev.timestamp is not None:
+                    tmp_zhttp[zev.src_ip].append((zev.timestamp, zuid))
+        for sip, rows in tmp_zhttp.items():
+            rows.sort(key=lambda item: item[0])
+            zeek_http_ts_by_src_ip[sip] = ([r[0] for r in rows], [r[1] for r in rows])
+
         for pkey in list(seed_proc_keys):
             node = self.procs[pkey]
             if _is_web_server_basename(_basename(node.parent_image)) and node.create_ts is not None:
-                for wpid in self.web_by_host.get(node.host, ()):
-                    if wpid not in self.novelty_scores and wpid not in self.rule_hits_by_id:
-                        continue
+                w_idx = sig_web_ts_by_host.get(node.host)
+                if w_idx is None:
+                    continue
+                wts, wpids = w_idx
+                lo = bisect.bisect_left(wts, node.create_ts - 30.0)
+                hi = bisect.bisect_right(wts, node.create_ts + 2.0)
+                for i in range(lo, hi):
+                    wpid = wpids[i]
                     wev = self.events[wpid]
-                    if wev.timestamp is not None and -2.0 <= (node.create_ts - wev.timestamp) <= 30.0:
-                        node.aux_ids.append(wpid)
-                        node.rule_hits.extend(self.rule_hits_by_id.get(wpid, []))
-                        claimed_event_ids.add(wpid)
-                        for zuid in list(seed_zeek_uids):
-                            for zpid in self.zeek_by_uid.get(zuid, ()):
-                                zev = self.events[zpid]
-                                if (
-                                    zev.source_type == "zeek_http"
-                                    and zev.src_ip == wev.src_ip
-                                    and zev.timestamp is not None
-                                    and abs(zev.timestamp - wev.timestamp) <= 5.0
-                                ):
-                                    node.zeek_uids.add(zuid)
+                    node.aux_ids.append(wpid)
+                    node.rule_hits.extend(self.rule_hits_by_id.get(wpid, []))
+                    claimed_event_ids.add(wpid)
+                    z_idx = zeek_http_ts_by_src_ip.get(wev.src_ip)
+                    if z_idx is not None and wev.timestamp is not None:
+                        zts, zuids = z_idx
+                        zlo = bisect.bisect_left(zts, wev.timestamp - 5.0)
+                        zhi = bisect.bisect_right(zts, wev.timestamp + 5.0)
+                        for zi in range(zlo, zhi):
+                            node.zeek_uids.add(zuids[zi])
+
+        logins_ts_by_host_src: dict[tuple[str, str], tuple[list[float], list[str]]] = {}
+        logins_ts_by_src: dict[str, tuple[list[float], list[str]]] = {}
+        tmp_logins_src: dict[str, list[tuple[float, str]]] = defaultdict(list)
+        for (lh, lsip), lpids in self.logins_by_host_src_ip.items():
+            rows = sorted(
+                ((self.events[lp].timestamp, lp) for lp in lpids if self.events[lp].timestamp is not None),
+                key=lambda item: item[0],
+            )
+            if rows:
+                logins_ts_by_host_src[(lh, lsip)] = ([r[0] for r in rows], [r[1] for r in rows])
+                for ts_v, _ in rows:
+                    tmp_logins_src[lsip].append((ts_v, lh))
+        for lsip, rows in tmp_logins_src.items():
+            rows.sort(key=lambda item: item[0])
+            logins_ts_by_src[lsip] = ([r[0] for r in rows], [r[1] for r in rows])
 
         lateral_login_ids_by_proc: dict[str, list[str]] = defaultdict(list)
         known_endpoint_hosts = sorted((h for h in self.endpoint_hosts if len(h) >= 4), key=len, reverse=True)
@@ -1810,15 +2004,18 @@ class ScenarioEntityGraph:
                             target_host = eh
                             break
                 if not target_host and attempt_src_ips:
-                    for (cand_host, cand_sip), lpids in self.logins_by_host_src_ip.items():
-                        if cand_host == node.host or cand_sip not in attempt_src_ips:
+                    for cand_sip in attempt_src_ips:
+                        s_idx = logins_ts_by_src.get(cand_sip)
+                        if s_idx is None:
                             continue
-                        if any(
-                            self.events[lpid].timestamp is not None
-                            and -5.0 <= (self.events[lpid].timestamp - ft) <= 30.0
-                            for lpid in lpids
-                        ):
-                            target_host = cand_host
+                        lts, lhosts = s_idx
+                        lo = bisect.bisect_left(lts, ft - 5.0)
+                        hi = bisect.bisect_right(lts, ft + 30.0)
+                        for i in range(lo, hi):
+                            if lhosts[i] != node.host:
+                                target_host = lhosts[i]
+                                break
+                        if target_host:
                             break
                 if target_host and target_host != node.host:
                     lateral_attempts.append((target_host, ft, attempt_src_ips))
@@ -1835,43 +2032,58 @@ class ScenarioEntityGraph:
                 matched_login_users: set[str] = set()
                 matched_logins: list[str] = []
                 for sip in attempt_src_ips:
-                    for lpid in self.logins_by_host_src_ip.get((target_host, sip), ()):
-                        lev = self.events[lpid]
-                        if lev.timestamp is not None and -5.0 <= (lev.timestamp - ft) <= 45.0:
-                            matched_logins.append(lpid)
-                            if lev.logon_id and lev.logon_id not in _SYSTEM_LOGON_IDS:
-                                matched_logon_ids.add(lev.logon_id)
-                            lsu = _short_user(lev.user)
-                            if lsu:
-                                matched_login_users.add(lsu)
-                target_procs: list[str] = []
-                for tkey in list(seed_proc_keys):
-                    tnode = self.procs[tkey]
-                    if tnode.host != target_host:
+                    l_idx = logins_ts_by_host_src.get((target_host, sip))
+                    if l_idx is None:
                         continue
-                    t_high = tnode.has_novel_image or any(h.score >= 0.85 for h in tnode.rule_hits)
-                    win = 90.0 if t_high else 60.0
-                    in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
-                    t_su = _short_user(tnode.user)
-                    user_compatible = (
-                        not matched_login_users
-                        or not t_su
-                        or t_su in matched_login_users
-                        or t_su in {"system", "root", "administrator"}
-                    )
-                    if (
-                        (tnode.logon_id and tnode.logon_id in matched_logon_ids)
-                        or (matched_logins and in_win and user_compatible)
-                        or (
+                    lts, lpids = l_idx
+                    lo = bisect.bisect_left(lts, ft - 5.0)
+                    hi = bisect.bisect_right(lts, ft + 45.0)
+                    for i in range(lo, hi):
+                        lpid = lpids[i]
+                        lev = self.events[lpid]
+                        matched_logins.append(lpid)
+                        if lev.logon_id and lev.logon_id not in _SYSTEM_LOGON_IDS:
+                            matched_logon_ids.add(lev.logon_id)
+                        lsu = _short_user(lev.user)
+                        if lsu:
+                            matched_login_users.add(lsu)
+                target_procs: list[str] = []
+                seen_tkeys: set[str] = set()
+                for mlid in matched_logon_ids:
+                    for tkey in seed_procs_by_host_logon.get((target_host, mlid), ()):
+                        if tkey not in seen_tkeys:
+                            seen_tkeys.add(tkey)
+                            target_procs.append(tkey)
+                t_idx = seed_procs_ts_by_host.get(target_host)
+                if t_idx is not None and (matched_logins or has_lateral_rule):
+                    tts, tpkeys = t_idx
+                    lo = bisect.bisect_left(tts, ft - 2.0)
+                    hi = bisect.bisect_right(tts, ft + 90.0)
+                    for i in range(lo, hi):
+                        tkey = tpkeys[i]
+                        if tkey in seen_tkeys:
+                            continue
+                        tnode = self.procs[tkey]
+                        t_high = tnode.has_novel_image or any(h.score >= 0.85 for h in tnode.rule_hits)
+                        win = 90.0 if t_high else 60.0
+                        in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
+                        t_su = _short_user(tnode.user)
+                        user_compatible = (
+                            not matched_login_users
+                            or not t_su
+                            or t_su in matched_login_users
+                            or t_su in {"system", "root", "administrator"}
+                        )
+                        if (matched_logins and in_win and user_compatible) or (
                             not matched_logins
                             and has_lateral_rule
                             and t_high
                             and tnode.create_ts is not None
                             and -2.0 <= (tnode.create_ts - ft) <= 45.0
                             and _basename(tnode.parent_image) in {"wsmprovhost.exe", "wmiprvse.exe", "sshd", "services.exe"}
-                        )
-                    ):
-                        target_procs.append(tkey)
+                        ):
+                            seen_tkeys.add(tkey)
+                            target_procs.append(tkey)
                 if matched_logins and (target_procs or has_lateral_rule):
                     for lpid in matched_logins:
                         if lpid not in lateral_login_ids_by_proc[pkey]:
@@ -1960,14 +2172,17 @@ class ScenarioEntityGraph:
             dsu.find(snode)
             if ev.event_type in {"WinSec:4769", "WinSec:4768", "WinSec:4648"} and ev.src_ip:
                 src_host = self.resolve_ip_host(ev.src_ip, ev.timestamp)
-                if src_host and ev.timestamp is not None:
+                s_idx = seed_procs_ts_by_host.get(src_host) if src_host else None
+                if s_idx is not None and ev.timestamp is not None:
+                    sts, spkeys = s_idx
+                    lo = bisect.bisect_left(sts, ev.timestamp - 180.0)
+                    hi = bisect.bisect_right(sts, ev.timestamp + 180.0)
                     ev_su = _short_user(ev.user)
                     best_k: str | None = None
                     best_d = 180.1
-                    for pkey in seed_proc_keys:
+                    for i in range(lo, hi):
+                        pkey = spkeys[i]
                         pnode = self.procs[pkey]
-                        if pnode.host != src_host or pnode.create_ts is None:
-                            continue
                         if _basename(pnode.image) in _CONTAINER_BASENAMES:
                             continue
                         if not (pnode.has_novel_image or any(h.score >= 0.85 for h in pnode.rule_hits)):
@@ -1975,7 +2190,7 @@ class ScenarioEntityGraph:
                         p_su = _short_user(pnode.user)
                         if ev_su and p_su and ev_su != p_su:
                             continue
-                        dist = abs(pnode.create_ts - ev.timestamp)
+                        dist = abs(sts[i] - ev.timestamp)
                         if dist < best_d:
                             best_d = dist
                             best_k = pkey
@@ -2062,18 +2277,22 @@ class ScenarioEntityGraph:
 
         for ip in rare_ip_high_rule:
             for victim_h, wts in rare_ip_web_victims.get(ip, ()):
-                for pkey in seed_proc_keys:
+                v_idx = seed_procs_ts_by_host.get(victim_h)
+                if v_idx is None:
+                    continue
+                vts, vpkeys = v_idx
+                lo = bisect.bisect_left(vts, wts - 5.0)
+                hi = bisect.bisect_right(vts, wts + 180.0)
+                for i in range(lo, hi):
+                    pkey = vpkeys[i]
                     if pkey in weak_read_procs:
                         continue
                     node = self.procs[pkey]
-                    if node.host != victim_h or node.create_ts is None:
-                        continue
                     if _basename(node.image) in _CONTAINER_BASENAMES:
                         continue
                     if not (node.has_novel_image or any(h.score >= 0.78 for h in node.rule_hits)):
                         continue
-                    if -5.0 <= (node.create_ts - wts) <= 180.0:
-                        rare_ip_nodes[ip].append((node.create_ts, f"P:{pkey}"))
+                    rare_ip_nodes[ip].append((vts[i], f"P:{pkey}"))
             entries = sorted(set(rare_ip_nodes.get(ip, ())), key=lambda item: (item[0], item[1]))
             if 2 <= len(entries) <= 12:
                 prev_ts, prev_tag = entries[0]

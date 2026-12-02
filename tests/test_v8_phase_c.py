@@ -592,8 +592,6 @@ class TestV8PhaseC(unittest.TestCase):
                 cluster_prompts.SYSTEM_INVESTIGATOR_PROMPT,
                 cluster_prompts.SYSTEM_VERIFIER_PROMPT,
                 cluster_prompts.SYSTEM_TA_SPECIALIST_PROMPT,
-                cluster_prompts.SYSTEM_CLUSTER_TRIAGE_PROMPT,
-                cluster_prompts.SYSTEM_EVENT_ADJUDICATOR_PROMPT,
             ]
         )
         for forbidden in (

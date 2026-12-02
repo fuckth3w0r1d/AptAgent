@@ -222,10 +222,7 @@ class UniversalRule:
     score: float
     tactics: tuple[str, ...]
     patterns: tuple[re.Pattern[str], ...]
-    match_all: bool = False
     exclude_patterns: tuple[re.Pattern[str], ...] = ()
-    sources: tuple[str, ...] = ()
-    fields: tuple[str, ...] = ("command_line", "summary")
 
 
 def _rx(*patterns: str) -> tuple[re.Pattern[str], ...]:
@@ -959,16 +956,9 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             )
 
     for rule in UNIVERSAL_RULES:
-        if rule.sources and src not in rule.sources:
-            continue
         if rule.exclude_patterns and any(p.search(cmd_text) for p in rule.exclude_patterns):
             continue
-        matched = (
-            all(p.search(cmd_text) for p in rule.patterns)
-            if rule.match_all
-            else any(p.search(cmd_text) for p in rule.patterns)
-        )
-        if matched:
+        if any(p.search(cmd_text) for p in rule.patterns):
             rule_score = rule.score
             if rule.rule_id == "CRED_SHADOW_ACCESS":
                 u_low = event.user.strip().lower()

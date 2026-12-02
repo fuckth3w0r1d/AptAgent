@@ -130,7 +130,7 @@ class TestV8PhaseB(unittest.TestCase):
         lock = threading.Lock()
         vote_idx = 0
 
-        def _benign_4_of_5(**kwargs: object) -> LLMResponse:
+        def _benign_4_of_5(**kwargs: object) -> CallOutcome:
             nonlocal vote_idx
             del kwargs
             with lock:
@@ -140,9 +140,9 @@ class TestV8PhaseB(unittest.TestCase):
                 d = {"verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.7}
             else:
                 d = {"verdict": "benign", "confirmed_clusters": [], "confidence": 0.9}
-            return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
+            return CallOutcome(response=LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d))
 
-        with mock.patch.object(client, "chat_completion", side_effect=_benign_4_of_5):
+        with mock.patch.object(client, "chat_completion_outcome", side_effect=_benign_4_of_5):
             pred, calls, _ = runner.run()
         self.assertIsNotNone(pred)
         assert pred is not None
@@ -169,13 +169,13 @@ class TestV8PhaseB(unittest.TestCase):
         lock = threading.Lock()
         ver_calls = 0
 
-        def _dispatch(**kwargs: object) -> LLMResponse:
+        def _dispatch(**kwargs: object) -> CallOutcome:
             nonlocal ver_calls
             msgs = kwargs.get("messages")
             sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
             if "first-pass incident triage" in sys_txt:
                 d = {"verdict": "attack", "confirmed_clusters": ["C001", "C002"], "confidence": 0.9}
-                return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
+                return CallOutcome(response=LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d))
             if "adversarial DFIR precision reviewer" in sys_txt:
                 with lock:
                     cur = ver_calls
@@ -186,14 +186,14 @@ class TestV8PhaseB(unittest.TestCase):
                     d = {"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001", "C002", "C005"], "confidence": 0.9}
                 else:
                     d = {"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9}
-                return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
+                return CallOutcome(response=LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d))
             if "tactic classification specialist" in sys_txt:
                 d = {"tactics": [{"ta": "TA0002", "confidence": 0.95, "evidence_aliases": ["E1"]}]}
-                return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
+                return CallOutcome(response=LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d))
             d = {"action": "finalize", "verdict": "attack", "confirmed_clusters": ["C001", "C002"], "confidence": 0.9}
-            return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
+            return CallOutcome(response=LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d))
 
-        with mock.patch.object(client, "chat_completion", side_effect=_dispatch):
+        with mock.patch.object(client, "chat_completion_outcome", side_effect=_dispatch):
             pred, _, _ = runner.run()
         self.assertIsNotNone(pred)
         assert pred is not None
@@ -423,9 +423,9 @@ class TestV8PhaseB(unittest.TestCase):
                         "attack_summary": "Routine admin noise dismissal",
                         "confidence": 0.85,
                     }
-                return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
+                return CallOutcome(response=LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d))
 
-            with mock.patch.object(client, "chat_completion", side_effect=_dispatch):
+            with mock.patch.object(client, "chat_completion_outcome", side_effect=_dispatch):
                 pred, _, _ = runner.run()
             self.assertIsNotNone(pred)
             assert pred is not None
@@ -465,16 +465,18 @@ class TestV8PhaseB(unittest.TestCase):
             attack_summary="test",
             confidence=0.9,
         )
-        ver_resp = LLMResponse(
-            json.dumps({"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9}),
-            "deepseek-v4.1-flash",
-            "low",
-            200,
-            40,
-            0.001,
-            {"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9},
+        ver_resp = CallOutcome(
+            response=LLMResponse(
+                json.dumps({"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9}),
+                "deepseek-v4.1-flash",
+                "low",
+                200,
+                40,
+                0.001,
+                {"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9},
+            )
         )
-        with mock.patch.object(client, "chat_completion", return_value=ver_resp):
+        with mock.patch.object(client, "chat_completion_outcome", return_value=ver_resp):
             kept, extra, excl, _ = runner._run_verifier_vote(proposal)
         self.assertEqual([c.cluster_id for c in kept], ["C001"])
         self.assertEqual(extra, ["ex-keep"])
@@ -503,7 +505,7 @@ class TestV8PhaseB(unittest.TestCase):
         )
         seen_ver_prompts: list[str] = []
 
-        def _dispatch(*args: object, **kwargs: object) -> LLMResponse:
+        def _dispatch(*args: object, **kwargs: object) -> CallOutcome:
             del args
             msgs = kwargs.get("messages")
             sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
@@ -522,9 +524,9 @@ class TestV8PhaseB(unittest.TestCase):
                     "exclude_event_aliases": ["E2"],
                     "confidence": 0.7,
                 }
-            return LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d)
+            return CallOutcome(response=LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d))
 
-        with mock.patch.object(client, "chat_completion", side_effect=_dispatch):
+        with mock.patch.object(client, "chat_completion_outcome", side_effect=_dispatch):
             pred, _, _ = runner.run()
         self.assertIsNotNone(pred)
         assert pred is not None

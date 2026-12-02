@@ -84,52 +84,6 @@ class NormalizedEvent:
         except (OverflowError, OSError, ValueError):
             return "-"
 
-    def action_bucket(self) -> str:
-        et = self.event_type.lower()
-        target_name = (
-            self.target_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if self.target_path
-            else ""
-        )
-        short_user = (
-            self.user.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if self.user
-            else ""
-        )
-        if "process:create" in et or et in {"sysmon:1", "winsec:4688"}:
-            return "PROC_CREATE"
-        if "process:terminate" in et or et in {"sysmon:5", "winsec:4689"}:
-            return "PROC_TERM"
-        if "process:open" in et or et == "sysmon:10":
-            return f"PROC_OPEN:{target_name}"
-        if "thread:remote_create" in et or et == "sysmon:8":
-            return f"REMOTE_THREAD:{target_name}"
-        if "module:load" in et or et == "sysmon:7":
-            return f"MOD_LOAD:{target_name}"
-        if "file:" in et or et in {"sysmon:11", "sysmon:23", "sysmon:26"}:
-            return f"FILE:{target_name}"
-        if "flow:" in et or et == "sysmon:3":
-            return f"FLOW:{self.dst_ip}:{self.dst_port}"
-        if et == "sysmon:22":
-            return f"DNS:{self.domain.lower()}"
-        if "user_session:login" in et or et == "winsec:4624":
-            return f"LOGIN:{short_user}"
-        if self.source_type == "syslog":
-            low_sum = self.summary.lower()
-            if "session opened" in low_sum or "accepted " in low_sum or "new session " in low_sum:
-                return f"LOGIN:{short_user}"
-        if et == "winsec:4625":
-            return f"LOGIN_FAIL:{short_user}"
-        if et in {"winsec:4768", "winsec:4769", "winsec:4771"}:
-            return f"KERBEROS:{target_name or short_user}"
-        if "user_session:logout" in et or et in {"winsec:4634", "winsec:4647"}:
-            return f"LOGOUT:{short_user}"
-        if "registry:" in et or et in {"sysmon:12", "sysmon:13", "sysmon:14"}:
-            return f"REG:{target_name}"
-        if self.source_type.startswith("zeek_"):
-            return f"ZEEK:{self.uid or self.dst_ip}"
-        return f"{self.event_type or self.source_type}:{target_name or self.dst_ip}"
-
     def searchable_text(self) -> str:
         parts = [
             self.event_type,
@@ -285,20 +239,6 @@ class CandidateHit:
     tactics: tuple[str, ...] = ()
     reason: str = ""
     tags: tuple[str, ...] = ()
-
-
-@dataclass(slots=True)
-class AttackChain:
-    chain_id: str
-    host: str
-    start_ts: float | None
-    end_ts: float | None
-    score: float
-    seed_ids: list[str] = field(default_factory=list)
-    member_ids: list[str] = field(default_factory=list)
-    tactic_candidates: dict[str, list[tuple[str, float]]] = field(default_factory=dict)
-    reasons: list[str] = field(default_factory=list)
-    hosts: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

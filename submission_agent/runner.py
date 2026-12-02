@@ -2,18 +2,20 @@ from __future__ import annotations
 
 import contextlib
 import json
+import multiprocessing
 import sys
 import threading
+import time
 import traceback
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
 from submission_agent.config import PipelineConfig, RuntimeEnv
+from submission_agent.graph import ScenarioEntityGraph
 from submission_agent.llm import BudgetTracker, OpenAICompatClient
 from submission_agent.novelty import CrossScenarioBaseline
-from submission_agent.parsers import iter_raw_records_grouped, load_valid_id_set
+from submission_agent.parsers import load_valid_id_set
 from submission_agent.pipeline import AnalyzerRegistry, ScenarioRunContext
 from submission_agent.pipeline.novelty_cluster import NoveltyClusterAnalyzer
 from submission_agent.utils.logging_utils import get_logger
@@ -27,6 +29,22 @@ OPENAI_API_KEY = _INITIAL_ENV.openai_api_key
 OPENAI_MODEL = _INITIAL_ENV.openai_models
 ANSWER_PATH = _INITIAL_ENV.answer_path
 DATA_PATH = _INITIAL_ENV.data_path
+_PROCESS_GRAPH_MIN_INDEX_BYTES = 1_000_000
+
+
+def _build_graph_worker(
+    args: tuple[str, str, str, CrossScenarioBaseline, float],
+) -> tuple[ScenarioEntityGraph, float]:
+    scenario_name, index_str, data_str, baseline_slice, budget_seconds = args
+    t0 = time.monotonic()
+    graph = ScenarioEntityGraph.build(
+        scenario_name=scenario_name,
+        index_path=Path(index_str),
+        data_dir=Path(data_str),
+        baseline=baseline_slice,
+        deadline=t0 + max(15.0, budget_seconds),
+    )
+    return graph, time.monotonic() - t0
 
 
 def discover_scenarios(data_root: Path) -> list[tuple[str, Path, Path]]:
@@ -38,14 +56,6 @@ def discover_scenarios(data_root: Path) -> list[tuple[str, Path, Path]]:
         if data_dir.is_dir():
             scenarios.append((index_path.parent.name, index_path, data_dir))
     return scenarios
-
-
-def load_indexed_records(
-    index_path: Path,
-    data_dir: Path,
-) -> Iterator[tuple[str, dict[str, Any]]]:
-    for ref, record in iter_raw_records_grouped(index_path, data_dir):
-        yield ref.physical_id, record
 
 
 def write_prediction_atomic(path: Path, prediction: dict[str, Any]) -> None:
@@ -181,11 +191,13 @@ def run_scenarios(
     use_prior = bool(cfg.detectors.get("use_a_board_prior", True))
     max_workers_raw = cfg.detectors.get("baseline_workers")
     max_workers = int(max_workers_raw) if max_workers_raw is not None else None
+    baseline_deadline = time.monotonic() + min(300.0, max(60.0, budget.remaining_seconds * 0.20))
     try:
         baseline = CrossScenarioBaseline.build(
             scenarios,
             use_prior=use_prior,
             max_workers=max_workers,
+            deadline=baseline_deadline,
         )
     except Exception as err:
         logger.error("跨场景基线构建异常，降级为空基线: %s", err)
@@ -207,6 +219,20 @@ def run_scenarios(
     analyzer = AnalyzerRegistry.create(cfg.analyzer)
     ta_limit = int(cfg.output.get("ta_evidence_limit", 3))
     scenario_workers = min(max(1, int(cfg.scenario_workers)), total)
+
+    use_process_graphs = (
+        scenario_workers > 1
+        and total > 1
+        and cfg.analyzer == "novelty_cluster"
+        and any(idx_p.stat().st_size >= _PROCESS_GRAPH_MIN_INDEX_BYTES for _, idx_p, _ in scenarios)
+    )
+    graph_pool: ProcessPoolExecutor | None = None
+    if use_process_graphs:
+        with contextlib.suppress(Exception):
+            graph_pool = ProcessPoolExecutor(
+                max_workers=scenario_workers,
+                mp_context=multiprocessing.get_context("spawn"),
+            )
 
     state_lock = threading.Lock()
     remaining_counter = total
@@ -249,6 +275,26 @@ def run_scenarios(
                 scenario_time_limit,
                 budget.execution_tier(remaining, scenario_workers=scenario_workers),
             )
+            prebuilt_graph: ScenarioEntityGraph | None = None
+            prebuilt_graph_s = 0.0
+            if (
+                graph_pool is not None
+                and index_path.is_file()
+                and index_path.stat().st_size >= _PROCESS_GRAPH_MIN_INDEX_BYTES
+            ):
+                rem_s = budget.remaining_seconds
+                graph_budget_s = max(15.0, min(rem_s - 5.0, scenario_time_limit * 0.65))
+                try:
+                    fut = graph_pool.submit(
+                        _build_graph_worker,
+                        (name, str(index_path), str(data_dir), baseline.slice_for_scenario(name), graph_budget_s),
+                    )
+                    prebuilt_graph, prebuilt_graph_s = fut.result()
+                except Exception as err:
+                    logger.warning("[%s] 进程池构图失败，回退至线程内构图: %s", name, err)
+                    prebuilt_graph = None
+                    prebuilt_graph_s = 0.0
+
             ctx = ScenarioRunContext(
                 scenario_name=name,
                 index_path=index_path,
@@ -262,6 +308,8 @@ def run_scenarios(
                 trace_dir=trace_dir,
                 cross_scenario_baseline=baseline,
                 remaining_scenarios=remaining,
+                prebuilt_graph=prebuilt_graph,
+                prebuilt_graph_seconds=prebuilt_graph_s,
             )
             result = analyzer.analyze(ctx)
             try:
@@ -318,23 +366,27 @@ def run_scenarios(
                 completed_spent_cny += scenario_spent_reported
                 remaining_counter = max(0, remaining_counter - 1)
 
-    if scenario_workers > 1 and total > 1:
-        with ThreadPoolExecutor(max_workers=scenario_workers) as pool:
-            futures = [
-                pool.submit(_run_one, idx, name, index_path, data_dir)
-                for idx, (name, index_path, data_dir) in enumerate(scenarios)
-            ]
-            for fut in as_completed(futures):
-                name, failed, meta = fut.result()
+    try:
+        if scenario_workers > 1 and total > 1:
+            with ThreadPoolExecutor(max_workers=scenario_workers) as pool:
+                futures = [
+                    pool.submit(_run_one, idx, name, index_path, data_dir)
+                    for idx, (name, index_path, data_dir) in enumerate(scenarios)
+                ]
+                for fut in as_completed(futures):
+                    name, failed, meta = fut.result()
+                    if failed:
+                        failures += 1
+                    run_meta[name] = meta
+        else:
+            for idx, (name, index_path, data_dir) in enumerate(scenarios):
+                s_name, failed, meta = _run_one(idx, name, index_path, data_dir)
                 if failed:
                     failures += 1
-                run_meta[name] = meta
-    else:
-        for idx, (name, index_path, data_dir) in enumerate(scenarios):
-            s_name, failed, meta = _run_one(idx, name, index_path, data_dir)
-            if failed:
-                failures += 1
-            run_meta[s_name] = meta
+                run_meta[s_name] = meta
+    finally:
+        if graph_pool is not None:
+            graph_pool.shutdown(wait=True, cancel_futures=False)
 
     mark_done(answer_root)
     logger.info("Finished all scenarios. Budget snapshot: %s", budget.snapshot())

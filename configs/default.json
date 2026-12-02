@@ -12,13 +12,11 @@
     "use_a_board_prior": true
   },
   "harness": {
-    "enable_agent_harness": true,
     "max_clusters_in_prompt": 75,
     "max_events_in_adjudicator": 120
   },
   "llm": {
     "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-    "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
     "reasoning_effort": "low",
     "timeout_seconds": 120,
     "high_effort_timeout_seconds": 210,
@@ -27,34 +25,10 @@
     "max_tokens": 3072,
     "temperature": 0.0,
     "roles": {
-      "investigator": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "reasoning_effort": "low",
-        "max_tokens": 3072
-      },
-      "triage": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "reasoning_effort": "low",
-        "max_tokens": 3072
-      },
       "adjudicator": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "reasoning_effort": "low",
         "max_tokens": 4608
       },
-      "verifier": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "reasoning_effort": "low",
-        "max_tokens": 3072
-      },
       "ta_specialist": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "reasoning_effort": "low",
         "max_tokens": 3584
       }
     }

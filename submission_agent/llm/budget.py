@@ -57,13 +57,6 @@ class BudgetTracker:
             committed = self._usage.spent_cny + self._usage.reserved_cny
             return max(0.0, self.effective_budget_cny - committed)
 
-    def can_spend(self, estimated_cny: float, *, min_remaining_seconds: float = 15.0) -> bool:
-        if self.remaining_seconds < min_remaining_seconds:
-            return False
-        est = max(0.0, float(estimated_cny))
-        with self._lock:
-            return (self._usage.spent_cny + self._usage.reserved_cny + est) <= self.effective_budget_cny
-
     def reserve(
         self,
         estimated_cny: float,
@@ -163,14 +156,6 @@ class BudgetTracker:
         if avg_cny < 0.25 or eff_time < 140.0:
             return 2
         return 1
-
-    def record_usage(
-        self,
-        model_name: str,
-        prompt_tokens: int,
-        completion_tokens: int,
-    ) -> float:
-        return self.settle(0.0, model_name, prompt_tokens, completion_tokens)
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:

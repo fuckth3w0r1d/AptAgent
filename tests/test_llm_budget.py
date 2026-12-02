@@ -53,10 +53,12 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
 
     def test_budget_tracker_hard_cap(self) -> None:
         tracker = BudgetTracker(max_budget_cny=1.0, total_time_limit_seconds=600.0)
-        self.assertTrue(tracker.can_spend(0.5))
-        tracker.record_usage("hy4", 100_000, 10_000)  # 0.6 + 0.18 = 0.78 CNY
+        res = tracker.reserve(0.5)
+        self.assertIsNotNone(res)
+        assert res is not None
+        tracker.settle(res, "hy4", 100_000, 10_000)
         self.assertAlmostEqual(tracker.spent_cny, 0.78, places=4)
-        self.assertFalse(tracker.can_spend(0.30))
+        self.assertIsNone(tracker.reserve(0.30))
 
     def test_extract_json_object(self) -> None:
         fenced = 'Here is result:\n```json\n{"confirmed_physical_ids": ["pr-1"], "ta_physical_ids": {}}\n```'
@@ -91,18 +93,18 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
             fp=io.BytesIO(err_body),
         )
         with mock.patch("urllib.request.urlopen", side_effect=http_err) as mocked:
-            r1 = client.chat_completion(
+            r1 = client.chat_completion_outcome(
                 model="deepseek-v4.1-flash",
                 messages=[{"role": "user", "content": "hi"}],
                 reasoning_effort="none",
             )
-            r2 = client.chat_completion(
+            r2 = client.chat_completion_outcome(
                 model="deepseek-v4.1-flash",
                 messages=[{"role": "user", "content": "hi again"}],
                 reasoning_effort="low",
             )
-            self.assertIsNone(r1)
-            self.assertIsNone(r2)
+            self.assertIsNone(r1.response)
+            self.assertIsNone(r2.response)
             self.assertIn("deepseek-v4.1-flash", client.unavailable_models)
             self.assertEqual(mocked.call_count, 1)
 
