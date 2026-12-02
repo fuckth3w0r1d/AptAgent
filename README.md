@@ -50,7 +50,7 @@ uv run python scripts/build_holdout_eval.py
 make eval DATA_DIR=data/holdout_fullbg PROFILE=default
 
 # 打包线上提交镜像（{IMAGE_NAME}_{TAG}.tar）
-make package IMAGE_NAME=apt-agent TAG=v5 TARGET_PLATFORM=linux/amd64
+make package IMAGE_NAME=apt-agent TAG=v6 TARGET_PLATFORM=linux/amd64
 ```
 
 详细文档：

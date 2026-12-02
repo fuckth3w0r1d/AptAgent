@@ -270,11 +270,254 @@ class TestNoveltyAndEntityGraph(unittest.TestCase):
         b = CrossScenarioBaseline(num_online_scenarios=21, num_prior_scenarios=3)
         h_bg = hash_template("bg-tpl")
         h_shared_atk = hash_template("atk-tpl")
+        h_freq_unique = hash_template("unique-freq-atk")
         b.online_df[h_bg] = 10
-        b.per_scenario_counts["s1"] = {h_bg: 2, h_shared_atk: 1}
+        b.per_scenario_counts["s1"] = {h_bg: 2, h_shared_atk: 1, h_freq_unique: 15}
         b.online_df[h_shared_atk] = 2
+        b.online_df[h_freq_unique] = 1
         self.assertEqual(b.novelty_score("s1", h_bg), 0.0)
         self.assertGreater(b.novelty_score("s1", h_shared_atk), 0.5)
+        self.assertGreater(b.novelty_score("s1", h_freq_unique), 0.5)
+
+    def test_shared_external_ip_does_not_merge_unrelated_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            h1 = data_dir / "H1.example.local"
+            h2 = data_dir / "H2.example.local"
+            h3 = data_dir / "H3.example.local"
+            net = data_dir / "SENSOR-NET-01"
+            for d in (h1, h2, h3, net):
+                d.mkdir(parents=True)
+
+            def _proc_and_flow(host: str, oid: str, img: str, dst_ip: str, ts_ms: int) -> list[str]:
+                return [
+                    json.dumps(
+                        {
+                            "timestamp_ms": ts_ms,
+                            "hostname": host,
+                            "object": "PROCESS",
+                            "action": "CREATE",
+                            "objectID": oid,
+                            "pid": 100,
+                            "principal": "alice",
+                            "properties": {"image_path": img, "command_line": img},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "timestamp_ms": ts_ms + 1000,
+                            "hostname": host,
+                            "object": "FLOW",
+                            "action": "CONNECT",
+                            "actorID": oid,
+                            "pid": 100,
+                            "principal": "alice",
+                            "properties": {
+                                "image_path": img,
+                                "src_ip": "10.0.0.10",
+                                "src_port": 51000,
+                                "dst_ip": dst_ip,
+                                "dst_port": 443,
+                                "direction": "OUTBOUND",
+                            },
+                        }
+                    ),
+                ]
+
+            (h1 / "ecar.json").write_text(
+                "\n".join(_proc_and_flow("H1", "o1", r"C:\Apps\a.exe", "93.184.220.29", 1704100000000)) + "\n",
+                encoding="utf-8",
+            )
+            (h2 / "ecar.json").write_text(
+                "\n".join(_proc_and_flow("H2", "o2", r"C:\Apps\b.exe", "93.184.220.29", 1704100000000)) + "\n",
+                encoding="utf-8",
+            )
+            (h3 / "ecar.json").write_text(
+                "\n".join(_proc_and_flow("H3", "o3", r"C:\Apps\c.exe", "93.184.220.29", 1704100000000)) + "\n",
+                encoding="utf-8",
+            )
+            (net / "ssl.json").write_text(
+                json.dumps(
+                    {
+                        "ts": 1704100001.5,
+                        "uid": "CZ1",
+                        "id.orig_h": "10.0.0.99",
+                        "id.orig_p": 55555,
+                        "id.resp_h": "93.184.220.29",
+                        "id.resp_p": 443,
+                        "server_name": "cdn.example.net",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            idx = {
+                "p1": {"filepath": "data/H1.example.local/ecar.json", "linenumber": 1},
+                "p2": {"filepath": "data/H1.example.local/ecar.json", "linenumber": 2},
+                "p3": {"filepath": "data/H2.example.local/ecar.json", "linenumber": 1},
+                "p4": {"filepath": "data/H2.example.local/ecar.json", "linenumber": 2},
+                "p5": {"filepath": "data/H3.example.local/ecar.json", "linenumber": 1},
+                "p6": {"filepath": "data/H3.example.local/ecar.json", "linenumber": 2},
+                "z1": {"filepath": "data/SENSOR-NET-01/ssl.json", "linenumber": 1},
+            }
+            idx_path = root / "Label_Index.json"
+            idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+            graph = ScenarioEntityGraph.build(
+                scenario_name="s",
+                index_path=idx_path,
+                data_dir=data_dir,
+                baseline=CrossScenarioBaseline(num_online_scenarios=1),
+            )
+            max_hosts = max(len(c.hosts) for c in graph.clusters)
+            self.assertEqual(max_hosts, 1)
+
+    def test_interactive_windows_powershell_does_not_merge_benign_children(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            hdir = data_dir / "WKS-01.example.local"
+            hdir.mkdir(parents=True)
+            lines = [
+                json.dumps(
+                    {
+                        "timestamp_ms": 1704100000000,
+                        "hostname": "WKS-01",
+                        "object": "PROCESS",
+                        "action": "CREATE",
+                        "objectID": "oid-ps",
+                        "pid": 200,
+                        "principal": "alice",
+                        "properties": {
+                            "image_path": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                            "parent_image_path": r"C:\Windows\explorer.exe",
+                            "command_line": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoExit",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp_ms": 1704100010000,
+                        "hostname": "WKS-01",
+                        "object": "PROCESS",
+                        "action": "CREATE",
+                        "objectID": "oid-git",
+                        "actorID": "oid-ps",
+                        "pid": 201,
+                        "ppid": 200,
+                        "principal": "alice",
+                        "properties": {
+                            "image_path": r"C:\Program Files\Git\cmd\git.exe",
+                            "parent_image_path": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                            "command_line": "git status",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp_ms": 1704100020000,
+                        "hostname": "WKS-01",
+                        "object": "PROCESS",
+                        "action": "CREATE",
+                        "objectID": "oid-k8s",
+                        "actorID": "oid-ps",
+                        "pid": 202,
+                        "ppid": 200,
+                        "principal": "alice",
+                        "properties": {
+                            "image_path": r"C:\Program Files\kubectl\kubectl.exe",
+                            "parent_image_path": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                            "command_line": "kubectl get pods",
+                        },
+                    }
+                ),
+            ]
+            (hdir / "ecar.json").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            idx = {f"p{i}": {"filepath": "data/WKS-01.example.local/ecar.json", "linenumber": i} for i in range(1, 4)}
+            idx_path = root / "Label_Index.json"
+            idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+            graph = ScenarioEntityGraph.build(
+                scenario_name="s",
+                index_path=idx_path,
+                data_dir=data_dir,
+                baseline=CrossScenarioBaseline(num_online_scenarios=1),
+            )
+            self.assertGreaterEqual(len(graph.clusters), 2)
+            for c in graph.clusters:
+                self.assertLessEqual(len(c.process_keys), 1)
+
+    def test_kerberoast_local_freq_and_high_signal_repeat_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            dc_dir = data_dir / "DC-01.example.local"
+            dc_dir.mkdir(parents=True)
+
+            def _ev_4769(ts: str, svc: str, ip: str, user: str) -> str:
+                return (
+                    '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+                    f'<System><EventID>4769</EventID><TimeCreated SystemTime="{ts}"/><Computer>DC-01</Computer></System>'
+                    f'<EventData><Data Name="TargetUserName">{user}</Data>'
+                    f'<Data Name="ServiceName">{svc}</Data>'
+                    f'<Data Name="TicketEncryptionType">0x17</Data>'
+                    f'<Data Name="IpAddress">{ip}</Data></EventData></Event>'
+                )
+
+            xml_events = [
+                _ev_4769("2025-01-01T10:00:01Z", "common_svc", "10.0.0.10", "u1"),
+                _ev_4769("2025-01-01T10:00:02Z", "common_svc", "10.0.0.11", "u2"),
+                _ev_4769("2025-01-01T10:00:03Z", "rare_sql_svc", "10.0.0.20", "attacker"),
+            ]
+            (dc_dir / "windows_event_security.xml").write_text(
+                "<Events>\n" + "\n".join(xml_events) + "\n</Events>",
+                encoding="utf-8",
+            )
+            ecar_lines = [
+                json.dumps(
+                    {
+                        "timestamp_ms": 1735725610000 + i * 60000,
+                        "hostname": "DC-01",
+                        "object": "PROCESS",
+                        "action": "CREATE",
+                        "objectID": f"oid-r{i}",
+                        "pid": 900 + i,
+                        "principal": "attacker",
+                        "properties": {
+                            "image_path": r"C:\Windows\System32\wevtutil.exe",
+                            "command_line": f"wevtutil.exe cl Security {i}",
+                        },
+                    }
+                )
+                for i in range(3)
+            ]
+            (dc_dir / "ecar.json").write_text("\n".join(ecar_lines) + "\n", encoding="utf-8")
+            idx = {
+                "k1": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 1},
+                "k2": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 2},
+                "k3": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 3},
+                "e1": {"filepath": "data/DC-01.example.local/ecar.json", "linenumber": 1},
+                "e2": {"filepath": "data/DC-01.example.local/ecar.json", "linenumber": 2},
+                "e3": {"filepath": "data/DC-01.example.local/ecar.json", "linenumber": 3},
+            }
+            idx_path = root / "Label_Index.json"
+            idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+            graph = ScenarioEntityGraph.build(
+                scenario_name="s",
+                index_path=idx_path,
+                data_dir=data_dir,
+                baseline=CrossScenarioBaseline(num_online_scenarios=1),
+            )
+            self.assertNotIn("k1", graph.rule_hits_by_id)
+            self.assertNotIn("k2", graph.rule_hits_by_id)
+            self.assertIn("k3", graph.rule_hits_by_id)
+            self.assertGreaterEqual(graph.rule_hits_by_id["k3"][0].score, 0.90)
+            merged_e = [c for c in graph.clusters if "e1" in c.event_ids]
+            self.assertEqual(len(merged_e), 1)
+            self.assertTrue({"e1", "e2", "e3"}.issubset(set(merged_e[0].event_ids)))
+            self.assertEqual(merged_e[0].repeat_count, 3)
 
 
 if __name__ == "__main__":

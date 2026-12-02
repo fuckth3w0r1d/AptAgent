@@ -44,8 +44,23 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "INIT_EXT_SSH_LOGIN",
         "DISCOVERY_RECON_TOOLS",
         "LATERAL_REMOTE_EXEC",
+        "LATERAL_WINRM_SESSION",
     }
 )
+
+
+def _is_same_appdata_bundle(image_path: str, dll_path: str) -> bool:
+    if not image_path or not dll_path:
+        return False
+    img = image_path.replace("\\", "/").lower()
+    dll = dll_path.replace("\\", "/").lower()
+    if any(tok in dll for tok in ("/temp/", "/tmp/", "/downloads/", "/public/")):
+        return False
+    if "/appdata/" not in img or "/appdata/" not in dll:
+        return False
+    img_parts = [p for p in img.split("/appdata/", 1)[1].split("/") if p]
+    dll_parts = [p for p in dll.split("/appdata/", 1)[1].split("/") if p]
+    return len(img_parts) >= 3 and len(dll_parts) >= 3 and img_parts[:2] == dll_parts[:2]
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,12 +165,20 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
     UniversalRule(
         rule_id="LATERAL_REMOTE_EXEC",
         reason="Remote execution tool or administrative share lateral movement",
-        score=0.88,
+        score=0.90,
         tactics=("TA0008", "TA0002"),
         patterns=_rx(
             r"\b(?:psexec|paexec|wmiexec|smbexec|atexec|evil-winrm)(?:\.exe|\.py)?\b",
             r"\bnet(?:\.exe)?\s+use\s+\\\\[^\\\s]+\\(?:admin\$|c\$|ipc\$)\b",
             r"\bwinrs(?:\.exe)?\s+-r:",
+        ),
+    ),
+    UniversalRule(
+        rule_id="LATERAL_WINRM_SESSION",
+        reason="PowerShell remote session or remote command invocation",
+        score=0.80,
+        tactics=("TA0008", "TA0002"),
+        patterns=_rx(
             r"\b(?:enter-pssession|invoke-command)\s+-computername\b",
         ),
         exclude_patterns=_rx(
@@ -287,6 +310,12 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 "\\windows\\system32\\services.exe",
                 "\\windows\\system32\\lsass.exe",
                 "\\windows\\system32\\svchost.exe",
+                "\\windows\\system32\\dllhost.exe",
+                "\\windows\\system32\\searchindexer.exe",
+                "\\windows\\system32\\taskhostw.exe",
+                "\\windows\\system32\\wbem\\wmiprvse.exe",
+                "\\programdata\\microsoft\\windows defender\\",
+                "\\program files\\windows defender\\",
             )
         ):
             hits.append(
@@ -310,7 +339,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     physical_id=event.physical_id,
                     detector="universal_rules",
                     rule_id="CRED_KERBEROAST_RC4",
-                    score=0.90,
+                    score=0.78,
                     tactics=("TA0006",),
                     reason=f"RC4 (0x17) Kerberos TGS request for service {svc}",
                 )
@@ -359,7 +388,10 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         return hits
 
     if et in {"eCAR:MODULE:LOAD", "Sysmon:7"}:
-        if _SUSPICIOUS_DLL_PATH_RE.search(event.target_path):
+        if _SUSPICIOUS_DLL_PATH_RE.search(event.target_path) and not _is_same_appdata_bundle(
+            event.image_path,
+            event.target_path,
+        ):
             hits.append(
                 CandidateHit(
                     physical_id=event.physical_id,

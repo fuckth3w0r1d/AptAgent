@@ -178,6 +178,49 @@ class TestParsers(unittest.TestCase):
                 list(iter_normalized_events(idx_oob, data_dir))
             self.assertIn("missing=[5]", str(ctx.exception))
 
+    def test_rfc5424_structured_data_and_rfc3164_year_inference(self) -> None:
+        from datetime import UTC, datetime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "scenario_no_year"
+            data_dir = root / "data"
+            hdir = data_dir / "LNX-01.example.local"
+            hdir.mkdir(parents=True)
+            (hdir / "ecar.json").write_text(
+                json.dumps(
+                    {
+                        "timestamp_ms": 1768000000000,
+                        "hostname": "LNX-01",
+                        "object": "PROCESS",
+                        "action": "CREATE",
+                        "pid": 100,
+                        "properties": {"image_path": "/bin/id", "command_line": "id"},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (hdir / "syslog.log").write_text(
+                '<86>1 2026-01-10T00:00:05Z LNX-01 sshd 777 ID47 [exampleSDID@32473 iut="3" eventSource="App"] Accepted publickey for bob from 198.51.100.9 port 44444 ssh2\n'
+                "Jan 10 00:00:06 LNX-01 sudo[778]: bob : USER=root ; COMMAND=/bin/systemctl stop rsyslog\n",
+                encoding="utf-8",
+            )
+            idx = {
+                "p-ecar": {"filepath": "data/LNX-01.example.local/ecar.json", "linenumber": 1},
+                "p-5424": {"filepath": "data/LNX-01.example.local/syslog.log", "linenumber": 1},
+                "p-3164": {"filepath": "data/LNX-01.example.local/syslog.log", "linenumber": 2},
+            }
+            idx_path = root / "Label_Index.json"
+            idx_path.write_text(json.dumps(idx), encoding="utf-8")
+            events = {e.physical_id: e for e in iter_normalized_events(idx_path, data_dir)}
+            self.assertEqual(events["p-5424"].user, "bob")
+            self.assertEqual(events["p-5424"].src_ip, "198.51.100.9")
+            self.assertEqual(events["p-5424"].extra.get("auth_outcome"), "accepted")
+            self.assertEqual(events["p-3164"].command_line, "/bin/systemctl stop rsyslog")
+            self.assertIsNotNone(events["p-3164"].timestamp)
+            yr = datetime.fromtimestamp(events["p-3164"].timestamp or 0.0, tz=UTC).year
+            self.assertEqual(yr, 2026)
+
 
 if __name__ == "__main__":
     unittest.main()

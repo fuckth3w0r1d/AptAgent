@@ -76,7 +76,7 @@ class CrossScenarioBaseline:
             return baseline
 
         tasks = [(name, str(idx_p), str(data_p)) for name, idx_p, data_p in scenarios]
-        workers = max_workers if max_workers is not None else min(len(tasks), max(1, min(os.cpu_count() or 2, 6)))
+        workers = max_workers if max_workers is not None else min(len(tasks), max(1, min(os.cpu_count() or 2, 4)))
         if workers > 1 and len(tasks) > 1:
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 results = list(pool.map(_scan_scenario_templates, tasks))
@@ -158,6 +158,8 @@ class CrossScenarioBaseline:
                 return 0.0
 
         if lcnt > max_novel_local_count:
+            if other_df == 0 and total_other_scenarios >= 1 and lcnt <= 25:
+                return 0.55
             return 0.0
 
         if other_df == 0:

@@ -15,7 +15,7 @@ from submission_agent.parsers.common import (
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
 _RFC5424_RE = re.compile(
-    r"^(?:<\d+>\d*\s+)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+\S+\s+(.*)$"
+    r"^(?:<\d+>\d*\s+)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+(?:-|(?:\[[^\]]*\])+)\s*(.*)$"
 )
 _RFC3164_RE = re.compile(
     r"^(?:<\d+>)?([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^\s\[:]+)(?:\[(\d+)\])?:\s*(.*)$"
@@ -44,7 +44,12 @@ _SYSLOG_USERMOD_RE = re.compile(
 )
 
 
-def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
+def parse_syslog_record(
+    ref: IndexedRef,
+    raw: dict[str, Any],
+    *,
+    default_year: int = 2024,
+) -> NormalizedEvent:
     line = str(raw.get("raw_text", ""))
     timestamp: float | None = None
     host = normalize_host("", ref.filepath)
@@ -64,7 +69,7 @@ def parse_syslog_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
         m3164 = _RFC3164_RE.match(line)
         if m3164:
             ts_str, raw_host, prog, raw_pid, msg = m3164.groups()
-            timestamp = parse_rfc3164_timestamp(ts_str)
+            timestamp = parse_rfc3164_timestamp(ts_str, default_year=default_year)
             host = normalize_host(raw_host, ref.filepath)
             program = clean_str(prog)
             pid = clean_str(raw_pid)

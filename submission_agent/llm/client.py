@@ -17,11 +17,20 @@ logger = get_logger("aptagent.llm")
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_EXPECTED_JSON_KEYS = frozenset({"verdict", "selected_clusters", "confirmed_clusters", "tactics"})
 _UNSUPPORTED_MODEL_RE = re.compile(
     r"model.*(?:not\s+found|does\s+not\s+exist|unsupported|not\s+supported|unavailable|invalid)"
     r"|(?:supported\s+api\s+model\s+names|unknown\s+model|model_not_found)",
     re.IGNORECASE,
 )
+
+
+def _model_provider_group(model_name: str) -> str:
+    base = model_name.strip().lower().rsplit("/", 1)[-1]
+    if base.startswith("hy"):
+        return "tencent"
+    return "cloudrouter"
 
 
 def _is_unsupported_model_error(status: int, detail: str) -> bool:
@@ -57,7 +66,17 @@ class OpenAICompatClient:
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
         self.unavailable_models: set[str] = set()
+        self._provider_cooldown_until: dict[str, float] = {}
         self._stream_supported = True
+
+    def is_provider_cooling(self, model_name: str) -> bool:
+        grp = _model_provider_group(model_name)
+        until = self._provider_cooldown_until.get(grp, 0.0)
+        return time.monotonic() < until
+
+    def _mark_provider_cooling(self, model_name: str, seconds: float = 20.0) -> None:
+        grp = _model_provider_group(model_name)
+        self._provider_cooldown_until[grp] = time.monotonic() + seconds
 
     def _endpoint(self) -> str:
         if self.base_url.endswith("/chat/completions"):
@@ -118,11 +137,14 @@ class OpenAICompatClient:
         last_err = ""
         use_stream = self._stream_supported
         include_effort = True
-        for attempt in range(self.max_retries + 2):
+        retry_count = 0
+        compat_switches = 0
+        while retry_count <= self.max_retries and compat_switches <= 2:
             remaining_cap = self.budget.remaining_seconds - 5.0
             if max_wait_seconds is not None:
                 remaining_cap = min(remaining_cap, max_wait_seconds)
-            req_timeout = min(self.timeout_seconds, remaining_cap)
+            base_timeout = max(self.timeout_seconds, 160.0) if safe_effort in {"high", "max"} else self.timeout_seconds
+            req_timeout = min(base_timeout, remaining_cap)
             if req_timeout <= 5.0:
                 logger.warning("Skipping LLM call: insufficient remaining time (%.1fs).", req_timeout)
                 return None
@@ -197,9 +219,11 @@ class OpenAICompatClient:
                 ):
                     use_stream = False
                     self._stream_supported = False
+                    compat_switches += 1
                     continue
                 if include_effort and status in (400, 422) and "reasoning_effort" in detail.lower():
                     include_effort = False
+                    compat_switches += 1
                     continue
                 if 400 <= status < 500 and status != 429:
                     if _is_unsupported_model_error(status, detail):
@@ -227,11 +251,14 @@ class OpenAICompatClient:
                     self.budget.record_usage(model, approx_in_tokens, expected_out_tokens)
                     break
 
-            if attempt < self.max_retries:
-                backoff = min(8.0, 1.5 * (2**attempt))
-                logger.info("Retrying LLM call (%d/%d) after %s", attempt + 1, self.max_retries, last_err)
+            if retry_count < self.max_retries:
+                backoff = min(10.0, 2.0 * (2**retry_count))
+                logger.info("Retrying LLM call (%d/%d) after %s", retry_count + 1, self.max_retries, last_err)
                 time.sleep(backoff)
+            retry_count += 1
 
+        if last_err.startswith(("HTTP 5", "HTTP 429", "URLError", "OSError")):
+            self._mark_provider_cooling(model)
         logger.warning("LLM call failed after retries (model=%s, err=%s)", model, last_err)
         return None
 
@@ -326,35 +353,69 @@ def strip_thinking_tags(text: str) -> str:
     return cleaned.strip()
 
 
+def _try_parse_json_dict(raw: str) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    for candidate in (raw, _TRAILING_COMMA_RE.sub(r"\1", raw)):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _scan_balanced_json_dicts(text: str) -> list[dict[str, Any]]:
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                found.append(obj)
+                pos = end
+                continue
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
+    return found
+
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
     if not text:
         return None
     stripped = strip_thinking_tags(text)
     if not stripped:
         return None
-    try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
+    direct = _try_parse_json_dict(stripped)
+    if direct is not None:
+        return direct
 
-    block_match = _JSON_BLOCK_RE.search(stripped)
-    if block_match:
-        try:
-            parsed = json.loads(block_match.group(1))
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
+    for match in _JSON_BLOCK_RE.finditer(stripped):
+        parsed = _try_parse_json_dict(match.group(1))
+        if parsed is not None:
+            return parsed
+
+    fallback_dict: dict[str, Any] | None = None
+    for candidate_text in (stripped, _TRAILING_COMMA_RE.sub(r"\1", stripped)):
+        dicts = _scan_balanced_json_dicts(candidate_text)
+        if dicts:
+            for obj in reversed(dicts):
+                if any(k in obj for k in _EXPECTED_JSON_KEYS):
+                    return obj
+            if fallback_dict is None:
+                fallback_dict = dicts[-1]
+    if fallback_dict is not None:
+        return fallback_dict
 
     start = stripped.find("{")
     end = stripped.rfind("}")
     if start != -1 and end > start:
-        try:
-            parsed = json.loads(stripped[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
+        return _try_parse_json_dict(stripped[start : end + 1])
     return None

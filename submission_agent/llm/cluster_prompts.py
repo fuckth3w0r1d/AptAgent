@@ -54,9 +54,9 @@ SYSTEM_EVENT_ADJUDICATOR_PROMPT = (
     "2. TA0001 (Initial Access): emit ONLY when logs directly contain an external entry/delivery event (external web exploit request, phishing SMTP, external SSH/RDP login). Do NOT emit TA0001 when logs only show a local user login or running a local downloaded file (that is TA0002).\n"
     "3. TA0003 (Persistence): emit ONLY when logs directly show persistence installation or persistence trigger (Scheduled Task 4698/schtasks, Registry Run/IFEO, Service creation, Cron/systemd unit, SSH authorized_keys, or repeated implant modification of a system/security binary). Do NOT emit TA0003 merely for DLL sideloading (TA0005+TA0002) or a one-off batch loop.\n"
     "4. TA0112 (Defense Impairment) vs TA0005 (Stealth) vs TA0011 (C2): active disabling/clearing/tampering of security controls, firewalls, audit logs (wevtutil cl, stopping rsyslog/ufw/auditd, tampering/inspecting security appliance binaries/configs) => TA0112. DLL sideloading, masquerading, obfuscation, process injection, or wiping/manipulating crash dumps or shell history => TA0005. Bare-IP TLS/self-signed certs or external beaconing => TA0011 (NOT TA0005).\n"
-    "5. For EACH emitted tactic, provide up to 3 evidence_aliases ranked by certainty, preferring DIVERSE attack steps and DIVERSE log sources (e.g., eCAR + Sysmon + WinSec/Zeek/syslog) because only the top 3 candidates are checked and hitting 1 gold record suffices.\n"
+    "5. For EACH emitted tactic, provide 3 distinct evidence_aliases whenever possible (never repeat the same alias!), ranked by certainty and preferring DIVERSE attack steps and DIVERSE log sources (e.g., eCAR + Sysmon + WinSec/Zeek/syslog) because only the top 3 candidates are checked and hitting 1 gold record suffices.\n"
     "\n"
-    "Return ONLY valid JSON:\n"
+    "Return ONLY a single valid JSON object (no markdown fences, no commentary, no trailing commas):\n"
     "{\n"
     '  "verdict": "attack" | "benign",\n'
     '  "confirmed_clusters": ["C001"],\n'
@@ -99,6 +99,7 @@ def build_event_adjudicator_messages(
     borderline_clusters: list[EntityCluster],
     triage_summary: str,
     max_events: int = 120,
+    untriaged: bool = False,
 ) -> tuple[list[dict[str, str]], dict[str, str], dict[str, str]]:
     alias_to_pid: dict[str, str] = {}
     alias_to_cluster: dict[str, str] = {}
@@ -137,14 +138,22 @@ def build_event_adjudicator_messages(
 
     sel_budget = max(80, max_events - 25 * min(len(borderline_clusters), 2))
     per_sel = max(35, sel_budget // max(1, len(selected_clusters)))
+    primary_tag = "CANDIDATE" if untriaged else "SELECTED"
     for c in selected_clusters:
-        _emit_cluster(c, tag="SELECTED", limit=per_sel)
+        _emit_cluster(c, tag=primary_tag, limit=per_sel)
     for c in borderline_clusters[:2]:
         _emit_cluster(c, tag="BORDERLINE", limit=25)
 
+    untriaged_note = (
+        "NOTE: These candidate clusters were NOT pre-filtered by triage; some or ALL of them may be benign enterprise noise. "
+        "Return verdict=\"benign\" if no genuine cyberattack is present.\n"
+        if untriaged
+        else ""
+    )
     user_text = (
         f"Scenario: {scenario_name}\n"
-        f"Triage hypothesis: {triage_summary or '-'}\n\n"
+        f"Triage hypothesis: {triage_summary or '-'}\n"
+        f"{untriaged_note}\n"
         f"<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>\n\n"
         "Verify the malicious clusters/events and return grounded ATT&CK v19 tactics with top-3 diverse evidence aliases per tactic."
     )

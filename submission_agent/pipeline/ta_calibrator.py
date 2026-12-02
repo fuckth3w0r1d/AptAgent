@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
+from submission_agent.novelty.templates import ip_class
 from submission_agent.schema import CandidateHit, NormalizedEvent
 from submission_agent.validation import TACTIC_RE
 
@@ -26,12 +27,103 @@ VALID_ATTACK_V19_TACTICS = frozenset(
         "TA0112",
     }
 )
+_TERM_EVENT_TYPES = frozenset({"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"})
+_EXEC_EVENT_TYPES = frozenset({"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688", "WinPS:4104", "bash_history"})
+_LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 
 
 def _step_bucket(ev: NormalizedEvent) -> tuple[str, str, int]:
     ts_bucket = int((ev.timestamp or 0.0) // 15.0)
     actor = ev.actor_id or ev.object_id or ev.pid or ev.uid or ev.physical_id
     return (ev.host, actor, ts_bucket)
+
+
+def build_semantic_ta_pool(
+    confirmed_ids: list[str],
+    *,
+    events_by_id: dict[str, NormalizedEvent],
+    rule_hits_by_id: dict[str, list[CandidateHit]],
+) -> dict[str, list[str]]:
+    pool: dict[str, list[str]] = defaultdict(list)
+    seen: dict[str, set[str]] = defaultdict(set)
+
+    def _add(ta: str, pid: str) -> None:
+        if ta in VALID_ATTACK_V19_TACTICS and pid not in seen[ta]:
+            seen[ta].add(pid)
+            pool[ta].append(pid)
+
+    for pid in confirmed_ids:
+        for hit in rule_hits_by_id.get(pid, ()):
+            for ta in hit.tactics:
+                _add(ta, pid)
+
+    for pid in confirmed_ids:
+        ev = events_by_id.get(pid)
+        if ev is None:
+            continue
+        et = ev.event_type
+        src = ev.source_type
+        cmd_low = (ev.command_line or "").lower()
+        tgt_low = (ev.target_path or "").lower()
+
+        if et in _EXEC_EVENT_TYPES:
+            _add("TA0002", pid)
+
+        if (
+            (src in {"web_access", "zeek_http"} and ip_class(ev.src_ip) == "ext")
+            or (src == "zeek_smtp" and ip_class(ev.src_ip) == "ext")
+            or (src == "syslog" and ev.action.lower() == "sshd" and ev.extra.get("auth_outcome") == "accepted" and ip_class(ev.src_ip) == "ext")
+        ):
+            _add("TA0001", pid)
+
+        if (
+            et == "WinSec:4698"
+            or (
+                (et.startswith("eCAR:REGISTRY:") or et in {"Sysmon:12", "Sysmon:13", "Sysmon:14"})
+                and any(tok in tgt_low for tok in ("\\currentversion\\run", "\\services\\", "image file execution"))
+            )
+            or any(tok in cmd_low for tok in ("schtasks", "crontab", "authorized_keys", "systemctl enable", "ld.so.preload"))
+        ):
+            _add("TA0003", pid)
+
+        if (
+            (src == "syslog" and ev.action.lower() in {"sudo", "su"})
+            or "sudo " in cmd_low
+        ):
+            _add("TA0004", pid)
+
+        if (
+            et in {"eCAR:MODULE:LOAD", "Sysmon:7", "Sysmon:8", "eCAR:THREAD:REMOTE_CREATE", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:DELETE", "Sysmon:11"}
+            or any(tok in cmd_low for tok in ("-enc", "frombase64string", "history -c", "shred"))
+        ):
+            _add("TA0005", pid)
+
+        if (
+            et == "WinSec:4769"
+            or (et in {"Sysmon:10", "eCAR:PROCESS:OPEN"} and tgt_low.endswith("lsass.exe"))
+            or any(tok in cmd_low for tok in ("lsass", "ntds", "/etc/shadow", "mimikatz", "sekurlsa", "reg save hklm"))
+        ):
+            _add("TA0006", pid)
+
+        if (
+            ((et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}) and ip_class(ev.dst_ip) == "int" and ev.dst_port in _LATERAL_PORTS)
+            or ((et in {"WinSec:4624", "eCAR:USER_SESSION:LOGIN"} or (src == "syslog" and ev.action.lower() == "sshd")) and ip_class(ev.src_ip) == "int")
+        ):
+            _add("TA0008", pid)
+
+        if (
+            ((et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or src.startswith("zeek_")) and ip_class(ev.dst_ip) == "ext")
+            or src == "zeek_x509"
+        ):
+            _add("TA0011", pid)
+
+        if (
+            et == "WinSec:1102"
+            or any(tok in cmd_low for tok in ("wevtutil cl", "wevtutil clear-log", "systemctl stop", "systemctl disable", "iptables -f", "ufw disable", "set-mppreference"))
+        ):
+            _add("TA0112", pid)
+
+    return pool
 
 
 def select_diverse_evidence(
@@ -48,7 +140,7 @@ def select_diverse_evidence(
             seen.add(pid)
             deduped.append(pid)
 
-    if not deduped and fallback_pool:
+    if fallback_pool and len(deduped) < limit:
         for pid in fallback_pool:
             if pid and pid not in seen and pid in events_by_id:
                 seen.add(pid)
@@ -74,7 +166,7 @@ def select_diverse_evidence(
                 gain += 3
             if ev.source_type not in used_sources:
                 gain += 2
-            if ev.event_type not in {"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"}:
+            if ev.event_type not in _TERM_EVENT_TYPES:
                 gain += 1
             if gain > best_gain:
                 best_gain = gain
@@ -108,6 +200,12 @@ def calibrate_llm_tactics(
             for ta in hit.tactics:
                 if ta in VALID_ATTACK_V19_TACTICS and pid not in rule_tactics[ta]:
                     rule_tactics[ta].append(pid)
+
+    semantic_pool = build_semantic_ta_pool(
+        confirmed_ids,
+        events_by_id=events_by_id,
+        rule_hits_by_id=rule_hits_by_id,
+    )
 
     parsed_entries: list[tuple[str, float, list[str]]] = []
     if isinstance(raw_tactics, list):
@@ -149,8 +247,7 @@ def calibrate_llm_tactics(
     non_term_confirmed = [
         pid
         for pid in confirmed_ids
-        if pid in events_by_id
-        and events_by_id[pid].event_type not in {"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"}
+        if pid in events_by_id and events_by_id[pid].event_type not in _TERM_EVENT_TYPES
     ] or confirmed_ids
 
     out: dict[str, list[str]] = {}
@@ -163,21 +260,21 @@ def calibrate_llm_tactics(
         for rpid in rule_tactics.get(ta, ()):
             if rpid not in merged_cands:
                 merged_cands.append(rpid)
+        sem_cands = semantic_pool.get(ta, [])
         if not merged_cands:
-            if ta in HIGH_PRIOR_TACTICS:
-                merged_cands = list(non_term_confirmed[:6])
+            if sem_cands:
+                merged_cands = list(sem_cands[: ta_evidence_limit * 2])
+            elif ta in HIGH_PRIOR_TACTICS:
+                merged_cands = list(non_term_confirmed[: ta_evidence_limit * 2])
             else:
                 continue
-        if ta in HIGH_PRIOR_TACTICS and len(merged_cands) < ta_evidence_limit:
-            for pid in non_term_confirmed:
-                if pid not in merged_cands:
-                    merged_cands.append(pid)
-                if len(merged_cands) >= ta_evidence_limit * 2:
-                    break
+        fallback = list(sem_cands)
+        if ta in HIGH_PRIOR_TACTICS:
+            fallback.extend(non_term_confirmed)
         picked = select_diverse_evidence(
             merged_cands,
             events_by_id=events_by_id,
-            fallback_pool=non_term_confirmed,
+            fallback_pool=fallback,
             limit=ta_evidence_limit,
         )
         if picked:
@@ -188,15 +285,16 @@ def calibrate_llm_tactics(
             picked = select_diverse_evidence(
                 pids,
                 events_by_id=events_by_id,
-                fallback_pool=non_term_confirmed,
+                fallback_pool=semantic_pool.get(ta) or non_term_confirmed,
                 limit=ta_evidence_limit,
             )
             if picked:
                 out[ta] = picked
-    if not out and non_term_confirmed:
+    if not out and semantic_pool.get("TA0002"):
         out["TA0002"] = select_diverse_evidence(
-            non_term_confirmed,
+            semantic_pool["TA0002"],
             events_by_id=events_by_id,
+            fallback_pool=non_term_confirmed,
             limit=ta_evidence_limit,
         )
     return out
@@ -218,6 +316,12 @@ def build_deterministic_tactics(
                 if ta in VALID_ATTACK_V19_TACTICS:
                     by_ta[ta].append((hit.score, pid))
 
+    semantic_pool = build_semantic_ta_pool(
+        confirmed_ids,
+        events_by_id=events_by_id,
+        rule_hits_by_id=rule_hits_by_id,
+    )
+
     out: dict[str, list[str]] = {}
     for ta, scored in sorted(by_ta.items()):
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -225,21 +329,44 @@ def build_deterministic_tactics(
         picked = select_diverse_evidence(
             ranked,
             events_by_id=events_by_id,
+            fallback_pool=semantic_pool.get(ta),
             limit=ta_evidence_limit,
         )
         if picked:
             out[ta] = picked
 
-    if not out:
-        non_term = [
-            pid
-            for pid in confirmed_ids
-            if pid in events_by_id
-            and events_by_id[pid].event_type not in {"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"}
-        ] or confirmed_ids
-        out["TA0002"] = select_diverse_evidence(
-            non_term,
-            events_by_id=events_by_id,
-            limit=ta_evidence_limit,
-        )
+    for ta in ("TA0002", "TA0001", "TA0003", "TA0112"):
+        if ta in out:
+            continue
+        cands = semantic_pool.get(ta)
+        if not cands:
+            continue
+        if ta == "TA0002":
+            picked = select_diverse_evidence(
+                cands,
+                events_by_id=events_by_id,
+                limit=ta_evidence_limit,
+            )
+            if picked:
+                out[ta] = picked
+        elif ta in {"TA0001", "TA0003", "TA0112"}:
+            has_strong = any(
+                events_by_id[pid].event_type in {"WinSec:4698", "WinSec:1102"}
+                or (
+                    events_by_id[pid].source_type == "syslog"
+                    and events_by_id[pid].action.lower() == "sshd"
+                    and ip_class(events_by_id[pid].src_ip) == "ext"
+                )
+                for pid in cands
+                if pid in events_by_id
+            )
+            if has_strong:
+                picked = select_diverse_evidence(
+                    cands,
+                    events_by_id=events_by_id,
+                    limit=ta_evidence_limit,
+                )
+                if picked:
+                    out[ta] = picked
+
     return out

@@ -148,7 +148,22 @@ def iter_raw_records_grouped(
             continue
         grouped[ref.filepath].append(ref)
 
-    for raw_filepath in sorted(grouped):
+    for raw_filepath in sorted(
+        grouped,
+        key=lambda fp: (
+            1
+            if (
+                "syslog" in fp.lower()
+                or (
+                    fp.lower().endswith(".log")
+                    and "web_access" not in fp.lower()
+                    and "access" not in fp.lower()
+                )
+            )
+            else 0,
+            fp,
+        ),
+    ):
         file_refs = grouped[raw_filepath]
         data_path = resolve_data_path(raw_filepath, data_dir)
         suffix = data_path.suffix.lower()

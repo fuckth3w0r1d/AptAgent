@@ -49,13 +49,21 @@ def write_prediction_atomic(path: Path, prediction: dict[str, Any]) -> None:
     rendered = json.dumps(prediction, ensure_ascii=False, indent=2) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(rendered, encoding="utf-8")
-    temporary.replace(path)
+    try:
+        temporary.write_text(rendered, encoding="utf-8")
+        temporary.replace(path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def mark_done(answer_root: Path) -> None:
-    answer_root.mkdir(parents=True, exist_ok=True)
-    (answer_root / "done.txt").write_text("", encoding="utf-8")
+    try:
+        answer_root.mkdir(parents=True, exist_ok=True)
+        (answer_root / "done.txt").write_text("", encoding="utf-8")
+    except Exception as err:
+        logger.error("写入 done.txt 失败: %s", err)
 
 
 def _fallback_deterministic(
@@ -228,17 +236,18 @@ def run_scenarios(
             failures += 1
             logger.error("场景 %s 运行失败，尝试确定性回退:\n%s", name, traceback.format_exc())
             fallback_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
-            with contextlib.suppress(Exception):
-                fallback_pred = _fallback_deterministic(
-                    scenario_name=name,
-                    index_path=index_path,
-                    data_dir=data_dir,
-                    config=cfg,
-                    runtime_env=env,
-                    budget=budget,
-                    baseline=baseline,
-                    ta_limit=ta_limit,
-                )
+            if budget.remaining_seconds >= max(20.0, 4.0 * remaining):
+                with contextlib.suppress(Exception):
+                    fallback_pred = _fallback_deterministic(
+                        scenario_name=name,
+                        index_path=index_path,
+                        data_dir=data_dir,
+                        config=cfg,
+                        runtime_env=env,
+                        budget=budget,
+                        baseline=baseline,
+                        ta_limit=ta_limit,
+                    )
             with contextlib.suppress(Exception):
                 write_prediction_atomic(target_dir / "predict.json", fallback_pred)
             run_meta[name] = {
