@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +56,7 @@ class LLMRoleConfig:
     temperature: float | None
     max_events_in_prompt: int
     routine_models: list[str] = field(default_factory=list)
+    routine_max_tokens: int | None = None
 
 
 @dataclass(slots=True)
@@ -64,13 +65,17 @@ class PipelineConfig:
     analyzer: str = "novelty_cluster"
     enable_llm: bool = True
     max_budget_cny: float = 3.0
-    per_scenario_budget_cny: float = 0.14
-    total_time_limit_seconds: float = 3300.0
+    per_scenario_budget_cny: float = 0.90
+    total_time_limit_seconds: float = 3450.0
     detectors: dict[str, Any] = field(default_factory=dict)
     correlator: dict[str, Any] = field(default_factory=dict)
     harness: dict[str, Any] = field(default_factory=dict)
     llm: dict[str, Any] = field(default_factory=dict)
     output: dict[str, Any] = field(default_factory=dict)
+    auto_scale_budget_by_scenarios: bool = False
+    a_board_budget_cny: float = 3.0
+    b_board_budget_cny: float = 20.0
+    budget_from_env: bool = False
 
     @classmethod
     def load(
@@ -131,14 +136,31 @@ class PipelineConfig:
             analyzer=str(merged.get("analyzer", "novelty_cluster")),
             enable_llm=bool(merged.get("enable_llm", True)),
             max_budget_cny=float(merged.get("max_budget_cny", 3.0)),
-            per_scenario_budget_cny=float(merged.get("per_scenario_budget_cny", 0.14)),
-            total_time_limit_seconds=float(merged.get("total_time_limit_seconds", 3300.0)),
+            per_scenario_budget_cny=float(merged.get("per_scenario_budget_cny", 0.90)),
+            total_time_limit_seconds=float(merged.get("total_time_limit_seconds", 3450.0)),
+            auto_scale_budget_by_scenarios=bool(merged.get("auto_scale_budget_by_scenarios", False)),
+            a_board_budget_cny=float(merged.get("a_board_budget_cny", 3.0)),
+            b_board_budget_cny=float(merged.get("b_board_budget_cny", 20.0)),
+            budget_from_env=bool(env.get("AGENT_BUDGET_CNY", "").strip()),
             detectors=dict(merged.get("detectors", {})),
             correlator=dict(merged.get("correlator", {})),
             harness=dict(merged.get("harness", {})),
             llm=dict(merged.get("llm", {})),
             output=dict(merged.get("output", {})),
         )
+
+    def for_scenario_count(self, count: int) -> PipelineConfig:
+        """Resolve this run after discovery, without modifying a reusable config."""
+        explicit = os.environ.get("AGENT_BUDGET_CNY", "").strip()
+        total = float(explicit) if explicit else self.max_budget_cny
+        per_scenario = self.per_scenario_budget_cny
+        if self.enable_llm and self.auto_scale_budget_by_scenarios:
+            if not explicit and not self.budget_from_env:
+                total = self.a_board_budget_cny if count <= 3 else min(
+                    self.b_board_budget_cny, max(self.a_board_budget_cny, round(count * .95, 2)),
+                )
+            per_scenario = min(per_scenario, max(0.0, total) / max(1, count))
+        return replace(self, max_budget_cny=total, per_scenario_budget_cny=per_scenario)
 
     def resolve_llm_role(self, role: str) -> LLMRoleConfig:
         llm_cfg = self.llm
@@ -173,6 +195,7 @@ class PipelineConfig:
         raw_temp = role_cfg.get("temperature", llm_cfg.get("temperature", 0.0))
         temperature = float(raw_temp) if raw_temp is not None else None
 
+        max_tokens = int(role_cfg.get("max_tokens", llm_cfg.get("max_tokens", 3072)))
         return LLMRoleConfig(
             role=role,
             models=models,
@@ -180,12 +203,13 @@ class PipelineConfig:
                 role_cfg.get("reasoning_effort", llm_cfg.get("reasoning_effort", "low"))
             ).strip().lower(),
             model_reasoning_effort=merged_efforts,
-            max_tokens=int(role_cfg.get("max_tokens", llm_cfg.get("max_tokens", 3072))),
+            max_tokens=max_tokens,
             temperature=temperature,
             max_events_in_prompt=int(
                 role_cfg.get("max_events_in_prompt", llm_cfg.get("max_events_in_prompt", 120))
             ),
             routine_models=routine_models,
+            routine_max_tokens=int(role_cfg.get("routine_max_tokens", max_tokens)),
         )
 
     @staticmethod

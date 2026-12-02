@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import re
+import shlex
+from collections import OrderedDict, deque
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +12,7 @@ from submission_agent.parsers.common import (
     normalize_host,
     normalize_ip,
     parse_clf_timestamp,
+    parse_event_timestamp,
     parse_iso_timestamp,
     parse_rfc3164_timestamp,
 )
@@ -20,11 +24,15 @@ _RFC5424_RE = re.compile(
 _RFC3164_RE = re.compile(
     r"^(?:<\d+>)?([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^\s\[:]+)(?:\[(\d+)\])?:\s*(.*)$"
 )
+_RSYSLOG_ISO_RE = re.compile(
+    r"^(?:<\d+>)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+([^\s\[:]+)(?:\[(\d+)\])?:\s*(.*)$"
+)
 _WEB_LOG_RE = re.compile(
     r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(\S+)\s+[^"]*"\s+(\d{3})\s+(\S+)(?:\s+"([^"]*)"\s+"([^"]*)")?'
 )
 _SQUID_LOG_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}T\S+)(?:\s+[+-]\d{4})?\s+(\S+)\s+([A-Z_]+)/(\d{3})\s+(\d+)\s+([A-Z]+)\s+(\S+)\s+(\S+)\s+(\S+)"
+    r"^(\d{4}-\d{2}-\d{2}T\S+|\d+(?:\.\d+)?)(?:\s+([+-]\d{4}))?\s+"
+    r"(?:\d+\s+)?(\S+)\s+([A-Z_]+)/(\d{3})\s+(\d+)\s+([A-Z]+)\s+(\S+)\s+(\S+)\s+(\S+)"
 )
 _SYSLOG_PAM_USER_RE = re.compile(r"\bsession\s+(?:opened|closed)\s+for\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
 _SYSLOG_LOGIND_USER_RE = re.compile(r"\bNew\s+session\s+(\S+)\s+of\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
@@ -57,23 +65,15 @@ def parse_syslog_record(
     pid = ""
     message = line
 
-    m5424 = _RFC5424_RE.match(line)
-    if m5424:
-        ts_str, raw_host, prog, raw_pid, msg = m5424.groups()
-        timestamp = parse_iso_timestamp(ts_str)
+    match = _RSYSLOG_ISO_RE.match(line) or _RFC5424_RE.match(line) or _RFC3164_RE.match(line)
+    if match:
+        ts_str, raw_host, prog, raw_pid, msg = match.groups()
+        timestamp = (parse_rfc3164_timestamp(ts_str, default_year=default_year)
+                     if match.re is _RFC3164_RE else parse_iso_timestamp(ts_str))
         host = normalize_host(raw_host, ref.filepath)
         program = clean_str(prog)
         pid = clean_str(raw_pid)
         message = msg.strip()
-    else:
-        m3164 = _RFC3164_RE.match(line)
-        if m3164:
-            ts_str, raw_host, prog, raw_pid, msg = m3164.groups()
-            timestamp = parse_rfc3164_timestamp(ts_str, default_year=default_year)
-            host = normalize_host(raw_host, ref.filepath)
-            program = clean_str(prog)
-            pid = clean_str(raw_pid)
-            message = msg.strip()
 
     user = ""
     src_ip = ""
@@ -167,8 +167,8 @@ def parse_web_access_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
 
     ms = _SQUID_LOG_RE.match(line)
     if ms:
-        ts_str, client_ip, cache_res, status_code, resp_bytes, method, target_url, user, peer = ms.groups()
-        timestamp = parse_iso_timestamp(ts_str)
+        ts_str, offset, client_ip, cache_res, status_code, resp_bytes, method, target_url, user, peer = ms.groups()
+        timestamp = parse_event_timestamp(ts_str + (offset or ""))
         norm_src = normalize_ip(client_ip)
         dst_ip = normalize_ip(peer.split("/", 1)[1]) if "/" in peer else ""
         domain = target_url.split("://")[-1].split("/", 1)[0].split(":", 1)[0]
@@ -206,9 +206,9 @@ def parse_web_access_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
 def parse_bash_history_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     command = str(raw.get("raw_text", "")).strip()
     ts_val = raw.get("timestamp")
-    timestamp = float(ts_val) if isinstance(ts_val, (int, float)) else None
-    fname = Path(ref.filepath).name
-    user = fname[: -len(".bash_history")] if fname.endswith(".bash_history") else ""
+    timestamp = parse_event_timestamp(ts_val)
+    path = Path(ref.filepath)
+    user = path.name[: -len(".bash_history")] or path.parent.name
 
     return NormalizedEvent(
         physical_id=ref.physical_id,
@@ -222,6 +222,98 @@ def parse_bash_history_record(ref: IndexedRef, raw: dict[str, Any]) -> Normalize
         user=user,
         command_line=command,
         summary=f"bash({user or 'unknown'}) | {command}",
+    )
+
+
+_AUDIT_HEADER = re.compile(r"\btype=(\w+)\s+msg=audit\((\d+(?:\.\d+)?):(\d+)\):?")
+_AUDIT_FIELD = re.compile(r"""(?:^|\s)(\w+)=(?:"([^"]*)"|'([^']*)'|(\S+))""")
+_AUDIT_HEX = re.compile(r"(?:[0-9a-fA-F]{2})+")
+_AUDIT_SHARED = (
+    "syscall", "SYSCALL", "exe", "comm", "cmdline", "cmd", "proctitle", "path", "name",
+    "auid", "uid", "AUID", "UID", "acct", "pid", "ppid", "ses", "addr",
+)
+# auditd can interleave serials. A short lookahead also lets the SYSCALL line
+# see an EXECVE, PATH or PROCTITLE written immediately afterwards.
+_AUDIT_LOOKAHEAD = 64
+
+
+def _audit_fields(line: str) -> dict[str, str]:
+    header = _AUDIT_HEADER.search(line)
+    if not header:
+        return {}
+    kind, timestamp, serial = header.groups()
+    fields = {"audit_type": kind, "audit_timestamp": timestamp, "audit_serial": serial}
+
+    def read_fields(text: str) -> None:
+        for key, quoted, single_quoted, bare in _AUDIT_FIELD.findall(text):
+            if key == "msg":
+                if single_quoted:
+                    read_fields(single_quoted)
+                continue
+            value = quoted or single_quoted or bare
+            if bare and (key in {"proctitle", "cmd", "comm", "exe", "name", "path"}
+                         or (kind == "EXECVE" and key.startswith("a") and key[1:].isdigit())):
+                if _AUDIT_HEX.fullmatch(bare):
+                    decoded = bytes.fromhex(bare).replace(b"\0", b" ").decode("utf-8", errors="replace").rstrip()
+                    if decoded and all(char.isprintable() or char.isspace() for char in decoded):
+                        value = decoded
+            fields[key] = value
+
+    read_fields(line)
+    if kind == "EXECVE":
+        args = sorted((int(key[1:]), val) for key, val in fields.items()
+                      if key.startswith("a") and key[1:].isdigit() and len(key) <= 8)
+        if args:
+            fields["cmdline"] = shlex.join(val for _, val in args)
+    return fields
+
+
+def iter_audit_records(lines: Iterable[str], *, default_host: str) -> Iterator[dict[str, Any]]:
+    contexts: OrderedDict[tuple[str, str, str], dict[str, str]] = OrderedDict()
+    pending: deque[dict[str, Any]] = deque()
+    for line in lines:
+        fields = _audit_fields(line)
+        context: dict[str, str] = {}
+        if fields:
+            host = normalize_host(fields.get("node")) or default_host
+            key = (host, fields["audit_timestamp"], fields["audit_serial"])
+            context = contexts.setdefault(key, {})
+            contexts.move_to_end(key)
+            if len(contexts) > _AUDIT_LOOKAHEAD:
+                contexts.popitem(last=False)
+            for name in _AUDIT_SHARED:
+                if fields.get(name):
+                    context.setdefault(name, fields[name])
+        pending.append({"raw_text": line, "audit_fields": fields, "audit_context": context})
+        if len(pending) > _AUDIT_LOOKAHEAD:
+            yield pending.popleft()
+    yield from pending
+
+
+def parse_audit_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
+    line = str(raw.get("raw_text", ""))
+    fields = raw["audit_fields"] if "audit_fields" in raw else _audit_fields(line)
+    if not fields:
+        raise ValueError("missing audit record type, timestamp, or serial")
+    data = {**raw.get("audit_context", {}), **fields}
+    kind = fields["audit_type"]
+    command = data.get("cmdline") or data.get("cmd") or data.get("proctitle", "")
+    image = data.get("exe") or data.get("comm", "")
+    target = data.get("path") or data.get("name", "")
+    user = data.get("acct") or data.get("AUID") or data.get("auid", "")
+    if user in {"", "unset", "-1", "4294967295"}:
+        user = data.get("UID") or data.get("uid", "")
+    extra = {name: data[name] for name in _AUDIT_SHARED if name in data}
+    extra.update(audit_type=kind, audit_serial=fields["audit_serial"])
+    return NormalizedEvent(
+        physical_id=ref.physical_id, filepath=ref.filepath, linenumber=ref.linenumber,
+        source_type="auditd", event_type=f"audit:{kind}", action=kind,
+        timestamp=parse_event_timestamp(fields["audit_timestamp"]),
+        host=normalize_host(fields.get("node"), ref.filepath),
+        pid=data.get("pid", ""), ppid=data.get("ppid", ""), session_id=data.get("ses", ""),
+        image_path=image, command_line=command, target_path=target, user=user,
+        src_ip=normalize_ip(data.get("addr")), extra=extra,
+        summary=" | ".join(filter(None, (f"audit:{kind}", image, command, target, data.get("SYSCALL")))),
     )
 
 

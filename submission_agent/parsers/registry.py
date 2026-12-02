@@ -4,11 +4,13 @@ import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from submission_agent.parsers.common import classify_filepath
 from submission_agent.parsers.ecar import parse_ecar_record
-from submission_agent.parsers.index_loader import iter_raw_records_grouped
+from submission_agent.parsers.index_loader import RecordErrorHandler, StopCheck, iter_raw_records_grouped
 from submission_agent.parsers.linux_logs import (
+    parse_audit_record,
     parse_bash_history_record,
     parse_syslog_record,
     parse_text_fallback,
@@ -17,6 +19,9 @@ from submission_agent.parsers.linux_logs import (
 from submission_agent.parsers.windows_xml import parse_windows_xml_record
 from submission_agent.parsers.zeek import parse_zeek_record
 from submission_agent.schema import IndexedRef, NormalizedEvent
+
+if TYPE_CHECKING:
+    from submission_agent.schema import ScanCoverage
 
 RecordParser = Callable[[IndexedRef, dict[str, Any]], NormalizedEvent]
 
@@ -85,29 +90,21 @@ class ParserRegistry:
             if matcher(path):
                 return parser
 
-        name = path.name.lower()
-        stem = path.stem.lower()
-        suffix = path.suffix.lower()
-
-        if name == "ecar.json":
-            return parse_ecar_record
-        if suffix == ".json" and stem in ZEEK_STREAMS:
-            return lambda ref, raw, _s=stem: parse_zeek_record(ref, raw, zeek_stream=_s)
-        if suffix == ".xml":
-            if "sysmon" in name:
-                return lambda ref, raw: parse_windows_xml_record(ref, raw, source_type="sysmon")
-            if "security" in name:
-                return lambda ref, raw: parse_windows_xml_record(ref, raw, source_type="win_security")
-            return lambda ref, raw: parse_windows_xml_record(ref, raw, source_type="win_xml")
-        if suffix == ".bash_history":
-            return parse_bash_history_record
-        if "web_access" in name or "access.log" in name or "access_log" in name:
-            return parse_web_access_record
-        if "syslog" in name or suffix == ".log":
-            return parse_syslog_record
-        if suffix == ".json":
-            return lambda ref, raw, _s=stem: _parse_json_auto(ref, raw, stream_hint=_s)
-        return parse_text_fallback
+        kind = classify_filepath(path)
+        if kind == "json":
+            stem = path.stem.lower()
+            if stem == "ecar":
+                return parse_ecar_record
+            if stem in ZEEK_STREAMS:
+                return lambda ref, raw: parse_zeek_record(ref, raw, zeek_stream=stem)
+            return lambda ref, raw: _parse_json_auto(ref, raw, stream_hint=stem)
+        return {
+            "windows_xml": parse_windows_xml_record,
+            "bash_history": parse_bash_history_record,
+            "auditd": parse_audit_record,
+            "syslog": parse_syslog_record,
+            "web_access": parse_web_access_record,
+        }.get(kind, parse_text_fallback)
 
 
 _SCENARIO_YEAR_RE = re.compile(r"(?:^|\D)(20[1-3]\d)(?:\D|$)")
@@ -125,25 +122,42 @@ def iter_normalized_events(
     data_dir: Path,
     *,
     only_ids: set[str] | None = None,
+    on_record_error: RecordErrorHandler | None = None,
+    should_stop: StopCheck | None = None,
+    coverage: ScanCoverage | None = None,
 ) -> Iterator[NormalizedEvent]:
     last_filepath = ""
     parser: RecordParser = parse_text_fallback
     inferred_year: int | None = _infer_year_from_path(index_path)
-    for ref, raw in iter_raw_records_grouped(index_path, data_dir, only_ids=only_ids):
-        if ref.filepath != last_filepath:
-            last_filepath = ref.filepath
-            parser = ParserRegistry.resolve(ref.filepath)
-        if parser is parse_syslog_record:
-            event = parse_syslog_record(ref, raw, default_year=inferred_year or 2024)
-        else:
-            event = parser(ref, raw)
-            if inferred_year is None and event.timestamp is not None:
-                try:
-                    yr = datetime.fromtimestamp(event.timestamp, tz=UTC).year
-                    if 2000 <= yr <= 2035:
-                        inferred_year = yr
-                except (OverflowError, OSError, ValueError):
-                    pass
+    records = iter_raw_records_grouped(index_path, data_dir, only_ids=only_ids,
+                                      coverage=coverage, should_stop=should_stop,
+                                      on_record_error=on_record_error)
+    for ref, raw in records:
+        try:
+            if ref.filepath != last_filepath:
+                parser = ParserRegistry.resolve(ref.filepath)
+                last_filepath = ref.filepath
+            if parser is parse_syslog_record:
+                event = parse_syslog_record(ref, raw, default_year=inferred_year or 2024)
+            else:
+                event = parser(ref, raw)
+        except Exception as exc:
+            if coverage is None and on_record_error is None:
+                raise
+            if coverage is not None:
+                coverage.skipped_records += 1
+            if on_record_error is not None:
+                on_record_error(ref, exc)
+            continue
+        if inferred_year is None and event.timestamp is not None and parser is not parse_syslog_record:
+            try:
+                yr = datetime.fromtimestamp(event.timestamp, tz=UTC).year
+                if 2000 <= yr <= 2035:
+                    inferred_year = yr
+            except (OverflowError, OSError, ValueError):
+                pass
+        if coverage is not None:
+            coverage.parsed_events += 1
         yield event
 
 

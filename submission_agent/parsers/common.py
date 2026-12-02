@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import math
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,6 +11,42 @@ from pathlib import Path
 _ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$")
 _CLF_TIME_FMT = "%d/%b/%Y:%H:%M:%S %z"
 _RFC3164_TIME_FMT = "%Y %b %d %H:%M:%S"
+
+
+def classify_filepath(filepath: str | Path) -> str:
+    """Choose the logical record format used for both indexing and normalization."""
+    path = Path(filepath)
+    name = path.name.lower()
+    if name.endswith(".bash_history"):
+        return "bash_history"
+    if name.endswith(".xml"):
+        return "windows_xml"
+    if path.suffix.lower() in {".json", ".jsonl", ".ndjson"}:
+        return "json"
+    if name == "audit.log" or name.startswith("audit.log."):
+        return "auditd"
+    if any(token in name for token in ("web_access", "access.log", "access_log", "squid", "proxy")):
+        return "web_access"
+    if name in {"secure", "messages", "syslog"} or "syslog" in name or name.endswith(".log"):
+        return "syslog"
+    return "text"
+
+
+def parse_event_timestamp(value: object, *, detect_milliseconds: bool = False) -> float | None:
+    """Return finite epoch seconds from numeric, numeric-string, or ISO timestamps."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return parse_iso_timestamp(value) if isinstance(value, str) else None
+    except OverflowError:
+        return None
+    if not math.isfinite(seconds):
+        return None
+    if detect_milliseconds and abs(seconds) > 1e11:
+        return seconds / 1000.0
+    return seconds
 
 
 def normalize_ip(value: str | None) -> str:

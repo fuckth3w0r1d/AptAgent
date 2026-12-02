@@ -2,15 +2,18 @@
   "profile_name": "default",
   "analyzer": "novelty_cluster",
   "enable_llm": true,
+  "auto_scale_budget_by_scenarios": true,
+  "a_board_budget_cny": 3.0,
+  "b_board_budget_cny": 20.0,
   "max_budget_cny": 3.0,
-  "per_scenario_budget_cny": 0.14,
-  "total_time_limit_seconds": 3300,
+  "per_scenario_budget_cny": 0.90,
+  "total_time_limit_seconds": 3450,
   "detectors": {
     "use_a_board_prior": true
   },
   "harness": {
     "max_clusters_in_prompt": 50,
-    "max_events_in_adjudicator": 120
+    "max_events_in_adjudicator": 140
   },
   "llm": {
     "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
@@ -18,20 +21,21 @@
     "reasoning_effort": "low",
     "timeout_seconds": 120,
     "max_retries": 2,
-    "max_tokens": 3072,
+    "max_tokens": 4096,
     "temperature": 0.0,
     "roles": {
       "triage": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "models": ["glm-5.3", "hy4", "deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "routine_models": ["deepseek-v4.1-flash", "hy4", "glm-5.3", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
-        "max_tokens": 3072
+        "max_tokens": 4096
       },
       "adjudicator": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "routine_models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+        "models": ["glm-5.3", "hy4", "deepseek-v4.1-flash", "glm-5.3-flash"],
+        "routine_models": ["deepseek-v4.1-flash", "glm-5.3", "hy4", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
-        "max_tokens": 4608
+        "routine_max_tokens": 6144,
+        "max_tokens": 8192
       }
     }
   },

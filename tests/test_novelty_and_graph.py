@@ -275,7 +275,13 @@ class TestNoveltyAndEntityGraph(unittest.TestCase):
         b.per_scenario_counts["s1"] = {h_bg: 2, h_shared_atk: 1, h_freq_unique: 15}
         b.online_df[h_shared_atk] = 2
         b.online_df[h_freq_unique] = 1
-        self.assertEqual(b.novelty_score("s1", h_bg), 0.0)
+        b.template_families.update(dict.fromkeys((h_bg, h_shared_atk, h_freq_unique), "ecar"))
+        b.family_scenario_counts["ecar"] = 21
+        b.per_scenario_families["s1"] = {"ecar"}
+        b.online_quiet_df[h_bg] = 10
+        b.per_scenario_risky["s1"] = {h_shared_atk, h_freq_unique}
+        self.assertGreater(b.novelty_score("s1", h_bg), 0.0)
+        self.assertLess(b.novelty_score("s1", h_bg), b.novelty_score("s1", h_shared_atk))
         self.assertGreater(b.novelty_score("s1", h_shared_atk), 0.5)
         self.assertGreater(b.novelty_score("s1", h_freq_unique), 0.5)
 

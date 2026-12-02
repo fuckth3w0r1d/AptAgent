@@ -310,7 +310,7 @@ class TestTAAndAdjudicator(unittest.TestCase):
         self.assertEqual(pred.physical_id_set, ["pr-1"])
         self.assertEqual(pred.ta_physical_ids, {"TA0112": ["pr-1"]})
         self.assertEqual(calls, 4)
-        self.assertEqual(seen_efforts[-1], "high")
+        self.assertEqual(seen_efforts[-1], "low")
 
         client._mark_provider_cooling("deepseek-v4.1-flash", seconds=60.0)
         picked_models: list[str] = []
@@ -397,7 +397,7 @@ class TestTAAndAdjudicator(unittest.TestCase):
                 scenario_budget_remaining=0.2,
                 escalate=True,
                 effort_override="high",
-                scenario_deadline=time.monotonic() + 100.0,
+                scenario_deadline=time.monotonic() + 120.0,
             )
         self.assertIsNotNone(resp)
         self.assertEqual(calls_seen, [("deepseek-v4.1-flash", "high"), ("glm-5.3-flash", "low")])

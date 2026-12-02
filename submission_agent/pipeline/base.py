@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 from submission_agent.config import PipelineConfig, RuntimeEnv
 from submission_agent.llm.budget import BudgetTracker
 from submission_agent.llm.client import OpenAICompatClient
-from submission_agent.schema import ScenarioPrediction
+from submission_agent.schema import ScanCoverage, ScenarioPrediction
 
 
 @dataclass(slots=True)
@@ -29,6 +30,8 @@ class ScenarioRunContext:
     prebuilt_store_from_cache: bool = False
     cross_scenario_baseline: Any = None
     remaining_scenarios: int = 1
+    scan_coverage: ScanCoverage | None = None
+    checkpoint_deterministic: Callable[[ScenarioPrediction], None] | None = None
 
 
 class BaseAnalyzer(ABC):

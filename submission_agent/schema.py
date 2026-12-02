@@ -13,6 +13,32 @@ class IndexedRef:
 
 
 @dataclass(slots=True)
+class ScanCoverage:
+    """Coverage of a single pass over one scenario's logical record index."""
+
+    indexed_records: int = 0
+    parsed_events: int = 0
+    skipped_records: int = 0
+    truncated_by_deadline: bool = False
+
+    def as_dict(self) -> dict[str, int | bool]:
+        return {
+            "indexed_records": self.indexed_records,
+            "parsed_events": self.parsed_events,
+            "skipped_records": self.skipped_records,
+            "truncated_by_deadline": self.truncated_by_deadline,
+        }
+
+
+def _excerpt(value: str, limit: int) -> str:
+    """Keep both ends of paths and commands, with a bounded single-line representation."""
+    if len(value) > limit:
+        head = (limit - 3) // 2
+        value = value[:head] + "..." + value[-(limit - 3 - head):]
+    return " ".join(value.split())
+
+
+@dataclass(slots=True)
 class NormalizedEvent:
     physical_id: str
     filepath: str
@@ -113,6 +139,55 @@ class NormalizedEvent:
             self.summary,
         ]
         return " ".join(p for p in parts if p).lower()
+
+    def to_compact_line(self, max_len: int = 340, *, alias: str | None = None) -> str:
+        """Render one review row, reserving the front for attribution and direction."""
+        fields = [
+            alias if alias is not None else f"id={self.physical_id}",
+            self.ts_iso(),
+            f"host={_excerpt(self.host, 40) or '-'}",
+            _excerpt(self.event_type or self.source_type, 48),
+        ]
+
+        def add(label: str, value: str, limit: int = 48) -> None:
+            if value:
+                fields.append(f"{label}={_excerpt(value, limit)}")
+
+        add("pid", self.pid)
+        add("guid" if self.source_type == "sysmon" else "oid", self.object_id)
+        if self.actor_id and self.actor_id != self.object_id:
+            add("actor", self.actor_id)
+        add("logon", self.logon_id)
+        add("session", self.session_id)
+        if self.uid not in (self.logon_id, self.object_id):
+            add("uid", self.uid)
+        direction = str(self.extra.get("direction") or "")
+        if not direction and "Initiated" in self.extra:
+            direction = {"true": "OUTBOUND", "false": "INBOUND"}.get(
+                str(self.extra["Initiated"]).lower(), ""
+            )
+        if self.src_ip or self.dst_ip:
+            source = f"{self.src_ip}:{self.src_port}" if self.src_port else self.src_ip
+            dest = f"{self.dst_ip}:{self.dst_port}" if self.dst_port else self.dst_ip
+            fields.append(f"{_excerpt(source, 54) or '?'}->{_excerpt(dest, 54) or '?'}")
+        add("dir", direction, 12)
+        add("target", self.target_path, 64)
+        add("domain", self.domain, 48)
+        add("user", self.user, 32)
+        add("img", self.image_path, 60)
+        add("ppid", self.ppid)
+        add("pimg", self.parent_image, 52)
+        add("url", self.url, 60)
+        if self.command_line:
+            add("cmd", self.command_line, 150)
+        else:
+            add("msg", self.summary, 110)
+        line = " ".join(fields)
+        if len(line) <= max_len:
+            return line
+        if max_len <= 3:
+            return line[:max(0, max_len)]
+        return line[:max_len - 3] + "..."
 
     def to_prompt_line(self, max_len: int = 360, *, alias: str | None = None) -> str:
         fields = [
