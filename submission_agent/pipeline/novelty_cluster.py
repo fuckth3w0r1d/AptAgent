@@ -41,8 +41,13 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         out_cfg = ctx.config.output
         ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
         max_physical_ids = int(out_cfg.get("max_physical_ids", 180))
-        max_clusters_prompt = int(ctx.config.harness.get("max_clusters_in_prompt", 75))
+        max_clusters_prompt = int(ctx.config.harness.get("max_clusters_in_prompt", 50))
         max_events_prompt = int(ctx.config.harness.get("max_events_in_adjudicator", 120))
+        scenario_deadline = (
+            t0 + ctx.scenario_time_limit_seconds
+            if ctx.scenario_time_limit_seconds is not None
+            else None
+        )
 
         rem_s = ctx.budget.remaining_seconds
         if rem_s <= max(5.0, 2.0 * max(1, ctx.remaining_scenarios)):
@@ -120,6 +125,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                     ta_limit=ta_limit,
                     max_physical_ids=max_physical_ids,
                     min_time_for_llm=min_time_for_llm,
+                    scenario_deadline=scenario_deadline,
                 )
             except Exception as err:
                 logger.warning("[%s] LLM adjudication failed (%s); falling back to deterministic.", ctx.scenario_name, err)
@@ -155,13 +161,22 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         escalate: bool = False,
         effort_override: str | None = None,
         exclude_models: set[str] | None = None,
+        scenario_deadline: float | None = None,
     ) -> Any:
         if ctx.llm_client is None:
             return None
         role = ctx.config.resolve_llm_role(role_name)
         preferred = list(role.models if escalate else (role.routine_models or role.models))
         tried: set[str] = {m.lower() for m in (exclude_models or ())}
+        cur_effort = effort_override
         for _ in range(3):
+            call_wait: float | None = None
+            if scenario_deadline is not None:
+                call_wait = max(0.0, scenario_deadline - time.monotonic())
+                if call_wait <= 8.0:
+                    return None
+            elif ctx.scenario_time_limit_seconds is not None:
+                call_wait = ctx.scenario_time_limit_seconds
             available = [
                 m
                 for m in ctx.runtime_env.openai_models
@@ -176,7 +191,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             if not model:
                 return None
             tried.add(model.lower())
-            effort = effort_override or role.model_reasoning_effort.get(model.lower(), role.reasoning_effort)
+            effort = cur_effort or role.model_reasoning_effort.get(model.lower(), role.reasoning_effort)
             resp = ctx.llm_client.chat_completion(
                 model=model,
                 messages=messages,
@@ -184,10 +199,12 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 max_tokens=role.max_tokens,
                 temperature=role.temperature,
                 scenario_budget_remaining_cny=scenario_budget_remaining,
-                max_wait_seconds=ctx.scenario_time_limit_seconds,
+                max_wait_seconds=call_wait,
             )
             if resp is not None:
                 return resp
+            if ctx.llm_client.last_call_timed_out and effort in {"high", "max"}:
+                cur_effort = "low"
         return None
 
     def _call_json_role(
@@ -199,6 +216,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         scenario_budget_remaining: float,
         escalate: bool = False,
         effort_override: str | None = None,
+        scenario_deadline: float | None = None,
     ) -> tuple[Any, dict[str, Any] | None, int, float]:
         calls = 0
         spent = 0.0
@@ -210,6 +228,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             scenario_budget_remaining=rem,
             escalate=escalate,
             effort_override=effort_override,
+            scenario_deadline=scenario_deadline,
         )
         if resp is None:
             return None, None, calls, spent
@@ -234,6 +253,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             scenario_budget_remaining=rem,
             escalate=escalate,
             effort_override="low",
+            scenario_deadline=scenario_deadline,
         )
         if retry_resp is None:
             return resp, None, calls, spent
@@ -253,10 +273,16 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         ta_limit: int,
         max_physical_ids: int,
         min_time_for_llm: float,
+        scenario_deadline: float | None = None,
     ) -> tuple[ScenarioPrediction | None, int, float]:
         llm_calls = 0
         spent = 0.0
         rem_budget = ctx.scenario_budget_cny
+
+        def _can_use_high_effort() -> bool:
+            if rem_budget < 0.05 or ctx.budget.remaining_seconds < min_time_for_llm + 60.0:
+                return False
+            return not (scenario_deadline is not None and (scenario_deadline - time.monotonic()) < 150.0)
 
         total_small_events = sum(len(c.event_ids) for c in graph.clusters)
         is_compact = len(graph.clusters) <= 4 and total_small_events <= max_events
@@ -277,6 +303,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 messages=triage_msgs,
                 scenario_budget_remaining=rem_budget,
                 escalate=True,
+                scenario_deadline=scenario_deadline,
             )
             llm_calls += c_add
             spent += s_add
@@ -343,6 +370,26 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                     spent,
                 )
 
+            compromised_hosts = {
+                h for c in selected_clusters for h in c.hosts if h and h != "sensor-net-01"
+            }
+            if compromised_hosts and len(borderline_clusters) < 2:
+                used_cids = {c.cluster_id for c in selected_clusters} | {
+                    c.cluster_id for c in borderline_clusters
+                }
+                for cand in graph.clusters[:12]:
+                    if cand.cluster_id in used_cids:
+                        continue
+                    if len(cand.event_ids) > 60:
+                        continue
+                    if not any(h in compromised_hosts for h in cand.hosts):
+                        continue
+                    if (cand.has_novel_image and len(cand.process_keys) >= 2) or cand.max_rule_score >= 0.85:
+                        borderline_clusters.append(cand)
+                        used_cids.add(cand.cluster_id)
+                        if len(borderline_clusters) >= 2:
+                            break
+
         adj_msgs, alias_to_pid, _ = build_event_adjudicator_messages(
             scenario_name=ctx.scenario_name,
             graph=graph,
@@ -353,14 +400,9 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             untriaged=is_compact,
         )
         escalate_hard = (not is_compact) and (
-            triage_conf < 0.80 or len(selected_clusters) >= 3 or bool(borderline_clusters)
+            triage_conf < 0.72 or len(selected_clusters) >= 4
         )
-        use_high_effort = (
-            escalate_hard
-            and rem_budget >= 0.04
-            and ctx.budget.remaining_seconds >= min_time_for_llm + 40.0
-        )
-        adj_effort = "high" if use_high_effort else None
+        adj_effort = "high" if (escalate_hard and _can_use_high_effort()) else None
         adj_resp, adj_data, c_add, s_add = self._call_json_role(
             ctx=ctx,
             role_name="adjudicator",
@@ -368,6 +410,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             scenario_budget_remaining=rem_budget,
             escalate=escalate_hard,
             effort_override=adj_effort,
+            scenario_deadline=scenario_deadline,
         )
         llm_calls += c_add
         spent += s_add
@@ -395,8 +438,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
             adj_verdict == "benign"
             and has_strong_multisig
             and adj_effort != "high"
-            and rem_budget >= 0.04
-            and ctx.budget.remaining_seconds >= min_time_for_llm + 40.0
+            and _can_use_high_effort()
         ):
             recheck_msgs = [
                 *adj_msgs,
@@ -410,6 +452,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 scenario_budget_remaining=rem_budget,
                 escalate=True,
                 effort_override="high",
+                scenario_deadline=scenario_deadline,
             )
             llm_calls += c_rec
             spent += s_rec

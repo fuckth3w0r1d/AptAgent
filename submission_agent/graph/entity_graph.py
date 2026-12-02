@@ -1267,11 +1267,14 @@ class ScenarioEntityGraph:
                 seen.add(pid)
                 ids.append(pid)
 
+        is_container = _basename(node.image) in _CONTAINER_BASENAMES
         for cid in node.create_ids:
             _add(cid)
         for tid in node.term_ids:
             _add(tid)
         for aid in node.action_ids:
+            if is_container and aid not in self.novelty_scores and aid not in self.rule_hits_by_id:
+                continue
             _add(aid)
         for xid in node.aux_ids:
             _add(xid)
@@ -1290,7 +1293,6 @@ class ScenarioEntityGraph:
             if (not is_sys32) or (tgt_norm in node.sysmon7_targets) or near_create:
                 _add(mev.physical_id)
 
-        is_container = _basename(node.image) in _CONTAINER_BASENAMES
         include_all_flows = (not is_container) and (
             node.is_create_seed or any(h.score >= 0.85 for h in node.rule_hits)
         )

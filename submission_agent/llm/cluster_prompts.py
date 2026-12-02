@@ -24,12 +24,13 @@ SYSTEM_CLUSTER_TRIAGE_PROMPT = (
     "2. Causal cohesion: An attack may span multiple clusters ONLY when they belong to the same intrusion (same compromised host, lateral flow/login linking Host A to Host B, shared external attacker IP/domain, or shared staging file/account). Do NOT attach an unrelated routine admin session on another server (such as DC healthcheck commands) to an attack occurring on a different host.\n"
     "3. If the scenario name matches a known real-world APT report or campaign, treat that ONLY as a soft hypothesis to check whether matching TTPs appear in the clusters; NEVER force-select benign noise if no genuine malicious behavior exists, and ignore generic/anonymized scenario names.\n"
     "4. If NO cluster shows genuine malicious behavior, set verdict=\"benign\" and selected_clusters=[].\n"
+    "5. Do NOT put routine admin or benign noise clusters on unrelated hosts into borderline_clusters (use [] if none); DO include genuinely ambiguous clusters on the same compromised host or potentially linked to the intrusion so the event-level adjudicator can inspect their full events.\n"
     "\n"
     "Return ONLY valid JSON:\n"
     "{\n"
     '  "verdict": "attack" | "benign",\n'
     '  "selected_clusters": ["C001"],\n'
-    '  "borderline_clusters": ["C004"],\n'
+    '  "borderline_clusters": [],\n'
     '  "attack_summary": "1-2 concise sentences summarizing the attack chain or why all clusters are benign",\n'
     '  "confidence": 0.0\n'
     "}"
@@ -44,7 +45,7 @@ SYSTEM_EVENT_ADJUDICATOR_PROMPT = (
     "- Every confirmed malicious process normally includes its FULL lifecycle in ground truth: PROCESS:CREATE, Sysmon:1, WinSec:4688, its key FILE/MODULE/FLOW/REG/Sysmon actions, PROCESS:TERMINATE, Sysmon:5, WinSec:4689 (even hours later!), linked Zeek conn/ssl/files/x509/dns/http records, and the initiating interactive/lateral LOGIN (USER_SESSION:LOGIN + WinSec:4624 or syslog pam_unix/systemd-logind/sshd + login shell ancestors). DO NOT exclude normal-looking TERMINATE, startup DLL loads, initiating LOGIN records, or the PROCESS:CREATE of a hijacked service that initiated a confirmed C2/exfil connection!\n"
     "- ONLY put an alias in exclude_event_aliases if it is clearly an unrelated benign record accidentally pulled into the cluster (e.g., an unrelated user/dev process).\n"
     "- Drop any selected cluster from confirmed_clusters if event-level inspection shows it is actually routine admin/developer noise unrelated to the attack.\n"
-    "- If borderline clusters were provided and actually belong to the attack, include their cluster IDs in confirmed_clusters (or specific aliases in include_borderline_aliases).\n"
+    "- If borderline clusters were provided and actually belong to the attack, include their cluster IDs in confirmed_clusters (or specific aliases in include_borderline_aliases). In multi-stage intrusions, an adversary often runs interactive commands, persistence, credential theft, or defense impairment in a separate process/session from a C2/exfiltration service on the SAME compromised host; when a BORDERLINE cluster on the same host has NEW_BIN, custom local binaries, or an unusual interactive login session near the attack window, confirm it when its events indicate malicious activity rather than excluding it merely for lacking its own external network connection.\n"
     "\n"
     "ATT&CK v19 Tactics:\n"
     f"{ATTACK_V19_TAXONOMY}\n"
@@ -109,7 +110,10 @@ def build_event_adjudicator_messages(
 
     def _emit_cluster(cluster: EntityCluster, *, tag: str, limit: int) -> None:
         nonlocal counter
-        lines.append(f"=== {tag} {cluster.cluster_id} (hosts={','.join(cluster.hosts)}, evts={len(cluster.event_ids)}) ===")
+        bin_flag = ", novel_binary=yes" if cluster.has_novel_image else ""
+        lines.append(
+            f"=== {tag} {cluster.cluster_id} (hosts={','.join(cluster.hosts)}, evts={len(cluster.event_ids)}{bin_flag}) ==="
+        )
         rule_tags = sorted({h.rule_id for h in cluster.rule_hits})
         if rule_tags:
             lines.append(f"  Triggered rules: {', '.join(rule_tags)}")
@@ -133,7 +137,12 @@ def build_event_adjudicator_messages(
             alias_to_cluster[alias] = cluster.cluster_id
             ev = graph.events[pid]
             rh = graph.rule_hits_by_id.get(pid, [])
-            r_note = f" [RULE:{','.join(h.rule_id for h in rh[:2])}]" if rh else ""
+            tags: list[str] = []
+            if pid in graph.novel_image_ids:
+                tags.append("NEW_BIN")
+            if rh:
+                tags.append(f"RULE:{','.join(h.rule_id for h in rh[:2])}")
+            r_note = f" [{' '.join(tags)}]" if tags else ""
             lines.append("  " + ev.to_prompt_line(max_len=340, alias=alias) + r_note)
 
     sel_budget = max(80, max_events - 25 * min(len(borderline_clusters), 2))

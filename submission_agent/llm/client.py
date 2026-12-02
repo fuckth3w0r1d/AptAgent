@@ -48,6 +48,15 @@ class LLMResponse:
     completion_tokens: int
     cost_cny: float
     raw_json: dict[str, Any] | None = None
+    reasoning_chars: int = 0
+    latency_seconds: float = 0.0
+
+
+class _SSEDeadlineError(TimeoutError):
+    def __init__(self, message: str, *, reasoning_chars: int = 0, content_chars: int = 0) -> None:
+        super().__init__(message)
+        self.reasoning_chars = reasoning_chars
+        self.content_chars = content_chars
 
 
 class OpenAICompatClient:
@@ -68,6 +77,7 @@ class OpenAICompatClient:
         self.unavailable_models: set[str] = set()
         self._provider_cooldown_until: dict[str, float] = {}
         self._stream_supported = True
+        self.last_call_timed_out: bool = False
 
     def is_provider_cooling(self, model_name: str) -> bool:
         grp = _model_provider_group(model_name)
@@ -94,6 +104,7 @@ class OpenAICompatClient:
         scenario_budget_remaining_cny: float | None = None,
         max_wait_seconds: float | None = None,
     ) -> LLMResponse | None:
+        self.last_call_timed_out = False
         model_key = model.strip().lower()
         if model_key in self.unavailable_models:
             return None
@@ -164,7 +175,9 @@ class OpenAICompatClient:
                 method="POST",
             )
             sock_timeout = min(40.0, req_timeout) if use_stream else req_timeout
-            deadline = time.monotonic() + req_timeout
+            req_start = time.monotonic()
+            deadline = req_start + req_timeout
+            content_grace = min(25.0, max(0.0, remaining_cap - req_timeout))
             try:
                 with urllib.request.urlopen(request, timeout=sock_timeout) as resp:
                     ctype = ""
@@ -172,7 +185,11 @@ class OpenAICompatClient:
                         ctype = str(resp.headers.get("Content-Type") or "").lower()
                     reasoning_chars = 0
                     if use_stream and "text/event-stream" in ctype:
-                        content, reasoning_chars, usage = _read_sse_stream(resp, deadline=deadline)
+                        content, reasoning_chars, usage = _read_sse_stream(
+                            resp,
+                            deadline=deadline,
+                            content_grace_seconds=content_grace,
+                        )
                     else:
                         raw_text = resp.read().decode("utf-8", errors="replace")
                         if raw_text.lstrip().startswith("data:"):
@@ -194,7 +211,19 @@ class OpenAICompatClient:
                     reasoning_chars=reasoning_chars,
                     effort=safe_effort,
                 )
+                latency_s = time.monotonic() - req_start
                 cost_cny = self.budget.record_usage(model, prompt_tokens, completion_tokens)
+                logger.info(
+                    "LLM ok: model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
+                    model,
+                    safe_effort,
+                    prompt_tokens,
+                    completion_tokens,
+                    reasoning_chars,
+                    len(content),
+                    latency_s,
+                    cost_cny,
+                )
                 return LLMResponse(
                     content=content,
                     model=model,
@@ -203,6 +232,8 @@ class OpenAICompatClient:
                     completion_tokens=completion_tokens,
                     cost_cny=cost_cny,
                     raw_json=extract_json_object(content),
+                    reasoning_chars=reasoning_chars,
+                    latency_seconds=round(latency_s, 2),
                 )
             except urllib.error.HTTPError as err:
                 status = err.code
@@ -241,13 +272,22 @@ class OpenAICompatClient:
                             safe_effort,
                         )
                     return None
+            except _SSEDeadlineError as err:
+                last_err = f"TimeoutError: {err} (r_chars={err.reasoning_chars}, c_chars={err.content_chars})"
+                self.last_call_timed_out = True
+                obs_tokens = (err.reasoning_chars + err.content_chars) // 3
+                charged_out = max(400, obs_tokens) if obs_tokens > 0 else expected_out_tokens
+                self.budget.record_usage(model, approx_in_tokens, charged_out)
+                break
             except TimeoutError as err:
                 last_err = f"{type(err).__name__}: {err}"
+                self.last_call_timed_out = True
                 self.budget.record_usage(model, approx_in_tokens, expected_out_tokens)
                 break
             except (urllib.error.URLError, json.JSONDecodeError, OSError) as err:
                 last_err = f"{type(err).__name__}: {err}"
                 if isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError):
+                    self.last_call_timed_out = True
                     self.budget.record_usage(model, approx_in_tokens, expected_out_tokens)
                     break
 
@@ -320,13 +360,24 @@ def _parse_sse_text(raw_text: str) -> tuple[str, int, dict[str, Any]]:
     return "".join(parts), reasoning_chars, usage
 
 
-def _read_sse_stream(resp: Any, *, deadline: float) -> tuple[str, int, dict[str, Any]]:
+def _read_sse_stream(
+    resp: Any,
+    *,
+    deadline: float,
+    content_grace_seconds: float = 25.0,
+) -> tuple[str, int, dict[str, Any]]:
     parts: list[str] = []
     reasoning_chars = 0
+    content_chars = 0
     usage: dict[str, Any] = {}
     for raw_line in resp:
-        if time.monotonic() > deadline:
-            raise TimeoutError("SSE stream exceeded request deadline")
+        effective_deadline = deadline + content_grace_seconds if content_chars > 0 else deadline
+        if time.monotonic() > effective_deadline:
+            raise _SSEDeadlineError(
+                "SSE stream exceeded request deadline",
+                reasoning_chars=reasoning_chars,
+                content_chars=content_chars,
+            )
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line.startswith("data:"):
             continue
@@ -342,6 +393,7 @@ def _read_sse_stream(resp: Any, *, deadline: float) -> tuple[str, int, dict[str,
         text, r_len = _extract_delta_pieces(chunk)
         if text:
             parts.append(text)
+            content_chars += len(text)
         reasoning_chars += r_len
     return "".join(parts), reasoning_chars, usage
 

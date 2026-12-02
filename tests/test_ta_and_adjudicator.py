@@ -328,6 +328,219 @@ class TestTAAndAdjudicator(unittest.TestCase):
             )
         self.assertEqual(picked_models, ["hy4-flash"])
 
+    def test_timeout_downgrades_high_to_low_and_borderline_stays_low(self) -> None:
+        import time
+
+        from submission_agent.graph import EntityCluster, ScenarioEntityGraph
+        from submission_agent.llm.client import (
+            OpenAICompatClient,
+            _read_sse_stream,
+            _SSEDeadlineError,
+        )
+        from submission_agent.pipeline.base import ScenarioRunContext
+        from submission_agent.pipeline.novelty_cluster import NoveltyClusterAnalyzer
+
+        now = time.monotonic()
+        grace_chunks = [
+            b'data: {"choices":[{"delta":{"content":"{\\"verdict\\":\\"attack\\"}"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+        txt, r_len, _ = _read_sse_stream(grace_chunks, deadline=now + 10.0, content_grace_seconds=25.0)
+        self.assertEqual(txt, '{"verdict":"attack"}')
+        self.assertEqual(r_len, 0)
+
+        expired_reasoning = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"abcde"}}]}\n',
+            b'data: {"choices":[{"delta":{"reasoning_content":"fghij"}}]}\n',
+        ]
+        with self.assertRaises(_SSEDeadlineError) as err_ctx:
+            _read_sse_stream(expired_reasoning, deadline=now - 1.0, content_grace_seconds=25.0)
+        self.assertEqual(err_ctx.exception.reasoning_chars, 0)
+
+        budget = BudgetTracker(max_budget_cny=3.0, total_time_limit_seconds=600.0)
+        client = OpenAICompatClient(base_url="http://localhost:9999/v1", api_key="k", budget=budget)
+        env = RuntimeEnv(
+            answer_path="mock_ans",
+            data_path="mock_data",
+            openai_base_url="http://localhost:9999/v1",
+            openai_api_key="k",
+            openai_models=["deepseek-v4.1-flash", "glm-5.3-flash"],
+        )
+        cfg = PipelineConfig.load(profile="default")
+        ctx = ScenarioRunContext(
+            scenario_name="scen_t",
+            index_path=Path("x"),
+            data_dir=Path("y"),
+            config=cfg,
+            runtime_env=env,
+            budget=budget,
+            llm_client=client,
+            scenario_budget_cny=0.3,
+            scenario_time_limit_seconds=240.0,
+        )
+        analyzer = NoveltyClusterAnalyzer()
+        calls_seen: list[tuple[str, str]] = []
+
+        def _fake_timeout_then_ok(**kwargs):
+            calls_seen.append((str(kwargs["model"]), str(kwargs["reasoning_effort"])))
+            if len(calls_seen) == 1:
+                client.last_call_timed_out = True
+                return None
+            client.last_call_timed_out = False
+            return LLMResponse('{"verdict":"benign"}', str(kwargs["model"]), str(kwargs["reasoning_effort"]), 100, 20, 0.001, {"verdict": "benign"})
+
+        with mock.patch.object(client, "chat_completion", side_effect=_fake_timeout_then_ok):
+            resp = analyzer._call_role(
+                ctx=ctx,
+                role_name="adjudicator",
+                messages=[{"role": "user", "content": "hi"}],
+                scenario_budget_remaining=0.2,
+                escalate=True,
+                effort_override="high",
+                scenario_deadline=time.monotonic() + 100.0,
+            )
+        self.assertIsNotNone(resp)
+        self.assertEqual(calls_seen, [("deepseek-v4.1-flash", "high"), ("glm-5.3-flash", "low")])
+
+        expired_resp = analyzer._call_role(
+            ctx=ctx,
+            role_name="adjudicator",
+            messages=[{"role": "user", "content": "hi"}],
+            scenario_budget_remaining=0.2,
+            scenario_deadline=time.monotonic() + 2.0,
+        )
+        self.assertIsNone(expired_resp)
+
+        graph = ScenarioEntityGraph("scen_b")
+        for i in range(1, 6):
+            pid = f"pr-{i}"
+            graph.events[pid] = NormalizedEvent(pid, "f", i, "ecar", timestamp=100.0 + i, host="h1", pid=str(i), event_type="eCAR:PROCESS:CREATE")
+            graph.clusters.append(
+                EntityCluster(
+                    cluster_id=f"C{i:03d}",
+                    hosts=["h1"],
+                    start_ts=100.0,
+                    end_ts=105.0,
+                    score=6.0 - i,
+                    event_ids=[pid],
+                    seed_ids=[pid],
+                    max_rule_score=0.9 if i == 1 else 0.4,
+                    card_summary=f"[C{i:03d}] test",
+                )
+            )
+        triage_ok = LLMResponse(
+            '{"verdict":"attack","selected_clusters":["C001"],"borderline_clusters":["C002"],"confidence":0.88}',
+            "deepseek-v4.1-flash",
+            "low",
+            100,
+            50,
+            0.001,
+            {"verdict": "attack", "selected_clusters": ["C001"], "borderline_clusters": ["C002"], "confidence": 0.88},
+        )
+        adj_ok = LLMResponse(
+            '{"verdict":"attack","confirmed_clusters":["C001"],"tactics":[{"ta":"TA0002","confidence":0.95,"evidence_aliases":["E1"]}]}',
+            "deepseek-v4.1-flash",
+            "low",
+            100,
+            50,
+            0.001,
+            {"verdict": "attack", "confirmed_clusters": ["C001"], "tactics": [{"ta": "TA0002", "confidence": 0.95, "evidence_aliases": ["E1"]}]},
+        )
+        efforts_used: list[str] = []
+        seq = [triage_ok, adj_ok]
+
+        def _fake_border(**kwargs):
+            efforts_used.append(str(kwargs["reasoning_effort"]))
+            return seq.pop(0)
+
+        with mock.patch.object(client, "chat_completion", side_effect=_fake_border):
+            pred, _, _ = analyzer._run_llm_adjudication(
+                ctx=ctx,
+                graph=graph,
+                max_clusters=50,
+                max_events=120,
+                ta_limit=3,
+                max_physical_ids=180,
+                min_time_for_llm=25.0,
+                scenario_deadline=time.monotonic() + 240.0,
+            )
+        self.assertIsNotNone(pred)
+        self.assertEqual(efforts_used, ["low", "low"])
+
+        graph2 = ScenarioEntityGraph("scen_companion")
+        for i, (h, nov, pks) in enumerate(
+            [
+                ("app-1", False, ["p1"]),
+                ("app-1", True, ["p2", "p3"]),
+                ("dc-1", True, ["p4", "p5"]),
+                ("app-2", False, ["p6"]),
+                ("app-3", False, ["p7"]),
+            ],
+            start=1,
+        ):
+            pid = f"pr-{i}"
+            graph2.events[pid] = NormalizedEvent(pid, "f", i, "ecar", timestamp=100.0 + i, host=h, pid=str(i), event_type="eCAR:PROCESS:CREATE")
+            if nov:
+                graph2.novel_image_ids.add(pid)
+            graph2.clusters.append(
+                EntityCluster(
+                    cluster_id=f"C{i:03d}",
+                    hosts=[h],
+                    start_ts=100.0,
+                    end_ts=105.0,
+                    score=6.0 - i,
+                    process_keys=pks,
+                    event_ids=[pid],
+                    seed_ids=[pid],
+                    max_rule_score=0.9 if i == 1 else 0.0,
+                    has_novel_image=nov,
+                    card_summary=f"[C{i:03d}] test",
+                )
+            )
+        t_sel = LLMResponse(
+            '{"verdict":"attack","selected_clusters":["C001"],"borderline_clusters":[],"confidence":0.9}',
+            "deepseek-v4.1-flash",
+            "low",
+            100,
+            50,
+            0.001,
+            {"verdict": "attack", "selected_clusters": ["C001"], "borderline_clusters": [], "confidence": 0.9},
+        )
+        a_sel = LLMResponse(
+            '{"verdict":"attack","confirmed_clusters":["C001","C002"],"tactics":[{"ta":"TA0002","confidence":0.95,"evidence_aliases":["E1"]}]}',
+            "deepseek-v4.1-flash",
+            "low",
+            100,
+            50,
+            0.001,
+            {"verdict": "attack", "confirmed_clusters": ["C001", "C002"], "tactics": [{"ta": "TA0002", "confidence": 0.95, "evidence_aliases": ["E1"]}]},
+        )
+        captured_adj_user: list[str] = []
+        seq2 = [t_sel, a_sel]
+
+        def _fake_comp(**kwargs):
+            if len(seq2) == 1:
+                captured_adj_user.append(kwargs["messages"][-1]["content"])
+            return seq2.pop(0)
+
+        with mock.patch.object(client, "chat_completion", side_effect=_fake_comp):
+            pred2, _, _ = analyzer._run_llm_adjudication(
+                ctx=ctx,
+                graph=graph2,
+                max_clusters=50,
+                max_events=120,
+                ta_limit=3,
+                max_physical_ids=180,
+                min_time_for_llm=25.0,
+                scenario_deadline=time.monotonic() + 240.0,
+            )
+        self.assertIsNotNone(pred2)
+        assert pred2 is not None
+        self.assertEqual(pred2.physical_id_set, ["pr-1", "pr-2"])
+        self.assertIn("BORDERLINE C002", captured_adj_user[0])
+        self.assertIn("[NEW_BIN]", captured_adj_user[0])
+        self.assertNotIn("C003", captured_adj_user[0])
+
 
 if __name__ == "__main__":
     unittest.main()

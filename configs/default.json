@@ -9,7 +9,7 @@
     "use_a_board_prior": true
   },
   "harness": {
-    "max_clusters_in_prompt": 75,
+    "max_clusters_in_prompt": 50,
     "max_events_in_adjudicator": 120
   },
   "llm": {
