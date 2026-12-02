@@ -1,0 +1,613 @@
+from __future__ import annotations
+
+import bisect
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from submission_agent.graph.entity_graph import ScenarioEntityGraph
+from submission_agent.harness.evidence_basket import EvidenceBasket
+from submission_agent.novelty.templates import ip_class
+
+_LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
+_CLUSTER_NUM_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
+_HIGH_VALUE_TIMELINE_TYPES = frozenset(
+    {
+        "eCAR:PROCESS:CREATE",
+        "eCAR:USER_SESSION:LOGIN",
+        "eCAR:FLOW:CONNECT",
+        "eCAR:THREAD:REMOTE_CREATE",
+        "eCAR:PROCESS:OPEN",
+        "Sysmon:1",
+        "Sysmon:3",
+        "Sysmon:8",
+        "Sysmon:10",
+        "Sysmon:11",
+        "Sysmon:19",
+        "Sysmon:20",
+        "Sysmon:21",
+        "WinSec:4624",
+        "WinSec:4625",
+        "WinSec:4648",
+        "WinSec:4662",
+        "WinSec:4688",
+        "WinSec:4697",
+        "WinSec:4698",
+        "WinSec:4720",
+        "WinSec:4728",
+        "WinSec:4732",
+        "WinSec:4756",
+        "WinSec:4769",
+        "WinSec:1102",
+        "WinSys:7045",
+        "WinPS:4104",
+        "bash_history",
+    }
+)
+
+
+@dataclass(slots=True)
+class ToolBatchResult:
+    rendered_text: str
+    executed_calls: int
+    cached_calls: int
+    new_clusters: int
+    new_events: int
+
+
+def _parse_ts(value: float | int | str | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v / 1000.0 if v > 1e11 else v
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        v = float(raw)
+        return v / 1000.0 if v > 1e11 else v
+    except ValueError:
+        pass
+    norm = raw.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _normalize_cluster_id(raw: Any) -> str:
+    s = str(raw or "").strip().upper()
+    if not s:
+        return ""
+    m = _CLUSTER_NUM_RE.search(s)
+    if m:
+        return f"C{int(m.group(1)):03d}"
+    return s
+
+
+class ForensicToolbox:
+    def __init__(self, graph: ScenarioEntityGraph, basket: EvidenceBasket) -> None:
+        self.graph = graph
+        self.basket = basket
+        self.events_by_host: dict[str, list[tuple[float, str]]] = defaultdict(list)
+        self.host_timestamps: dict[str, list[float]] = {}
+        self.pid_to_clusters: dict[str, list[str]] = defaultdict(list)
+        self.pid_to_proc_key: dict[str, str] = {}
+        self.lateral_by_host: dict[str, list[tuple[float, str]]] = defaultdict(list)
+        self._build_indexes()
+
+    def _build_indexes(self) -> None:
+        for c in self.graph.clusters:
+            for pid in c.event_ids:
+                self.pid_to_clusters[pid].append(c.cluster_id)
+
+        for pkey, node in self.graph.procs.items():
+            for pid in (*node.create_ids, *node.term_ids, *node.action_ids, *node.aux_ids):
+                self.pid_to_proc_key[pid] = pkey
+            for mev in node.module_events:
+                self.pid_to_proc_key[mev.physical_id] = pkey
+            for fev in node.flow_events:
+                self.pid_to_proc_key[fev.physical_id] = pkey
+
+        for pid, ev in self.graph.events.items():
+            ts = ev.timestamp if ev.timestamp is not None else 0.0
+            h = (ev.host or "").lower()
+            if h:
+                self.events_by_host[h].append((ts, pid))
+            if self._is_lateral_event(ev):
+                if h:
+                    self.lateral_by_host[h].append((ts, pid))
+                if ev.dst_ip and ip_class(ev.dst_ip) == "int":
+                    dst_h = self.graph.ip_to_host.get(ev.dst_ip, "").lower()
+                    if dst_h and dst_h != h:
+                        self.lateral_by_host[dst_h].append((ts, pid))
+                if ev.src_ip and ip_class(ev.src_ip) == "int":
+                    src_h = self.graph.ip_to_host.get(ev.src_ip, "").lower()
+                    if src_h and src_h != h:
+                        self.lateral_by_host[src_h].append((ts, pid))
+
+        for h, rows in self.events_by_host.items():
+            rows.sort(key=lambda item: (item[0], item[1]))
+            self.host_timestamps[h] = [item[0] for item in rows]
+
+        for rows in self.lateral_by_host.values():
+            rows.sort(key=lambda item: (item[0], item[1]))
+
+    def _is_lateral_event(self, ev: Any) -> bool:
+        et = ev.event_type
+        if et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ev.dst_port in _LATERAL_PORTS and ip_class(ev.dst_ip) == "int":
+            return True
+        if et in {"WinSec:4624", "WinSec:4625", "WinSec:4648", "eCAR:USER_SESSION:LOGIN"} and ip_class(ev.src_ip) in {"int", "ext"}:
+            return True
+        if ev.source_type == "syslog" and ev.action.lower() == "sshd":
+            return True
+        if (
+            ev.source_type in {"zeek_conn", "zeek_smb_files", "zeek_smb_mapping", "zeek_dce_rpc", "zeek_ssh", "zeek_rdp"}
+            and (ev.dst_port in _LATERAL_PORTS or ev.source_type != "zeek_conn")
+        ):
+            return True
+        return any(
+            h.rule_id in {"LATERAL_REMOTE_EXEC", "LATERAL_WINRM_SESSION", "LATERAL_SMB_ADMIN_SHARE", "CRED_PTH_SECLOGO"}
+            for h in self.graph.rule_hits_by_id.get(ev.physical_id, ())
+        )
+
+    def _resolve_host_key(self, raw_host: str) -> str:
+        q = (raw_host or "").strip().lower()
+        if not q:
+            return ""
+        if q in self.events_by_host:
+            return q
+        short = q.split(".", 1)[0]
+        if short in self.events_by_host:
+            return short
+        for h in self.events_by_host:
+            if h.startswith(short) or short in h:
+                return h
+        return q
+
+    def inspect_cluster(
+        self,
+        *,
+        cluster_id: str,
+        offset: int = 0,
+        limit: int = 40,
+    ) -> tuple[str, int, int]:
+        cid = _normalize_cluster_id(cluster_id)
+        cluster = self.graph.get_cluster(cid)
+        if cluster is None:
+            return f"inspect_cluster({cluster_id!r}): cluster not found (total clusters={len(self.graph.clusters)}).", 0, 0
+
+        is_hidden = cluster.cluster_id not in self.basket.initial_cluster_ids
+        new_c = self.basket.register_visible_clusters([cluster.cluster_id], is_initial=False)
+        self.basket.mark_inspected(cluster.cluster_id)
+
+        off = max(0, int(offset))
+        lim = max(1, min(40, int(limit)))
+        total = len(cluster.event_ids)
+        sliced = cluster.event_ids[off : off + lim]
+        before_ev = len(self.basket.alias_to_pid)
+        rule_tags = sorted({h.rule_id for h in cluster.rule_hits})
+        header = (
+            f"inspect_cluster({cluster.cluster_id}, offset={off}, limit={lim}) | "
+            f"hosts={','.join(cluster.hosts)} | showing {off + 1 if sliced else 0}-{off + len(sliced)} of {total} events"
+            + (f" | rules={','.join(rule_tags)}" if rule_tags else "")
+            + (" | NEW_BIN" if cluster.has_novel_image else "")
+        )
+        lines = [header]
+        for pid in sliced:
+            line = self.basket.format_event_line(
+                pid,
+                max_len=280,
+                is_discovery=is_hidden,
+                pid_to_clusters=self.pid_to_clusters,
+            )
+            if line:
+                lines.append("  " + line)
+        if off + len(sliced) < total:
+            lines.append(f"  ... ({total - (off + len(sliced))} more events; pass offset={off + len(sliced)} to view next page)")
+        new_ev = len(self.basket.alias_to_pid) - before_ev
+        return "\n".join(lines), new_c, new_ev
+
+    def list_clusters(
+        self,
+        *,
+        host: str = "",
+        modality: str = "",
+        keyword: str = "",
+        limit: int = 25,
+    ) -> tuple[str, int, int]:
+        h_q = (host or "").strip().lower().split(".", 1)[0]
+        m_q = (modality or "").strip().lower()
+        k_q = (keyword or "").strip().lower()
+        lim = max(1, min(25, int(limit)))
+
+        matched = []
+        for c in self.graph.clusters:
+            if h_q and not any(h_q in ch.lower() for ch in c.hosts):
+                continue
+            if m_q and not any(m_q in cm.lower() for cm in c.modalities):
+                continue
+            if (
+                k_q
+                and k_q not in c.card_summary.lower()
+                and not any(
+                    k_q in self.graph.events[pid].searchable_text()
+                    for pid in c.event_ids[:15]
+                    if pid in self.graph.events
+                )
+            ):
+                continue
+            matched.append(c)
+
+        shown = matched[:lim]
+        new_c = self.basket.register_visible_clusters([c.cluster_id for c in shown], is_initial=False)
+        header = (
+            f"list_clusters(host={host!r}, modality={modality!r}, keyword={keyword!r}) | "
+            f"matched {len(matched)} clusters (showing {len(shown)}):"
+        )
+        lines = [header] + [f"  {c.card_summary}" for c in shown]
+        if len(matched) > len(shown):
+            lines.append(f"  ... ({len(matched) - len(shown)} more clusters; refine filters with host/modality/keyword)")
+        return "\n".join(lines), new_c, 0
+
+    def search_indicator(
+        self,
+        *,
+        indicator: str,
+        host: str = "",
+        max_results: int = 30,
+    ) -> tuple[str, int, int]:
+        ind = (indicator or "").strip()
+        if len(ind) < 3:
+            return "search_indicator error: indicator must be at least 3 characters.", 0, 0
+        q = ind.lower()
+        h_q = (host or "").strip().lower().split(".", 1)[0]
+        lim = max(1, min(35, int(max_results)))
+
+        hits: list[tuple[float, float, str]] = []
+        for pid, ev in self.graph.events.items():
+            if h_q and h_q not in ev.host.lower():
+                continue
+            if (
+                q in ev.src_ip.lower()
+                or q in ev.dst_ip.lower()
+                or q in ev.domain.lower()
+                or q in ev.url.lower()
+                or q in ev.image_path.lower()
+                or q in ev.target_path.lower()
+                or q in ev.command_line.lower()
+                or q in ev.user.lower()
+                or q in ev.summary.lower()
+            ):
+                rscore = max((h.score for h in self.graph.rule_hits_by_id.get(pid, ())), default=0.0)
+                nscore = self.graph.novelty_scores.get(pid, 0.0)
+                img_bonus = 0.5 if pid in self.graph.novel_image_ids else 0.0
+                prio = rscore * 2.0 + nscore + img_bonus
+                hits.append((-prio, ev.timestamp if ev.timestamp is not None else 0.0, pid))
+
+        hits.sort(key=lambda item: (item[0], item[1], item[2]))
+        total = len(hits)
+        chosen = sorted(hits[:lim], key=lambda item: (item[1], item[2]))
+
+        related_cids: list[str] = []
+        before_ev = len(self.basket.alias_to_pid)
+        lines = [
+            f"search_indicator(indicator={ind!r}, host={host!r}) | matched {total} events (showing {len(chosen)}):"
+        ]
+        for _, _, pid in chosen:
+            related_cids.extend(self.pid_to_clusters.get(pid, ()))
+            line = self.basket.format_event_line(pid, max_len=280, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
+            if line:
+                lines.append("  " + line)
+        if total > len(chosen):
+            lines.append(f"  ... ({total - len(chosen)} more matches; narrow with host=... or a more specific indicator)")
+        new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
+        new_ev = len(self.basket.alias_to_pid) - before_ev
+        return "\n".join(lines), new_c, new_ev
+
+    def search_host_timeline(
+        self,
+        *,
+        host: str,
+        center_ts: float | int | str,
+        window_seconds: int = 600,
+        keyword: str = "",
+        source_type: str = "",
+        limit: int = 35,
+    ) -> tuple[str, int, int]:
+        h_key = self._resolve_host_key(host)
+        rows = self.events_by_host.get(h_key)
+        if not rows:
+            return f"search_host_timeline(host={host!r}): host not found in retained telemetry.", 0, 0
+        ts_val = _parse_ts(center_ts)
+        if ts_val is None:
+            return f"search_host_timeline error: invalid center_ts={center_ts!r}.", 0, 0
+
+        win = max(10, min(1800, int(window_seconds)))
+        lim = max(1, min(35, int(limit)))
+        k_q = (keyword or "").strip().lower()
+        s_q = (source_type or "").strip().lower()
+
+        ts_list = self.host_timestamps[h_key]
+        lo = bisect.bisect_left(ts_list, ts_val - win)
+        hi = bisect.bisect_right(ts_list, ts_val + win)
+
+        scored: list[tuple[float, float, str]] = []
+        for idx in range(lo, hi):
+            ev_ts, pid = rows[idx]
+            ev = self.graph.events[pid]
+            if s_q and s_q not in ev.source_type.lower():
+                continue
+            if k_q and k_q not in ev.searchable_text():
+                continue
+            rscore = max((h.score for h in self.graph.rule_hits_by_id.get(pid, ())), default=0.0)
+            nscore = self.graph.novelty_scores.get(pid, 0.0)
+            hv = 0.35 if ev.event_type in _HIGH_VALUE_TIMELINE_TYPES else 0.0
+            img_b = 0.5 if pid in self.graph.novel_image_ids else 0.0
+            prox = max(0.0, 0.3 * (1.0 - abs(ev_ts - ts_val) / max(1.0, float(win))))
+            prio = rscore * 2.5 + nscore + hv + img_b + prox
+            scored.append((-prio, ev_ts, pid))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        total = len(scored)
+        chosen = sorted(scored[:lim], key=lambda item: (item[1], item[2]))
+
+        related_cids: list[str] = []
+        before_ev = len(self.basket.alias_to_pid)
+        lines = [
+            f"search_host_timeline(host={h_key}, window=+/-{win}s, keyword={keyword!r}, source={source_type!r}) | "
+            f"matched {total} events (showing {len(chosen)}):"
+        ]
+        for _, _, pid in chosen:
+            related_cids.extend(self.pid_to_clusters.get(pid, ()))
+            line = self.basket.format_event_line(pid, max_len=280, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
+            if line:
+                lines.append("  " + line)
+        if total > len(chosen):
+            lines.append(f"  ... ({total - len(chosen)} more events in window; refine with keyword/source_type or smaller window)")
+        new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
+        new_ev = len(self.basket.alias_to_pid) - before_ev
+        return "\n".join(lines), new_c, new_ev
+
+    def trace_lateral_links(
+        self,
+        *,
+        host: str,
+        start_ts: float | int | str | None = None,
+        end_ts: float | int | str | None = None,
+        limit: int = 35,
+    ) -> tuple[str, int, int]:
+        h_key = self._resolve_host_key(host)
+        rows = self.lateral_by_host.get(h_key, [])
+        t_start = _parse_ts(start_ts)
+        t_end = _parse_ts(end_ts)
+        lim = max(1, min(35, int(limit)))
+
+        scored: list[tuple[float, float, str]] = []
+        seen_pids: set[str] = set()
+        for ev_ts, pid in rows:
+            if pid in seen_pids:
+                continue
+            if t_start is not None and ev_ts < t_start:
+                continue
+            if t_end is not None and ev_ts > t_end:
+                continue
+            seen_pids.add(pid)
+            rscore = max((h.score for h in self.graph.rule_hits_by_id.get(pid, ())), default=0.0)
+            nscore = self.graph.novelty_scores.get(pid, 0.0)
+            in_cluster = 0.4 if pid in self.pid_to_clusters else 0.0
+            scored.append((-(rscore * 2.5 + nscore + in_cluster), ev_ts, pid))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        total = len(scored)
+        chosen = sorted(scored[:lim], key=lambda item: (item[1], item[2]))
+
+        related_cids: list[str] = []
+        before_ev = len(self.basket.alias_to_pid)
+        ips = sorted(self.graph.host_to_ips.get(h_key, ()))
+        lines = [
+            f"trace_lateral_links(host={h_key}, ips={','.join(ips[:3]) or '-'}) | "
+            f"matched {total} lateral/auth events (showing {len(chosen)}):"
+        ]
+        for _, _, pid in chosen:
+            ev = self.graph.events[pid]
+            related_cids.extend(self.pid_to_clusters.get(pid, ()))
+            peer_parts: list[str] = []
+            if ev.src_ip and ev.src_ip in self.graph.ip_to_host:
+                peer_parts.append(f"src_host={self.graph.ip_to_host[ev.src_ip]}")
+            if ev.dst_ip and ev.dst_ip in self.graph.ip_to_host:
+                peer_parts.append(f"dst_host={self.graph.ip_to_host[ev.dst_ip]}")
+            peer_note = f" ({', '.join(peer_parts)})" if peer_parts else ""
+            line = self.basket.format_event_line(pid, max_len=250, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
+            if line:
+                lines.append("  " + line + peer_note)
+        for lk in self.graph.cross_cluster_links:
+            if h_key in str(lk.get("indicator", "")).lower():
+                lines.append(f"  [GRAPH_LINK] {lk['src']}<->{lk['dst']} ({lk['type']}: {lk['indicator']})")
+                related_cids.extend([lk["src"], lk["dst"]])
+        new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
+        new_ev = len(self.basket.alias_to_pid) - before_ev
+        return "\n".join(lines), new_c, new_ev
+
+    def expand_event_context(
+        self,
+        *,
+        alias: str,
+        limit: int = 30,
+    ) -> tuple[str, int, int]:
+        pid = self.basket.resolve_alias(alias)
+        if not pid or pid not in self.graph.events:
+            return f"expand_event_context({alias!r}): unknown alias.", 0, 0
+
+        lim = max(1, min(35, int(limit)))
+        ev = self.graph.events[pid]
+        related_pids: list[str] = [pid]
+        seen: set[str] = {pid}
+
+        def _add(item_pid: str) -> None:
+            if item_pid and item_pid not in seen and item_pid in self.graph.events:
+                seen.add(item_pid)
+                related_pids.append(item_pid)
+
+        pkey = self.pid_to_proc_key.get(pid)
+        proc_notes: list[str] = []
+        if pkey and pkey in self.graph.procs:
+            node = self.graph.procs[pkey]
+            proc_notes.append(f"proc={node.image} (pid={node.pid}, user={node.user or '-'})")
+            for xpid in self.graph._collect_process_events(node):
+                _add(xpid)
+            if node.parent_key and node.parent_key in self.graph.procs:
+                pnode = self.graph.procs[node.parent_key]
+                proc_notes.append(f"parent={pnode.image} (pid={pnode.pid})")
+                for xpid in pnode.create_ids[:2]:
+                    _add(xpid)
+            for ckey in node.child_keys[:4]:
+                cnode = self.graph.procs[ckey]
+                for xpid in cnode.create_ids[:2]:
+                    _add(xpid)
+            anc, logs = self.graph._collect_session_ancestors_and_logins([pkey])
+            for xpid in (*logs[:4], *anc[:4]):
+                _add(xpid)
+
+        if ev.source_type.startswith("zeek_") and ev.uid:
+            for zpid in self.graph._expand_zeek_uid(ev.uid):
+                _add(zpid)
+
+        cids = self.pid_to_clusters.get(pid, [])
+        related_cids = list(cids)
+        for rpid in related_pids:
+            related_cids.extend(self.pid_to_clusters.get(rpid, ()))
+
+        related_pids.sort(key=lambda x: (self.graph.events[x].timestamp or 0.0, x))
+        shown = related_pids[:lim]
+        before_ev = len(self.basket.alias_to_pid)
+        lines = [
+            f"expand_event_context({alias}) | clusters={','.join(cids) or 'none'} | "
+            + ("; ".join(proc_notes) if proc_notes else f"src={ev.source_type}")
+            + f" | showing {len(shown)} of {len(related_pids)} linked events:"
+        ]
+        for rpid in shown:
+            line = self.basket.format_event_line(rpid, max_len=280, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
+            if line:
+                lines.append("  " + line)
+        new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
+        new_ev = len(self.basket.alias_to_pid) - before_ev
+        return "\n".join(lines), new_c, new_ev
+
+    def execute_batch(
+        self,
+        calls: Any,
+        *,
+        allowed_tools: set[str] | None = None,
+        max_calls: int = 4,
+        max_total_chars: int = 9000,
+    ) -> ToolBatchResult:
+        if not isinstance(calls, list) or not calls:
+            return ToolBatchResult("No valid tool calls provided.", 0, 0, 0, 0)
+
+        blocks: list[str] = []
+        total_chars = 0
+        executed = 0
+        cached = 0
+        new_clusters = 0
+        new_events = 0
+
+        for idx, raw_call in enumerate(calls[:max_calls], start=1):
+            if not isinstance(raw_call, dict):
+                continue
+            tool_name = str(raw_call.get("tool") or raw_call.get("name") or "").strip().lower()
+            raw_args = raw_call.get("args") if isinstance(raw_call.get("args"), dict) else {}
+            if not raw_args:
+                raw_args = {k: v for k, v in raw_call.items() if k not in {"tool", "name", "args"}}
+
+            if allowed_tools is not None and tool_name not in allowed_tools:
+                blocks.append(f"[Call {idx}: {tool_name}] error: tool not permitted in this stage.")
+                continue
+
+            cache_key = f"{tool_name}:{json.dumps(raw_args, sort_keys=True, ensure_ascii=False, default=str)}"
+            if cache_key in self.basket.query_cache:
+                cached += 1
+                blocks.append(f"[Call {idx}: {tool_name}] DUPLICATE QUERY SKIPPED (already returned earlier).")
+                continue
+
+            try:
+                out_text, add_c, add_e = self._dispatch(tool_name, raw_args)
+            except Exception as err:
+                out_text, add_c, add_e = f"{tool_name} error: {err}", 0, 0
+
+            self.basket.query_cache[cache_key] = out_text
+            executed += 1
+            new_clusters += add_c
+            new_events += add_e
+
+            remaining_budget = max_total_chars - total_chars
+            if remaining_budget <= 120:
+                blocks.append(f"[Call {idx}: {tool_name}] omitted due to turn output budget ({max_total_chars} chars).")
+                break
+            if len(out_text) > remaining_budget:
+                out_text = out_text[: remaining_budget - 40] + "\n  ... [truncated at batch char limit]"
+            blocks.append(f"[Call {idx}]\n{out_text}")
+            total_chars += len(out_text)
+
+        return ToolBatchResult(
+            rendered_text="\n\n".join(blocks) if blocks else "No valid tool calls executed.",
+            executed_calls=executed,
+            cached_calls=cached,
+            new_clusters=new_clusters,
+            new_events=new_events,
+        )
+
+    def _dispatch(self, tool_name: str, args: dict[str, Any]) -> tuple[str, int, int]:
+        if tool_name == "inspect_cluster":
+            return self.inspect_cluster(
+                cluster_id=str(args.get("cluster_id") or args.get("id") or ""),
+                offset=int(args.get("offset", 0) or 0),
+                limit=int(args.get("limit", 40) or 40),
+            )
+        if tool_name == "list_clusters":
+            return self.list_clusters(
+                host=str(args.get("host") or ""),
+                modality=str(args.get("modality") or ""),
+                keyword=str(args.get("keyword") or ""),
+                limit=int(args.get("limit", 25) or 25),
+            )
+        if tool_name == "search_indicator":
+            return self.search_indicator(
+                indicator=str(args.get("indicator") or args.get("query") or ""),
+                host=str(args.get("host") or ""),
+                max_results=int(args.get("max_results", args.get("limit", 30)) or 30),
+            )
+        if tool_name == "search_host_timeline":
+            return self.search_host_timeline(
+                host=str(args.get("host") or ""),
+                center_ts=args.get("center_ts", args.get("timestamp")),
+                window_seconds=int(args.get("window_seconds", 600) or 600),
+                keyword=str(args.get("keyword") or ""),
+                source_type=str(args.get("source_type") or ""),
+                limit=int(args.get("limit", 35) or 35),
+            )
+        if tool_name == "trace_lateral_links":
+            return self.trace_lateral_links(
+                host=str(args.get("host") or ""),
+                start_ts=args.get("start_ts"),
+                end_ts=args.get("end_ts"),
+                limit=int(args.get("limit", 35) or 35),
+            )
+        if tool_name == "expand_event_context":
+            return self.expand_event_context(
+                alias=str(args.get("alias") or args.get("event_alias") or ""),
+                limit=int(args.get("limit", 30) or 30),
+            )
+        return (
+            f"Unknown tool {tool_name!r}. Available tools: inspect_cluster, list_clusters, "
+            "search_indicator, search_host_timeline, trace_lateral_links, expand_event_context.",
+            0,
+            0,
+        )
