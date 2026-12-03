@@ -61,6 +61,15 @@ def build_semantic_ta_pool(
             for ta in hit.tactics:
                 _add(ta, pid)
 
+    endpoint_hosts = {
+        ev.host.lower()
+        for pid in confirmed_ids
+        if (ev := events_by_id.get(pid)) is not None
+        and ev.host
+        and not ev.source_type.startswith("zeek_")
+    }
+    is_multi_host = len(endpoint_hosts) >= 2
+
     for pid in confirmed_ids:
         ev = events_by_id.get(pid)
         if ev is None:
@@ -68,7 +77,14 @@ def build_semantic_ta_pool(
         et = ev.event_type
         src = ev.source_type
         cmd_low = (ev.command_line or "").lower()
-        tgt_low = (ev.target_path or "").lower()
+        tgt_low = (ev.target_path or "").replace("/", "\\").lower()
+        ua_low = str(ev.extra.get("user_agent") or "").lower()
+
+        if (
+            src in {"web_access", "zeek_http"}
+            and any(tok in ua_low for tok in ("nikto", "sqlmap", "gobuster", "dirbuster", "ffuf", "nuclei", "wpscan", "masscan", "nmap", "zgrab", "hydra"))
+        ):
+            _add("TA0043", pid)
 
         if et in _EXEC_EVENT_TYPES:
             _add("TA0002", pid)
@@ -116,25 +132,28 @@ def build_semantic_ta_pool(
         ):
             _add("TA0004", pid)
 
+        is_sideload_mod = (
+            et in {"eCAR:MODULE:LOAD", "Sysmon:7"}
+            and bool(tgt_low)
+            and not tgt_low.startswith(("c:\\windows\\system32\\", "c:\\windows\\syswow64\\", "c:\\program files"))
+        )
+        is_artifact_del = et == "eCAR:FILE:DELETE" and any(
+            tok in tgt_low for tok in ("bash_history", "\\var\\log\\", ".evtx")
+        )
+        orig_fn = str(ev.extra.get("OriginalFileName") or "").strip().lower()
+        img_base = (ev.image_path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        is_masq = bool(orig_fn and img_base and orig_fn != img_base)
         if (
-            et
-            in {
-                "eCAR:MODULE:LOAD",
-                "Sysmon:7",
-                "Sysmon:8",
-                "eCAR:THREAD:REMOTE_CREATE",
-                "eCAR:FILE:CREATE",
-                "eCAR:FILE:WRITE",
-                "eCAR:FILE:DELETE",
-                "Sysmon:11",
-                "WinPS:4104",
-            }
-            or any(tok in cmd_low for tok in ("-enc", "frombase64string", "history -c", "shred", "amsi"))
+            et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE", "WinPS:4104"}
+            or is_sideload_mod
+            or is_artifact_del
+            or is_masq
+            or any(tok in cmd_low for tok in ("-enc", "frombase64string", "history -c", "unset histfile", "shred", "amsi", "-w hidden", "-windowstyle hidden"))
         ):
             _add("TA0005", pid)
 
         if (
-            et in {"WinSec:4769", "WinSec:4662"}
+            et in {"WinSec:4768", "WinSec:4769", "WinSec:4662"}
             or src == "zeek_dce_rpc"
             or (et in {"Sysmon:10", "eCAR:PROCESS:OPEN"} and tgt_low.endswith("lsass.exe"))
             or any(
@@ -153,7 +172,8 @@ def build_semantic_ta_pool(
         if (
             ((et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}) and ip_class(ev.dst_ip) == "int" and ev.dst_port in _LATERAL_PORTS)
             or (
-                (et in {"WinSec:4624", "eCAR:USER_SESSION:LOGIN"} or (src == "syslog" and ev.action.lower() == "sshd"))
+                is_multi_host
+                and (et in {"WinSec:4624", "eCAR:USER_SESSION:LOGIN"} or (src == "syslog" and ev.action.lower() == "sshd"))
                 and ip_class(ev.src_ip) == "int"
             )
             or src in {"zeek_smb_files", "zeek_smb_mapping"}
@@ -164,17 +184,28 @@ def build_semantic_ta_pool(
         if any(tok in cmd_low for tok in ("tar ", "zip ", "7z ", "compress-archive")):
             _add("TA0009", pid)
 
+        is_big_ext_upload = src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and int(ev.extra.get("orig_bytes") or 0) >= 5_000_000
         if (
-            (src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and int(ev.extra.get("orig_bytes") or 0) >= 5_000_000)
+            is_big_ext_upload
             or any(tok in cmd_low for tok in (" -t ", "--upload-file", "--data-binary", "rclone ", "scp "))
         ):
             _add("TA0010", pid)
 
         if (
-            ((et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or src.startswith("zeek_")) and ip_class(ev.dst_ip) == "ext")
+            (
+                (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or (src.startswith("zeek_") and src != "zeek_smtp"))
+                and ip_class(ev.dst_ip) == "ext"
+                and not is_big_ext_upload
+            )
             or src == "zeek_x509"
         ):
             _add("TA0011", pid)
+
+        if any(
+            tok in cmd_low
+            for tok in ("delete shadows", "delete catalog", "recoveryenabled no", "dd if=/dev/zero", "mkfs.", "ransom", "encrypt ")
+        ):
+            _add("TA0040", pid)
 
         if (
             et == "WinSec:1102"
@@ -379,11 +410,15 @@ def calibrate_llm_tactics(
         return {}
 
     rule_tactics: dict[str, list[str]] = defaultdict(list)
+    primary_rule_tactics: set[str] = set()
     for pid in confirmed_ids:
         for hit in rule_hits_by_id.get(pid, ()):
-            for ta in hit.tactics:
-                if ta in VALID_ATTACK_V19_TACTICS and pid not in rule_tactics[ta]:
-                    rule_tactics[ta].append(pid)
+            for idx_ta, ta in enumerate(hit.tactics):
+                if ta in VALID_ATTACK_V19_TACTICS:
+                    if idx_ta == 0:
+                        primary_rule_tactics.add(ta)
+                    if pid not in rule_tactics[ta]:
+                        rule_tactics[ta].append(pid)
 
     semantic_pool = build_semantic_ta_pool(
         confirmed_ids,
@@ -404,11 +439,11 @@ def calibrate_llm_tactics(
 
     out: dict[str, list[str]] = {}
     for ta, (conf, llm_cands) in parsed_map.items():
-        has_rule_support = ta in rule_tactics
+        has_primary_rule = ta in primary_rule_tactics
         has_sem_support = bool(semantic_pool.get(ta))
-        if ta in HIGH_PRIOR_TACTICS or has_rule_support:
+        if ta in HIGH_PRIOR_TACTICS or has_primary_rule:
             threshold = min_high_prior_conf
-        elif has_sem_support:
+        elif has_sem_support or ta in rule_tactics:
             threshold = min_general_conf
         else:
             threshold = max(min_general_conf, min_unanchored_conf)
@@ -483,11 +518,15 @@ def aggregate_voted_tactics(
         )
 
     rule_tactics: dict[str, list[str]] = defaultdict(list)
+    primary_rule_tactics: set[str] = set()
     for pid in confirmed_ids:
         for hit in rule_hits_by_id.get(pid, ()):
-            for ta in hit.tactics:
-                if ta in VALID_ATTACK_V19_TACTICS and pid not in rule_tactics[ta]:
-                    rule_tactics[ta].append(pid)
+            for idx_ta, ta in enumerate(hit.tactics):
+                if ta in VALID_ATTACK_V19_TACTICS:
+                    if idx_ta == 0:
+                        primary_rule_tactics.add(ta)
+                    if pid not in rule_tactics[ta]:
+                        rule_tactics[ta].append(pid)
 
     semantic_pool = build_semantic_ta_pool(
         confirmed_ids,
@@ -528,8 +567,8 @@ def aggregate_voted_tactics(
 
     out: dict[str, list[str]] = {}
     for ta, votes in sorted(ta_votes.items(), key=lambda item: (-item[1], item[0])):
-        has_rule_support = ta in rule_tactics
-        required = rule_vote_thresh if has_rule_support else general_vote_thresh
+        has_primary_rule = ta in primary_rule_tactics
+        required = rule_vote_thresh if has_primary_rule else general_vote_thresh
         if votes < required:
             continue
         rule_set = set(rule_tactics.get(ta, ()))

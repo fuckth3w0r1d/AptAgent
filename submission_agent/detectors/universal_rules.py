@@ -101,14 +101,65 @@ _BENIGN_DNS_SUFFIXES = (
     ".ip6.arpa",
 )
 
+_WEB_SCANNER_UA_RE = re.compile(
+    r"(?:nikto/|sqlmap/|gobuster/|dirbuster|ffuf/|nuclei\b|wpscan|masscan/|nmap scripting engine|zgrab/|hydra\b)",
+    re.IGNORECASE,
+)
+_SMTP_RISKY_EXTS = (
+    ".hta",
+    ".lnk",
+    ".iso",
+    ".img",
+    ".vbs",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".exe",
+    ".dll",
+    ".scr",
+    ".docm",
+    ".xlsm",
+    ".zip",
+    ".rar",
+    ".7z",
+)
+_MASQ_SENSITIVE_ORIG_NAMES = frozenset(
+    {
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "rundll32.exe",
+        "mshta.exe",
+        "certutil.exe",
+        "regsvr32.exe",
+        "wmic.exe",
+        "schtasks.exe",
+        "net.exe",
+        "net1.exe",
+        "whoami.exe",
+        "vssadmin.exe",
+        "wevtutil.exe",
+        "psexec.exe",
+        "procdump.exe",
+        "rubeus.exe",
+        "mimikatz.exe",
+    }
+)
+_MASQ_BENIGN_ALIASES = frozenset({("net.exe", "net1.exe"), ("net1.exe", "net.exe")})
+
 BG_SUPPRESSIBLE_RULES = frozenset(
     {
+        "CRED_ASREP_ROAST_4768",
         "CRED_KERBEROAST_RC4",
         "CRED_SHADOW_ACCESS",
         "CRED_AUTH_BRUTEFORCE",
         "EVASION_USER_PATH_DLL_LOAD",
         "EXFIL_LARGE_EXT_UPLOAD",
         "INIT_EXT_SSH_LOGIN",
+        "INIT_SUSPICIOUS_EXT_SMTP",
         "DISCOVERY_RECON_TOOLS",
         "LATERAL_WINRM_SESSION",
         "PERSIST_AD_PRIV_GROUP",
@@ -116,6 +167,7 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "PERSIST_REGISTRY_RUN",
         "COLLECT_ARCHIVE_SENSITIVE",
         "C2_DNS_TUNNEL_SUSPICIOUS",
+        "RECON_WEB_SCAN_BURST",
     }
 )
 _SHADOW_AUTH_DAEMONS = frozenset(
@@ -506,6 +558,24 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         )
         return hits
 
+    if et == "WinSec:4768":
+        enc = str(event.extra.get("TicketEncryptionType", "")).lower()
+        pre = str(event.extra.get("PreAuthType", "")).strip()
+        status = str(event.extra.get("Status", "")).strip().lower()
+        u_low = event.user.strip().lower()
+        if pre == "0" and enc in {"0x17", "23"} and status in {"", "0x0"} and u_low and not u_low.endswith("$"):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="CRED_ASREP_ROAST_4768",
+                    score=0.82,
+                    tactics=("TA0006",),
+                    reason=f"Kerberos AS-REP request without pre-authentication (RC4) for {event.user}",
+                )
+            )
+        return hits
+
     if et == "WinSec:4769":
         enc = str(event.extra.get("TicketEncryptionType", "")).lower()
         svc = str(event.target_path or event.extra.get("ServiceName", "")).lower()
@@ -531,11 +601,22 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 "\\appdata\\",
                 "\\programdata\\",
                 "\\public\\",
+                "\\users\\",
+                "/tmp/",
                 "powershell",
                 "mshta",
                 "wscript",
+                "cscript",
                 "rundll32",
+                "regsvr32",
+                "certutil",
+                "bitsadmin",
+                "wmic",
                 "cmd.exe",
+                "curl",
+                "python",
+                "-enc",
+                "frombase64string",
             )
         ):
             hits.append(
@@ -559,11 +640,22 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 "powershell",
                 "mshta",
                 "rundll32",
+                "regsvr32",
+                "certutil",
+                "bitsadmin",
+                "wmic",
+                "cscript",
+                "wscript",
+                "curl",
+                "python",
                 "\\temp\\",
                 "\\appdata\\",
                 "\\programdata\\",
                 "\\public\\",
                 "\\users\\",
+                "/tmp/",
+                "-enc",
+                "frombase64string",
             )
         ):
             hits.append(
@@ -757,6 +849,34 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     reason=f"Suspicious web exploit/webshell request: {event.url[:120]}",
                 )
             )
+        ua_text = str(event.extra.get("user_agent") or "")
+        if ua_text and _WEB_SCANNER_UA_RE.search(ua_text) and ip_class(event.src_ip) != "local":
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="RECON_WEB_SCANNER",
+                    score=0.86,
+                    tactics=("TA0043",),
+                    reason=f"Automated web/vulnerability scanner user-agent: {ua_text[:100]}",
+                )
+            )
+        return hits
+
+    if src == "zeek_files":
+        fsrc = str(event.extra.get("source") or "").strip().lower()
+        fn_low = (event.target_path or "").strip().lower()
+        if fsrc == "smtp" and ip_class(event.src_ip) == "ext" and any(fn_low.endswith(ext) for ext in _SMTP_RISKY_EXTS):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="INIT_SUSPICIOUS_EXT_SMTP",
+                    score=0.82,
+                    tactics=("TA0001",),
+                    reason=f"Suspicious external SMTP attachment transferred: {event.target_path[:100]}",
+                )
+            )
         return hits
 
     if src == "zeek_x509":
@@ -906,6 +1026,24 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     score=0.88,
                     tactics=("TA0002", "TA0005"),
                     reason=f"Execution of binary from temporary/memory path: {event.image_path}",
+                )
+            )
+        orig_fn = str(event.extra.get("OriginalFileName") or "").strip().lower()
+        img_base = img_low.replace("\\", "/").rsplit("/", 1)[-1]
+        if (
+            orig_fn in _MASQ_SENSITIVE_ORIG_NAMES
+            and img_base
+            and img_base != orig_fn
+            and (orig_fn, img_base) not in _MASQ_BENIGN_ALIASES
+        ):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="EVASION_MASQUERADE_ORIG_FILENAME",
+                    score=0.86,
+                    tactics=("TA0005", "TA0002"),
+                    reason=f"Renamed system binary executed ({img_base} with OriginalFileName={orig_fn})",
                 )
             )
 

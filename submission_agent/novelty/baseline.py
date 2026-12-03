@@ -186,7 +186,31 @@ class CrossScenarioBaseline:
             return False
         if total_other <= 4:
             return b_other == 0
-        return b_other <= max(2, int(0.15 * total_other))
+        return b_other <= max(2, int(0.25 * total_other))
+
+    def should_suppress_rule(
+        self,
+        scenario_name: str,
+        tpl_hash: str,
+    ) -> bool:
+        a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
+        if a_df >= 2:
+            return True
+        online_other = max(0, self.num_online_scenarios - 1)
+        total_other = self.num_prior_scenarios + online_other
+        if total_other < 2:
+            return False
+        other_df = a_df + b_other
+        if total_other <= 4:
+            return other_df >= 2
+        if other_df >= int(0.75 * total_other + 0.5):
+            return True
+        if online_other >= 4 and b_other >= int(0.75 * online_other + 0.5):
+            return True
+        if other_df >= max(4, int(0.60 * total_other + 0.5)):
+            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
+            return bool(b_other <= 0 or other_avg >= 3.5)
+        return False
 
     def is_strong_background(
         self,
@@ -195,6 +219,7 @@ class CrossScenarioBaseline:
         *,
         local_count: int | None = None,
     ) -> bool:
+        del local_count
         a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
         if a_df >= 2:
             return True
@@ -202,22 +227,14 @@ class CrossScenarioBaseline:
         if total_other < 2:
             return False
         other_df = a_df + b_other
-        high_df_thresh = max(3, int(0.40 * total_other + 0.5))
-        if other_df >= high_df_thresh:
-            if total_other <= 4 or b_other <= 0:
-                return True
-            lcnt = local_count if local_count is not None else self.scenario_local_count(scenario_name, tpl_hash)
-            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-            return bool(other_avg >= 2.5 or lcnt >= 6 or other_df >= int(0.75 * total_other + 0.5))
         if total_other <= 4:
             return other_df >= 2
-        mid_df_thresh = max(2, int(0.22 * total_other + 0.5))
-        if other_df >= mid_df_thresh:
-            lcnt = local_count if local_count is not None else self.scenario_local_count(scenario_name, tpl_hash)
-            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-            if other_avg >= 4.0 or lcnt >= 10:
-                return True
-        return False
+        if other_df >= int(0.75 * total_other + 0.5):
+            return True
+        other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
+        if other_df >= max(3, int(0.40 * total_other + 0.5)):
+            return bool(b_other <= 0 or other_avg >= 3.0)
+        return bool(other_df >= max(2, int(0.22 * total_other + 0.5)) and other_avg >= 5.0)
 
     def novelty_score(
         self,
@@ -240,14 +257,23 @@ class CrossScenarioBaseline:
             return 0.0
 
         if total_other_scenarios >= 2:
-            if other_df >= 1 and lcnt >= 12:
-                return 0.0
             if other_df >= 1 and total_other_scenarios <= 3:
                 return 0.0
+            if other_df >= 1 and lcnt >= 16:
+                other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
+                if other_avg >= 4.0 or other_df > max(2, int(0.20 * total_other_scenarios)):
+                    return 0.0
 
         if lcnt > max_novel_local_count:
-            if other_df == 0 and total_other_scenarios >= 1 and lcnt <= 25:
+            if other_df == 0 and total_other_scenarios >= 1 and lcnt <= 30:
                 return 0.55
+            if (
+                total_other_scenarios >= 8
+                and other_df <= max(2, int(0.20 * total_other_scenarios))
+                and lcnt <= 25
+                and self._other_online_avg_count(scenario_name, tpl_hash, b_other) <= 3.0
+            ):
+                return 0.45
             return 0.0
 
         if other_df == 0:
@@ -265,7 +291,7 @@ class CrossScenarioBaseline:
 
         if total_other_scenarios >= 12 and 3 <= other_df <= int(0.35 * total_other_scenarios):
             other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-            if lcnt <= 3 and (other_avg == 0.0 or other_avg <= 2.5):
+            if lcnt <= 4 and (other_avg == 0.0 or other_avg <= 2.5):
                 return 0.48
 
         return 0.0

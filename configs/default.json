@@ -16,7 +16,7 @@
     "max_events_in_adjudicator": 120
   },
   "llm": {
-    "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
+    "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash", "glm-5.3", "hy4"],
     "reasoning_effort": "low",
     "timeout_seconds": 120,
     "high_effort_timeout_seconds": 210,

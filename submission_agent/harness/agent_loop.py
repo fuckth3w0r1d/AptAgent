@@ -36,6 +36,18 @@ _JSON_REPAIR_PROMPT = (
     "Return ONLY a single valid JSON object matching the required schema, "
     "with no markdown fences, commentary, or trailing commas."
 )
+_FAST_DEEPSEEK = ["deepseek-v4.1-flash", "deepseek-flash", "glm-5.3-flash", "hy4-flash"]
+_FAST_GLM = ["glm-5.3-flash", "hy4-flash", "deepseek-v4.1-flash", "deepseek-flash"]
+_FAST_HY = ["hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-flash"]
+_STRONG_GLM = ["glm-5.3", "glm-5.3-flash", "deepseek-v4.1-flash", "hy4-flash"]
+_STRONG_HY = ["hy4", "hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash"]
+_STRONG_ADJUDICATOR = [
+    "glm-5.3",
+    "hy4",
+    "deepseek-v4.1-flash",
+    "glm-5.3-flash",
+    "hy4-flash",
+]
 
 
 @dataclass(slots=True)
@@ -92,6 +104,7 @@ class HarnessRunner:
         self.basket = EvidenceBasket(graph)
         self.toolbox = ForensicToolbox(graph, self.basket)
         self.strong_signal_clusters: list[EntityCluster] = []
+        self._initial_lead_ids: list[str] = []
 
     def _remaining_scenario_seconds(self) -> float:
         rem_global = self.ctx.budget.remaining_seconds
@@ -125,12 +138,13 @@ class HarnessRunner:
         call_timeout_seconds: float | None = None,
         stage_deadline: float | None = None,
         max_attempts: int = 4,
+        preferred_models_override: list[str] | None = None,
     ) -> CallOutcome:
         client = self.ctx.llm_client
         if client is None:
             return CallOutcome(response=None, error="no_client")
         role = self.ctx.config.resolve_llm_role(role_name)
-        preferred = list(role.models)
+        preferred = list(preferred_models_override) if preferred_models_override else list(role.models)
         tried: set[str] = set()
         downgraded_models: set[str] = set()
         cur_effort = effort_override
@@ -158,7 +172,10 @@ class HarnessRunner:
             if not model:
                 return CallOutcome(response=None, error="no_model_selected")
             model_low = model.lower()
+            model_base = model_low.rsplit("/", 1)[-1]
             effort = cur_effort or role.model_reasoning_effort.get(model_low, role.reasoning_effort)
+            if model_base == "hy4":
+                effort = "none"
             outcome = client.chat_completion_outcome(
                 model=model,
                 messages=messages,
@@ -191,6 +208,7 @@ class HarnessRunner:
         call_timeout_seconds: float | None = None,
         stage_deadline: float | None = None,
         max_attempts: int = 4,
+        preferred_models_override: list[str] | None = None,
     ) -> tuple[LLMResponse | None, dict[str, Any] | None]:
         outcome = self._call_role(
             role_name=role_name,
@@ -201,6 +219,7 @@ class HarnessRunner:
             call_timeout_seconds=call_timeout_seconds,
             stage_deadline=stage_deadline,
             max_attempts=max_attempts,
+            preferred_models_override=preferred_models_override,
         )
         resp = outcome.response
         if resp is None:
@@ -214,19 +233,28 @@ class HarnessRunner:
         if self._current_rem_budget() < 0.006 or rem_s < 20.0:
             return resp, None
 
-        repair_msgs = [
-            *messages,
-            {"role": "assistant", "content": resp.content[:2000]},
-            {"role": "user", "content": _JSON_REPAIR_PROMPT},
-        ]
+        if resp.content.strip():
+            repair_msgs = [
+                *messages,
+                {"role": "assistant", "content": resp.content[:2000]},
+                {"role": "user", "content": _JSON_REPAIR_PROMPT},
+            ]
+            repair_effort = "low"
+        else:
+            repair_msgs = [
+                *messages,
+                {"role": "user", "content": _JSON_REPAIR_PROMPT},
+            ]
+            repair_effort = "none"
         retry = self._call_role(
             role_name=role_name,
             messages=repair_msgs,
-            effort_override="low",
+            effort_override=repair_effort,
             max_tokens_override=max_tokens_override,
             call_timeout_seconds=call_timeout_seconds,
             stage_deadline=stage_deadline,
             max_attempts=min(2, max_attempts),
+            preferred_models_override=preferred_models_override,
         )
         if retry.response is None:
             return resp, None
@@ -245,6 +273,8 @@ class HarnessRunner:
         call_timeout_seconds: float | None = None,
         stage_timeout_seconds: float | None = None,
         max_attempts: int = 2,
+        preferred_models_per_batch: list[list[str] | None] | None = None,
+        effort_per_batch: list[str | None] | None = None,
     ) -> list[tuple[LLMResponse | None, dict[str, Any] | None]]:
         if not message_batches:
             return []
@@ -253,17 +283,29 @@ class HarnessRunner:
             if stage_timeout_seconds is not None
             else None
         )
+
+        def _slot_pref(idx: int) -> list[str] | None:
+            if preferred_models_per_batch and idx < len(preferred_models_per_batch):
+                return preferred_models_per_batch[idx]
+            return None
+
+        def _slot_effort(idx: int) -> str:
+            if effort_per_batch and idx < len(effort_per_batch) and effort_per_batch[idx] is not None:
+                return str(effort_per_batch[idx])
+            return effort_override
+
         if len(message_batches) == 1:
             return [
                 self._call_json_role(
                     role_name=role_name,
                     messages=message_batches[0],
-                    effort_override=effort_override,
+                    effort_override=_slot_effort(0),
                     temperature_override=temperature_override,
                     max_tokens_override=max_tokens_override,
                     call_timeout_seconds=call_timeout_seconds,
                     stage_deadline=stage_deadline,
                     max_attempts=max_attempts,
+                    preferred_models_override=_slot_pref(0),
                 )
             ]
         with ThreadPoolExecutor(max_workers=len(message_batches)) as pool:
@@ -272,14 +314,15 @@ class HarnessRunner:
                     self._call_json_role,
                     role_name=role_name,
                     messages=msgs,
-                    effort_override=effort_override,
+                    effort_override=_slot_effort(idx),
                     temperature_override=temperature_override,
                     max_tokens_override=max_tokens_override,
                     call_timeout_seconds=call_timeout_seconds,
                     stage_deadline=stage_deadline,
                     max_attempts=max_attempts,
+                    preferred_models_override=_slot_pref(idx),
                 )
-                for msgs in message_batches
+                for idx, msgs in enumerate(message_batches)
             ]
             out: list[tuple[LLMResponse | None, dict[str, Any] | None]] = []
             for fut in futures:
@@ -297,15 +340,26 @@ class HarnessRunner:
             if is_compact
             else self.graph.select_stratified_clusters(max_clusters=self.max_clusters)
         )
+        linked_cids = {str(lk[k]) for lk in self.graph.cross_cluster_links[:16] for k in ("src", "dst")}
         self.strong_signal_clusters = [
             c
-            for c in initial_clusters[:10]
-            if c.max_rule_score >= 0.90 and (c.has_novel_image or len(c.modalities) >= 2 or len(c.hosts) >= 2)
+            for c in initial_clusters
+            if c.max_rule_score >= 0.90
+            or (
+                c.max_rule_score >= 0.84
+                and (c.has_novel_image or len(c.modalities) >= 2 or len(c.hosts) >= 2 or c.cluster_id in linked_cids)
+            )
+            or (
+                c.has_novel_image
+                and c.max_rule_score >= 0.78
+                and (len(c.modalities) >= 2 or len(c.hosts) >= 2 or c.cluster_id in linked_cids)
+            )
         ]
         hint_ids = [str(lk[k]) for lk in self.graph.cross_cluster_links[:10] for k in ("src", "dst")]
         self.basket.register_visible_clusters([c.cluster_id for c in initial_clusters] + hint_ids, is_initial=True)
 
         vote = self._run_initial_vote(initial_clusters=initial_clusters, is_compact=is_compact)
+        self._initial_lead_ids = list(vote.lead_cluster_ids)
         logger.info(
             "[%s] InitialVote status=%s attack=%d/%d consensus=%s leads=%s",
             self.graph.scenario_name,
@@ -362,13 +416,21 @@ class HarnessRunner:
         elif vote.status == "benign_strong_check":
             strong_ids = [c.cluster_id for c in self.strong_signal_clusters[:5]]
             extra_leads = [cid for cid in vote.lead_cluster_ids if cid not in strong_ids][:4]
+            inspect_targets = strong_ids + extra_leads
+            if strong_ids:
+                reason_text = f"the following candidate cluster(s) carry strong corroborated behavioral rule signals: {strong_ids}"
+                if extra_leads:
+                    reason_text += f" (additional dissenting leads: {extra_leads})"
+            elif extra_leads:
+                reason_text = f"at least one sample flagged suspect lead cluster(s) {extra_leads}"
+            else:
+                reason_text = f"only {vote.total_valid} valid rapid vote(s) completed, which is insufficient to trust a zero-tool benign exit"
             vote_guidance = (
-                f"Initial rapid vote did not reach the attack threshold ({vote.attack_votes}/{vote.total_valid} attack votes), "
-                f"but the following candidate cluster(s) carry strong corroborated behavioral rule signals: {strong_ids}"
-                + (f" (additional leads: {extra_leads})" if extra_leads else "")
-                + ". Inspect at least the highest-ranked strong-signal cluster with tools before deciding objectively whether this is a genuine attack or benign noise."
+                f"First-pass triage flagged candidate cluster(s) requiring deep tool verification: {reason_text}. "
+                "Independently inspect their concrete telemetry (and check same-host NEW_BIN or linked clusters) "
+                "with tools before judging objectively whether this is a genuine attack or benign enterprise noise."
             )
-            require_tool_before_benign = True
+            require_tool_before_benign = bool(inspect_targets)
 
         proposal = self._run_investigation_loop(
             initial_clusters=initial_clusters,
@@ -392,8 +454,14 @@ class HarnessRunner:
         )
 
         if proposal.verdict == "benign":
-            fallback_clusters = list(vote.consensus_clusters)
-            if vote.status != "attack" or not fallback_clusters:
+            is_vote_attack = vote.status == "attack" and bool(vote.consensus_clusters)
+            is_disputed_strong = bool(self.strong_signal_clusters) and vote.attack_votes >= 1
+            fallback_clusters = (
+                list(vote.consensus_clusters)
+                if is_vote_attack
+                else list(self.strong_signal_clusters[:2])
+            )
+            if not fallback_clusters or (not is_vote_attack and not is_disputed_strong):
                 return (
                     ScenarioPrediction(
                         ta_physical_ids={},
@@ -409,29 +477,40 @@ class HarnessRunner:
                     self.llm_calls,
                     self.spent_cny,
                 )
+            dispute_companion_cids: set[str] = set()
             if any(c.max_rule_score >= 0.85 for c in fallback_clusters):
                 dispute_companions = self._find_companion_clusters(fallback_clusters)
                 if dispute_companions:
                     self.basket.register_visible_clusters([c.cluster_id for c in dispute_companions], is_initial=False)
+                    dispute_companion_cids = {c.cluster_id for c in dispute_companions}
                     fallback_clusters = fallback_clusters + dispute_companions
+            dispute_summary = (
+                f"Initial multi-sample vote ({vote.attack_votes}/{vote.total_valid} attack): "
+                f"{vote.summary or 'Review the concrete telemetry below independently.'}"
+                if is_vote_attack
+                else (
+                    "High-confidence behavioral rule signal cluster(s) with same-host context require "
+                    "independent multi-model verification against benign dismissal."
+                )
+            )
             dispute_proposal = InvestigationProposal(
                 verdict="attack",
                 confirmed_clusters=fallback_clusters,
-                attack_summary=(
-                    f"Initial multi-sample vote ({vote.attack_votes}/{vote.total_valid} attack): "
-                    f"{vote.summary or 'Review the concrete telemetry below independently.'}"
-                ),
-                confidence=vote.confidence,
+                attack_summary=dispute_summary,
+                confidence=vote.confidence if is_vote_attack else 0.75,
                 tool_turns=proposal.tool_turns,
             )
             final_clusters, final_extra, final_excluded, verifier_meta = self._run_verifier_vote(
                 dispute_proposal,
                 force_vote=True,
+                companion_cids=dispute_companion_cids,
+                strict_attack_majority=not is_vote_attack,
             )
             verifier_meta = {**verifier_meta, "loop1_benign_disputed": True}
             proposal = dispute_proposal
         else:
             ver_proposal = proposal
+            unconfirmed_companion_cids: set[str] = set()
             if any(c.max_rule_score >= 0.85 for c in proposal.confirmed_clusters):
                 unconfirmed_companions = self._find_companion_clusters(proposal.confirmed_clusters)
                 if unconfirmed_companions:
@@ -439,6 +518,7 @@ class HarnessRunner:
                         [c.cluster_id for c in unconfirmed_companions],
                         is_initial=False,
                     )
+                    unconfirmed_companion_cids = {c.cluster_id for c in unconfirmed_companions}
                     comp_pids = {pid for c in unconfirmed_companions for pid in c.event_ids}
                     ver_proposal = InvestigationProposal(
                         verdict=proposal.verdict,
@@ -450,7 +530,10 @@ class HarnessRunner:
                         draft_tactics=list(proposal.draft_tactics),
                         tool_turns=proposal.tool_turns,
                     )
-            final_clusters, final_extra, final_excluded, verifier_meta = self._run_verifier_vote(ver_proposal)
+            final_clusters, final_extra, final_excluded, verifier_meta = self._run_verifier_vote(
+                ver_proposal,
+                companion_cids=unconfirmed_companion_cids,
+            )
         logger.info(
             "[%s] Loop2 clusters=%s extra=%d excl=%d meta=%s",
             self.graph.scenario_name,
@@ -593,6 +676,16 @@ class HarnessRunner:
             )
             message_batches.append(msgs)
 
+        if k >= 5:
+            slot_models: list[list[str] | None] = [_FAST_DEEPSEEK, _FAST_DEEPSEEK, _FAST_DEEPSEEK, _FAST_GLM, _FAST_GLM]
+            slot_efforts: list[str | None] = ["none", "none", "none", "low", "low"]
+        elif k == 3:
+            slot_models = [_FAST_DEEPSEEK, _FAST_DEEPSEEK, _FAST_GLM]
+            slot_efforts = ["none", "none", "low"]
+        else:
+            slot_models = [_FAST_DEEPSEEK for _ in range(k)]
+            slot_efforts = ["none" for _ in range(k)]
+
         results = self._run_parallel_json_calls(
             role_name="triage",
             message_batches=message_batches,
@@ -602,6 +695,8 @@ class HarnessRunner:
             call_timeout_seconds=35.0,
             stage_timeout_seconds=50.0,
             max_attempts=2,
+            preferred_models_per_batch=slot_models,
+            effort_per_batch=slot_efforts,
         )
 
         attack_votes = 0
@@ -656,7 +751,13 @@ class HarnessRunner:
                 )
             ]
             avg_b_conf = sum(benign_confs) / len(benign_confs) if benign_confs else 0.85
-            if self.strong_signal_clusters:
+            min_valid_for_fast_exit = min(k, 3)
+            needs_check = bool(
+                self.strong_signal_clusters
+                or attack_votes >= 1
+                or total_valid < min_valid_for_fast_exit
+            )
+            if needs_check:
                 return InitialVoteOutcome(
                     status="benign_strong_check",
                     attack_votes=attack_votes,
@@ -733,11 +834,19 @@ class HarnessRunner:
 
         max_steps = max_tool_turns + 4
         for _ in range(max_steps):
+            use_strong_adj = (
+                next_role == "adjudicator"
+                and not is_compact
+                and self.tier == 1
+                and self._current_rem_budget() >= 0.35
+                and self._remaining_scenario_seconds() >= 110.0
+            )
             resp, data = self._call_json_role(
                 role_name=next_role,
                 messages=messages,
                 effort_override="low",
-                call_timeout_seconds=70.0,
+                call_timeout_seconds=75.0 if use_strong_adj else 70.0,
+                preferred_models_override=_STRONG_ADJUDICATOR if use_strong_adj else None,
             )
             if resp is None or data is None:
                 return self._abort_investigation(
@@ -770,7 +879,8 @@ class HarnessRunner:
                     )
                     continue
 
-                if tool_turns >= max_tool_turns or self._remaining_scenario_seconds() < 125.0:
+                tool_min_rem_s = min(75.0, max(40.0, (self.ctx.scenario_time_limit_seconds or 300.0) * 0.25))
+                if tool_turns >= max_tool_turns or self._remaining_scenario_seconds() < tool_min_rem_s:
                     messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                     messages.append(
                         {
@@ -808,7 +918,13 @@ class HarnessRunner:
                         }
                     )
                 _maybe_compact_messages(messages, max_chars=85000)
-                next_role = "adjudicator" if tool_turns >= max_tool_turns else "investigator"
+                if (
+                    tool_turns >= max_tool_turns
+                    or (initial_best_attack is None and bool(self.strong_signal_clusters))
+                ):
+                    next_role = "adjudicator"
+                else:
+                    next_role = "investigator"
                 continue
 
             if verdict not in {"attack", "benign"}:
@@ -836,7 +952,10 @@ class HarnessRunner:
                     target_cids = (
                         [c.cluster_id for c in initial_best_attack.confirmed_clusters[:3]]
                         if initial_best_attack and initial_best_attack.confirmed_clusters
-                        else [c.cluster_id for c in self.strong_signal_clusters[:3]]
+                        else (
+                            [c.cluster_id for c in self.strong_signal_clusters[:3]]
+                            or list(self._initial_lead_ids[:3])
+                        )
                     )
                     messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                     messages.append(
@@ -901,24 +1020,30 @@ class HarnessRunner:
                 companions = self._find_companion_clusters(confirmed_clusters)
                 if uninspected or companions:
                     did_companion_expand = True
-                    self.basket.register_visible_clusters([c.cluster_id for c in companions], is_initial=False)
-                    expand_blocks: list[str] = []
-                    for uc in uninspected[:4]:
-                        txt, _, _ = self.toolbox.inspect_cluster(cluster_id=uc.cluster_id, offset=0, limit=40)
-                        expand_blocks.append(txt)
-                    for cc in companions[:2]:
-                        txt, _, _ = self.toolbox.inspect_cluster(cluster_id=cc.cluster_id, offset=0, limit=30)
-                        expand_blocks.append(f"[OTHER HIGH-SIGNAL CLUSTER ON SAME HOST (may be unrelated)]\n{txt}")
-                    joined = "\n\n".join(expand_blocks)
-                    if len(joined) > 12000:
-                        joined = joined[:11960] + "\n... [truncated]"
+                    expand_targets = uninspected[:4] + companions[:2]
+                    per_limit = max(12, min(40, 84 // max(1, len(expand_targets))))
+                    expand_calls = [
+                        {"tool": "inspect_cluster", "args": {"cluster_id": c.cluster_id, "offset": 0, "limit": per_limit}}
+                        for c in expand_targets
+                    ]
+                    batch = self.toolbox.execute_batch(expand_calls, max_calls=len(expand_calls), max_total_chars=12000)
+                    shown_comp_ids = [
+                        cc.cluster_id
+                        for cc in companions[:2]
+                        if cc.cluster_id in self.basket.visible_cluster_ids
+                    ]
+                    comp_note = (
+                        f" Note: {shown_comp_ids} are other high-signal cluster(s) on the same host (may be unrelated; confirm only if part of the attack)."
+                        if shown_comp_ids
+                        else ""
+                    )
                     messages.append({"role": "assistant", "content": _serialize_assistant_turn(resp, data)})
                     messages.append(
                         {
                             "role": "user",
                             "content": (
-                                f"<TOOL_OUTPUT>\n{joined}\n</TOOL_OUTPUT>\n"
-                                "Review the expanded event details of your selected cluster(s) and any other high-signal cluster(s) on the same host above. "
+                                f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n"
+                                f"Review the expanded event details of your selected cluster(s) above.{comp_note} "
                                 'Confirm true attack clusters/events, exclude any unrelated noise aliases, and submit your final JSON with action="finalize".'
                             ),
                         }
@@ -954,14 +1079,20 @@ class HarnessRunner:
             return []
         used_cids = {c.cluster_id for c in selected_clusters}
         companions: list[EntityCluster] = []
-        for cand in self.graph.clusters[:20]:
+        for cand in self.graph.clusters[:60]:
             if cand.cluster_id in used_cids:
                 continue
             if len(cand.event_ids) > 60:
                 continue
             if not any(h in compromised_hosts for h in cand.hosts):
                 continue
-            if (cand.has_novel_image and len(cand.process_keys) >= 2) or cand.max_rule_score >= 0.85:
+            if (
+                cand.max_rule_score >= 0.82
+                or (
+                    cand.has_novel_image
+                    and (len(cand.process_keys) >= 2 or len(cand.modalities) >= 2 or cand.score >= 3.5)
+                )
+            ):
                 companions.append(cand)
                 used_cids.add(cand.cluster_id)
                 if len(companions) >= 2:
@@ -973,10 +1104,15 @@ class HarnessRunner:
         proposal: InvestigationProposal,
         *,
         force_vote: bool = False,
+        companion_cids: set[str] | None = None,
+        strict_attack_majority: bool = False,
     ) -> tuple[list[EntityCluster], list[str], set[str], dict[str, Any]]:
+        comp_set = set(companion_cids or ())
+        primary_only_clusters = [c for c in proposal.confirmed_clusters if c.cluster_id not in comp_set]
         total_candidate_events = sum(len(c.event_ids) for c in proposal.confirmed_clusters) + len(proposal.extra_pids)
         is_trivial_high_conf = (
             not force_vote
+            and not comp_set
             and len(proposal.confirmed_clusters) == 1
             and not proposal.extra_pids
             and total_candidate_events <= 12
@@ -994,7 +1130,7 @@ class HarnessRunner:
                     {"verifier": "dispute_skipped_budget"},
                 )
             return (
-                proposal.confirmed_clusters,
+                primary_only_clusters,
                 proposal.extra_pids,
                 proposal.excluded_pids,
                 {"verifier": "skipped_simple" if is_trivial_high_conf else "skipped_budget"},
@@ -1010,20 +1146,34 @@ class HarnessRunner:
             attack_summary=proposal.attack_summary,
             pid_to_clusters=self.toolbox.pid_to_clusters,
         )
+        if v_count >= 3:
+            if self.tier == 1 and rem_b >= 0.30 and rem_s >= 90.0:
+                v_slot_models: list[list[str] | None] = [_FAST_DEEPSEEK, _STRONG_GLM, _STRONG_HY]
+                v_slot_efforts: list[str | None] = ["low", "low", "none"]
+            else:
+                v_slot_models = [_FAST_DEEPSEEK, _FAST_GLM, _FAST_HY]
+                v_slot_efforts = ["low", "low", "low"]
+        else:
+            v_slot_models = [_FAST_DEEPSEEK for _ in range(v_count)]
+            v_slot_efforts = ["low" for _ in range(v_count)]
+
         results = self._run_parallel_json_calls(
             role_name="verifier",
             message_batches=[v_msgs for _ in range(v_count)],
             effort_override="low",
             max_tokens_override=1536,
-            call_timeout_seconds=50.0,
-            stage_timeout_seconds=62.0,
+            call_timeout_seconds=55.0,
+            stage_timeout_seconds=70.0,
             max_attempts=2,
+            preferred_models_per_batch=v_slot_models,
+            effort_per_batch=v_slot_efforts,
         )
 
         primary_cids = {c.cluster_id for c in proposal.confirmed_clusters}
         attack_votes = 0
         benign_votes = 0
         cluster_keep_votes: Counter[str] = Counter()
+        exclude_event_votes: Counter[str] = Counter()
 
         for resp, v_data in results:
             if resp is None or not isinstance(v_data, dict):
@@ -1041,24 +1191,28 @@ class HarnessRunner:
             )
             for c in v_clusters:
                 cluster_keep_votes[c.cluster_id] += 1
+            for pid in set(self.basket.resolve_aliases(v_data.get("exclude_event_aliases"))):
+                exclude_event_votes[pid] += 1
 
         v_valid = attack_votes + benign_votes
         if v_valid == 0:
             if force_vote:
                 return [], [], set(), {"verifier": "dispute_failed_benign"}
             return (
-                proposal.confirmed_clusters,
+                primary_only_clusters,
                 proposal.extra_pids,
                 proposal.excluded_pids,
                 {"verifier": "failed_keep_primary"},
             )
 
-        if v_valid >= 2:
+        if strict_attack_majority:
+            veto_benign = not (v_valid >= 2 and attack_votes >= max(2, math.ceil(v_valid * 2 / 3)))
+        elif v_valid >= 2:
             veto_benign = benign_votes >= math.ceil(v_valid * 2 / 3)
         else:
             strong_primary = any(
                 c.max_rule_score >= 0.90 and (c.has_novel_image or len(c.modalities) >= 2)
-                for c in proposal.confirmed_clusters
+                for c in primary_only_clusters
             )
             veto_benign = benign_votes == 1 and not strong_primary
 
@@ -1071,14 +1225,24 @@ class HarnessRunner:
             )
 
         keep_thresh = math.ceil(v_valid / 2)
-        kept_clusters = [c for c in proposal.confirmed_clusters if cluster_keep_votes[c.cluster_id] >= keep_thresh]
-        if not kept_clusters and proposal.confirmed_clusters:
-            if cluster_keep_votes:
-                best_cnt = max(cluster_keep_votes.values())
-                kept_clusters = [c for c in proposal.confirmed_clusters if cluster_keep_votes[c.cluster_id] == best_cnt]
+        comp_keep_thresh = max(2, math.ceil(v_valid * 2 / 3)) if v_valid >= 2 else 1
+        kept_clusters = [
+            c
+            for c in proposal.confirmed_clusters
+            if cluster_keep_votes[c.cluster_id] >= (comp_keep_thresh if c.cluster_id in comp_set else keep_thresh)
+        ]
+        if not kept_clusters and primary_only_clusters:
+            primary_votes = {c.cluster_id: cluster_keep_votes[c.cluster_id] for c in primary_only_clusters if cluster_keep_votes[c.cluster_id] > 0}
+            if primary_votes:
+                best_cnt = max(primary_votes.values())
+                kept_clusters = [c for c in primary_only_clusters if cluster_keep_votes[c.cluster_id] == best_cnt]
             else:
-                kept_clusters = list(proposal.confirmed_clusters)
+                kept_clusters = list(primary_only_clusters)
 
+        excl_thresh = max(2, math.ceil(attack_votes * 2 / 3)) if v_valid >= 2 else 1
+        voted_excl_pids = {
+            pid for pid, cnt in exclude_event_votes.items() if attack_votes > 0 and cnt >= excl_thresh
+        }
         kept_cids = {c.cluster_id for c in kept_clusters}
         kept_cluster_pids = {pid for c in kept_clusters for pid in c.event_ids}
         pruned_only_pids = {
@@ -1088,7 +1252,7 @@ class HarnessRunner:
             for pid in c.event_ids
             if pid not in kept_cluster_pids
         }
-        merged_excl = set(proposal.excluded_pids) | pruned_only_pids
+        merged_excl = set(proposal.excluded_pids) | pruned_only_pids | voted_excl_pids
         merged_extra = [pid for pid in proposal.extra_pids if pid not in merged_excl]
         return (
             kept_clusters,
@@ -1148,6 +1312,26 @@ class HarnessRunner:
                 n_with = 2 if t_count == 5 else 1
                 batches = [msgs_with_draft] * n_with + [msgs_no_draft] * (t_count - n_with)
 
+            if t_count >= 5:
+                if self.tier == 1 and rem_b >= 0.30 and rem_s >= 100.0:
+                    ta_slot_models: list[list[str] | None] = [
+                        _FAST_DEEPSEEK,
+                        _STRONG_GLM,
+                        _FAST_DEEPSEEK,
+                        _STRONG_HY,
+                        _FAST_GLM,
+                    ]
+                    ta_slot_efforts: list[str | None] = ["low", "low", "low", "none", "low"]
+                else:
+                    ta_slot_models = [_FAST_DEEPSEEK, _FAST_GLM, _FAST_DEEPSEEK, _FAST_HY, _FAST_GLM]
+                    ta_slot_efforts = ["low", "low", "low", "low", "low"]
+            elif t_count == 3:
+                ta_slot_models = [_FAST_DEEPSEEK, _FAST_GLM, _FAST_HY]
+                ta_slot_efforts = ["low", "low", "low"]
+            else:
+                ta_slot_models = [_FAST_DEEPSEEK for _ in range(t_count)]
+                ta_slot_efforts = ["low" for _ in range(t_count)]
+
             results = self._run_parallel_json_calls(
                 role_name="ta_specialist",
                 message_batches=batches,
@@ -1155,6 +1339,8 @@ class HarnessRunner:
                 call_timeout_seconds=55.0,
                 stage_timeout_seconds=70.0,
                 max_attempts=2,
+                preferred_models_per_batch=ta_slot_models,
+                effort_per_batch=ta_slot_efforts,
             )
             for resp, ta_data in results:
                 if resp is not None and isinstance(ta_data, dict) and ta_data.get("tactics") is not None:

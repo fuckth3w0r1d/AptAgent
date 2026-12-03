@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from submission_agent.llm.budget import BudgetTracker
-from submission_agent.llm.catalog import estimate_cost_cny, safe_reasoning_effort
+from submission_agent.llm.catalog import estimate_cost_cny, get_model_spec, safe_reasoning_effort
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.llm")
@@ -158,8 +158,12 @@ class OpenAICompatClient:
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
 
         approx_in_tokens = max(100, sum(len(m.get("content", "")) for m in messages) // 3)
-        effort_out_cap = 5500 if safe_effort in {"high", "max"} else (2600 if safe_effort == "medium" else 1800)
-        expected_out_tokens = min(max_tokens, effort_out_cap)
+        spec = get_model_spec(model)
+        if spec.output_cny_per_million >= 10.0:
+            expected_out_tokens = max_tokens
+        else:
+            effort_out_cap = 5500 if safe_effort in {"high", "max"} else (2600 if safe_effort == "medium" else 2200)
+            expected_out_tokens = min(max_tokens, effort_out_cap)
         est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
 
         if scenario_budget_remaining_cny is not None and est_cost > scenario_budget_remaining_cny:

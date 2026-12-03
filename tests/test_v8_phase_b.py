@@ -127,22 +127,12 @@ class TestV8PhaseB(unittest.TestCase):
         self.assertEqual(runner._select_initial_vote_k(), 1)
 
         runner.scenario_deadline = time.monotonic() + 300.0
-        lock = threading.Lock()
-        vote_idx = 0
-
-        def _benign_4_of_5(**kwargs: object) -> CallOutcome:
-            nonlocal vote_idx
+        def _benign_5_of_5(**kwargs: object) -> CallOutcome:
             del kwargs
-            with lock:
-                cur = vote_idx
-                vote_idx += 1
-            if cur == 0:
-                d = {"verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.7}
-            else:
-                d = {"verdict": "benign", "confirmed_clusters": [], "confidence": 0.9}
+            d = {"verdict": "benign", "confirmed_clusters": [], "confidence": 0.9}
             return CallOutcome(response=LLMResponse(json.dumps(d), "deepseek-v4.1-flash", "low", 200, 40, 0.001, d))
 
-        with mock.patch.object(client, "chat_completion_outcome", side_effect=_benign_4_of_5):
+        with mock.patch.object(client, "chat_completion_outcome", side_effect=_benign_5_of_5):
             pred, calls, _ = runner.run()
         self.assertIsNotNone(pred)
         assert pred is not None

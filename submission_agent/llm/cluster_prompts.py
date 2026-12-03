@@ -40,7 +40,7 @@ SYSTEM_INITIAL_VOTE_PROMPT = (
     "Scoring & Decision Principles:\n"
     "- Total score = 30 * F1_TA + 20 * F1_ID + 50 * StepScore (StepScore = harmonic mean of Attack Step Recall and P_ID).\n"
     "- Scenario-level false positives and false negatives are BOTH fatal (0 points): submitting even 1 false positive in a purely benign scenario drops the score from 100 to 0, and missing a real attack scenario also yields 0. Judge strictly on concrete telemetry evidence without bias toward either verdict.\n"
-    "- Distinguish true adversary activity (suspicious binaries in writable/user dirs, DLL sideloading, encoded/LOLBin cradles, credential dumping, web exploits, malicious lateral WinRM/SMB/SSH, persistence, defense impairment, bare-IP/self-signed C2, data staging/exfiltration) from routine enterprise noise (IDE/git/docker/dotnet/node/cargo/pytest, browsers/Electron apps loading their own DLLs, Defender updates, routine DC diagnostics like dcdiag/repadmin/gpupdate, normal CA-signed HTTPS/DNS).\n"
+    "- Distinguish true adversary activity (suspicious binaries in writable/user dirs, DLL sideloading, encoded/LOLBin cradles, credential dumping, web exploits, malicious lateral WinRM/SMB/SSH, persistence, defense impairment, bare-IP/self-signed TLS C2 even when masqueraded under a benign-looking service or healthcheck process name, data staging/exfiltration) from routine enterprise noise (IDE/git/docker/dotnet/node/cargo/pytest, browsers/Electron apps loading their own DLLs, Defender updates, routine DC diagnostics like dcdiag/repadmin/gpupdate, normal CA-signed HTTPS/DNS).\n"
     "- Causal cohesion: put high-confidence attack clusters into confirmed_clusters and uncertain secondary/multi-stage leads into suspect_clusters for tool-based follow-up. Do NOT attach unrelated routine admin sessions on other hosts.\n"
     "- Be fast and concise: scan for concrete attack signatures rather than reviewing every routine benign card one by one, keep reasoning brief, and output the JSON object promptly.\n"
     "- Only cite cluster IDs (C###) present in <TELEMETRY_DATA>. Never fabricate IDs.\n"
@@ -374,12 +374,55 @@ def build_ta_specialist_messages(
         key=lambda pid: (graph.events[pid].timestamp or 0.0, pid),
     )
     if len(ordered) > max_events:
+        keep_set: set[str] = set()
         high_sig = [pid for pid in ordered if pid in graph.rule_hits_by_id or pid in graph.novel_image_ids]
-        others = [pid for pid in ordered if pid not in set(high_sig)]
-        keep_n = max(1, max_events - min(len(high_sig), max_events * 2 // 3))
-        step = max(1, len(others) // keep_n) if others else 1
-        sampled = others[::step][:keep_n]
-        keep_set = set(high_sig[: max_events - len(sampled)]) | set(sampled)
+        for pid in high_sig[: max_events * 2 // 3]:
+            keep_set.add(pid)
+        term_types = {"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"}
+        covered_src_cluster: set[tuple[str, str]] = set()
+        covered_step_buckets: set[tuple[str, str, int]] = set()
+        for pid in ordered:
+            if pid not in keep_set:
+                continue
+            ev = graph.events[pid]
+            cids = pid_to_clusters.get(pid)
+            covered_src_cluster.add((ev.source_type, cids[0] if cids else "-"))
+            actor = ev.actor_id or ev.object_id or ev.pid or ev.uid or ev.physical_id
+            covered_step_buckets.add((ev.host or "-", actor, int((ev.timestamp or 0.0) // 15.0)))
+        for pid in ordered:
+            if len(keep_set) >= max_events:
+                break
+            if pid in keep_set:
+                continue
+            ev = graph.events[pid]
+            if ev.event_type in term_types:
+                continue
+            cids = pid_to_clusters.get(pid)
+            sc_key = (ev.source_type, cids[0] if cids else "-")
+            if sc_key not in covered_src_cluster:
+                covered_src_cluster.add(sc_key)
+                keep_set.add(pid)
+                actor = ev.actor_id or ev.object_id or ev.pid or ev.uid or ev.physical_id
+                covered_step_buckets.add((ev.host or "-", actor, int((ev.timestamp or 0.0) // 15.0)))
+        for pid in ordered:
+            if len(keep_set) >= max_events:
+                break
+            if pid in keep_set:
+                continue
+            ev = graph.events[pid]
+            if ev.event_type in term_types:
+                continue
+            actor = ev.actor_id or ev.object_id or ev.pid or ev.uid or ev.physical_id
+            sb_key = (ev.host or "-", actor, int((ev.timestamp or 0.0) // 15.0))
+            if sb_key not in covered_step_buckets:
+                covered_step_buckets.add(sb_key)
+                keep_set.add(pid)
+        if len(keep_set) < max_events:
+            rest = [pid for pid in ordered if pid not in keep_set]
+            need = max_events - len(keep_set)
+            step = max(1, len(rest) // need) if rest else 1
+            for pid in rest[::step][:need]:
+                keep_set.add(pid)
         ordered = [pid for pid in ordered if pid in keep_set][:max_events]
 
     semantic_pool = build_semantic_ta_pool(
@@ -469,7 +512,7 @@ def build_ta_specialist_messages(
             f"Draft tactics from investigation (verify critically, drop unsupported ones, add missed ones): {draft_summary}\n"
         )
     user_text = (
-        f"Scenario: {graph.scenario_name}\n"
+        "Scenario: isolated_enterprise_case\n"
         f"Verified attack chain summary: {attack_summary or '-'}\n"
         f"{draft_line}"
         f"{cand_summary}\n"

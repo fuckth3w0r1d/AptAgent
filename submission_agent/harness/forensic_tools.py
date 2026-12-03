@@ -3,7 +3,7 @@ from __future__ import annotations
 import bisect
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -11,6 +11,7 @@ from typing import Any
 from submission_agent.graph.entity_graph import ScenarioEntityGraph
 from submission_agent.harness.evidence_basket import EvidenceBasket
 from submission_agent.novelty.templates import ip_class
+from submission_agent.schema import decode_ps_encoded_command
 
 _LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _CLUSTER_NUM_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
@@ -91,6 +92,51 @@ def _normalize_cluster_id(raw: Any) -> str:
     if m:
         return f"C{int(m.group(1)):03d}"
     return s
+
+
+def _format_match_facets(graph: ScenarioEntityGraph, pids: list[str]) -> str:
+    host_c: Counter[str] = Counter()
+    src_c: Counter[str] = Counter()
+    min_ts: float | None = None
+    max_ts: float | None = None
+    for pid in pids:
+        ev = graph.events.get(pid)
+        if ev is None:
+            continue
+        if ev.host:
+            host_c[ev.host] += 1
+        if ev.source_type:
+            src_c[ev.source_type] += 1
+        if ev.timestamp is not None:
+            if min_ts is None or ev.timestamp < min_ts:
+                min_ts = ev.timestamp
+            if max_ts is None or ev.timestamp > max_ts:
+                max_ts = ev.timestamp
+    parts: list[str] = []
+    if host_c:
+        parts.append("hosts=" + ",".join(f"{h}:{n}" for h, n in host_c.most_common(5)))
+    if src_c:
+        parts.append("sources=" + ",".join(f"{s}:{n}" for s, n in src_c.most_common(5)))
+    if min_ts is not None and max_ts is not None:
+        try:
+            t0 = datetime.fromtimestamp(min_ts, tz=UTC).strftime("%H:%M:%S")
+            t1 = datetime.fromtimestamp(max_ts, tz=UTC).strftime("%H:%M:%S")
+            parts.append(f"span={t0}..{t1}")
+        except (OverflowError, OSError, ValueError):
+            pass
+    return " | ".join(parts)
+
+
+_EXTRA_SEARCH_KEYS = (
+    "TaskContent",
+    "ScriptBlockText",
+    "mailfrom",
+    "subject",
+    "rcptto",
+    "certificate.subject",
+    "OriginalFileName",
+    "Details",
+)
 
 
 class ForensicToolbox:
@@ -241,7 +287,7 @@ class ForensicToolbox:
                 and k_q not in c.card_summary.lower()
                 and not any(
                     k_q in self.graph.events[pid].searchable_text()
-                    for pid in c.event_ids[:15]
+                    for pid in c.event_ids[:80]
                     if pid in self.graph.events
                 )
             ):
@@ -277,7 +323,7 @@ class ForensicToolbox:
         for pid, ev in self.graph.events.items():
             if h_q and h_q not in ev.host.lower():
                 continue
-            if (
+            matched_field = (
                 q in ev.src_ip.lower()
                 or q in ev.dst_ip.lower()
                 or q in ev.domain.lower()
@@ -287,7 +333,18 @@ class ForensicToolbox:
                 or q in ev.command_line.lower()
                 or q in ev.user.lower()
                 or q in ev.summary.lower()
-            ):
+            )
+            if not matched_field and ev.extra:
+                matched_field = any(
+                    q in str(ev.extra[ek]).lower()
+                    for ek in _EXTRA_SEARCH_KEYS
+                    if ek in ev.extra and ev.extra[ek]
+                )
+            if not matched_field and ev.command_line and "powershell" in ev.command_line.lower():
+                decoded_ps = decode_ps_encoded_command(ev.command_line)
+                if decoded_ps and q in decoded_ps.lower():
+                    matched_field = True
+            if matched_field:
                 rscore = max((h.score for h in self.graph.rule_hits_by_id.get(pid, ())), default=0.0)
                 nscore = self.graph.novelty_scores.get(pid, 0.0)
                 img_bonus = 0.5 if pid in self.graph.novel_image_ids else 0.0
@@ -309,7 +366,9 @@ class ForensicToolbox:
             if line:
                 lines.append("  " + line)
         if total > len(chosen):
-            lines.append(f"  ... ({total - len(chosen)} more matches; narrow with host=... or a more specific indicator)")
+            facets = _format_match_facets(self.graph, [item[2] for item in hits])
+            facet_note = f" [{facets}]" if facets else ""
+            lines.append(f"  ... ({total - len(chosen)} more matches{facet_note}; narrow with host=... or a more specific indicator)")
         new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
         new_ev = len(self.basket.alias_to_pid) - before_ev
         return "\n".join(lines), new_c, new_ev
@@ -373,7 +432,9 @@ class ForensicToolbox:
             if line:
                 lines.append("  " + line)
         if total > len(chosen):
-            lines.append(f"  ... ({total - len(chosen)} more events in window; refine with keyword/source_type or smaller window)")
+            facets = _format_match_facets(self.graph, [item[2] for item in scored])
+            facet_note = f" [{facets}]" if facets else ""
+            lines.append(f"  ... ({total - len(chosen)} more events in window{facet_note}; refine with keyword/source_type or smaller window)")
         new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
         new_ev = len(self.basket.alias_to_pid) - before_ev
         return "\n".join(lines), new_c, new_ev
