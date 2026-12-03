@@ -189,16 +189,19 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
     ) -> ScenarioPrediction:
         all_ids: list[str] = []
         seen: set[str] = set()
+        pid_to_cluster: dict[str, str] = {}
         for c in clusters:
             for pid in c.event_ids:
                 if pid not in seen:
                     seen.add(pid)
                     all_ids.append(pid)
+                    pid_to_cluster[pid] = c.cluster_id
         ta_map = build_deterministic_tactics(
             all_ids,
             events_by_id=graph.events,
             rule_hits_by_id=graph.rule_hits_by_id,
             ta_evidence_limit=ta_limit,
+            pid_to_cluster=pid_to_cluster,
         )
         ta_must_keep = [pid for pids in ta_map.values() for pid in pids]
         final_ids = cap_physical_ids(

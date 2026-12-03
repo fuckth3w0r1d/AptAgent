@@ -28,9 +28,10 @@ _TA_BOUNDARY_RULES = (
     "1. Emit ONLY tactics directly supported by concrete log records in the confirmed events. Never speculate unseen upstream/downstream tactics.\n"
     "2. TA0001 (Initial Access): emit ONLY when logs directly contain an external entry/delivery event (external web exploit request, phishing SMTP, external SSH/RDP login, or Office macro payload launch). Do NOT emit TA0001 when logs only show a local user login or running a local downloaded file (that is TA0002).\n"
     "3. TA0003 (Persistence): emit ONLY when logs directly show persistence installation or persistence trigger (Scheduled Task 4698/schtasks, Registry Run/IFEO, Service creation 7045/4697/sc, WMI subscription, Cron/systemd unit, SSH authorized_keys, or binary/library replacement for persistence). Do NOT emit TA0003 merely for DLL sideloading (TA0005+TA0002) or a one-off batch loop.\n"
-    "4. TA0112 (Defense Impairment) vs TA0005 (Stealth) vs TA0011 (C2): active disabling, clearing, or tampering of security controls, firewalls, AV/EDR, or audit logs (e.g., wevtutil cl, Event 1102, stopping audit/syslog/firewall/AV services) => TA0112. DLL sideloading, masquerading, obfuscation, process injection, or clearing/manipulating forensic artifacts or shell history => TA0005. Bare-IP TLS/self-signed certs, reverse shells, DNS tunneling, or external beaconing => TA0011 (NOT TA0005).\n"
-    "5. TA0006 (Credential Access) vs TA0007 (Discovery) vs TA0009 (Collection) vs TA0010 (Exfiltration): credential dumping/LSASS/SAM/NTDS/shadow/Kerberoast/DCSync => TA0006; host/AD/network enumeration => TA0007; local archiving/staging sensitive data => TA0009; actual outbound transfer/upload of data to external IP/host => TA0010.\n"
-    "6. For EACH emitted tactic, provide up to 3 distinct evidence_aliases (never repeat the same alias!), ranked by certainty and preferring DIVERSE attack steps and DIVERSE log sources (e.g., eCAR + Sysmon + WinSec/Zeek/syslog) because only the top 3 candidates are checked and hitting 1 gold record suffices."
+    "4. TA0004 (Privilege Escalation): emit when logs directly show privilege elevation (sudo/su execution as root, SUID/sudoers tampering, UAC bypass, or privileged group membership changes 4728/4732/4756). Note that a single elevated command (e.g., sudo stopping a security/logging service) directly evidences BOTH TA0004 (sudo elevation) and the downstream tactic (e.g., TA0112).\n"
+    "5. TA0112 (Defense Impairment) vs TA0005 (Stealth) vs TA0011 (C2): active disabling, clearing, or tampering of security controls, firewalls, AV/EDR, or audit logs (e.g., wevtutil cl, Event 1102, stopping audit/syslog/firewall/AV services) => TA0112. Signed binary proxy execution (mshta/rundll32/regsvr32/certutil), DLL sideloading, masquerading, obfuscation, process injection, or clearing/manipulating forensic artifacts or shell history => TA0005. Bare-IP TLS/self-signed certs, reverse shells, DNS tunneling, or external beaconing => TA0011 (NOT TA0005).\n"
+    "6. TA0006 (Credential Access) vs TA0007 (Discovery) vs TA0009 (Collection) vs TA0010 (Exfiltration): credential dumping/LSASS/SAM/NTDS/shadow/Kerberoast/DCSync => TA0006; host/AD/network enumeration (whoami/systeminfo/netstat/ipconfig/nltest/etc.) => TA0007; local archiving/staging sensitive data => TA0009; actual outbound transfer/upload of data to external IP/host => TA0010.\n"
+    "7. For EACH emitted tactic, provide up to 3 distinct evidence_aliases (never repeat the same alias!), ranked by certainty and preferring DIVERSE attack steps and DIVERSE log sources (e.g., eCAR + Sysmon + WinSec/Zeek/syslog) because only the top 3 candidates are checked and hitting 1 gold record suffices."
 )
 
 SYSTEM_INITIAL_VOTE_PROMPT = (
@@ -458,10 +459,13 @@ def build_ta_specialist_messages(
         first_ts = graph.events[bpids[0]].timestamp
         for pid in bpids:
             for hit in graph.rule_hits_by_id.get(pid, ()):
-                for ta in hit.tactics:
-                    rule_anchored_tas.add(ta)
-                    if ta not in step_rule_tas:
-                        step_rule_tas.append(ta)
+                for idx_ta, ta in enumerate(hit.tactics):
+                    if idx_ta == 0:
+                        rule_anchored_tas.add(ta)
+                        if ta not in step_rule_tas:
+                            step_rule_tas.append(ta)
+                    elif ta not in step_rule_tas and ta not in step_sem_tas:
+                        step_sem_tas.append(ta)
             for ta in pid_sem_tas.get(pid, ()):
                 if ta not in step_rule_tas and ta not in step_sem_tas:
                     step_sem_tas.append(ta)

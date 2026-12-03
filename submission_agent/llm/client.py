@@ -273,6 +273,7 @@ class OpenAICompatClient:
                                 resp,
                                 deadline=deadline,
                                 content_grace_seconds=content_grace,
+                                max_empty_reasoning_chars=11000 if safe_effort == "low" else None,
                             )
                         else:
                             raw_text = resp.read().decode("utf-8", errors="replace")
@@ -459,6 +460,7 @@ def _read_sse_stream(
     *,
     deadline: float,
     content_grace_seconds: float = 30.0,
+    max_empty_reasoning_chars: int | None = None,
 ) -> tuple[str, int, dict[str, Any]]:
     parts: list[str] = []
     reasoning_chars = 0
@@ -489,6 +491,16 @@ def _read_sse_stream(
             parts.append(text)
             content_chars += len(text)
         reasoning_chars += r_len
+        if (
+            max_empty_reasoning_chars is not None
+            and content_chars == 0
+            and reasoning_chars >= max_empty_reasoning_chars
+        ):
+            raise _SSEDeadlineError(
+                "SSE stream exceeded empty reasoning cap",
+                reasoning_chars=reasoning_chars,
+                content_chars=content_chars,
+            )
     return "".join(parts), reasoning_chars, usage
 
 

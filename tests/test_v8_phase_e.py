@@ -73,8 +73,8 @@ class TestV8PhaseE(unittest.TestCase):
 
         captured_grace: list[float] = []
 
-        def _spy_sse(resp: object, *, deadline: float, content_grace_seconds: float = 30.0):
-            del resp, deadline
+        def _spy_sse(resp: object, *, deadline: float, content_grace_seconds: float = 30.0, **_kwargs: object):
+            del resp, deadline, _kwargs
             captured_grace.append(content_grace_seconds)
             return '{"verdict":"benign"}', 0, {"prompt_tokens": 50, "completion_tokens": 10}
 

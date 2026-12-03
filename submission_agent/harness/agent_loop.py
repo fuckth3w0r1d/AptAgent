@@ -829,6 +829,7 @@ class HarnessRunner:
         did_companion_expand = False
         did_schema_nudge = False
         did_benign_tool_nudge = False
+        used_strong_adjudicator = False
         next_role = "investigator"
         best_attack: InvestigationProposal | None = initial_best_attack
 
@@ -836,11 +837,14 @@ class HarnessRunner:
         for _ in range(max_steps):
             use_strong_adj = (
                 next_role == "adjudicator"
+                and not used_strong_adjudicator
                 and not is_compact
                 and self.tier == 1
                 and self._current_rem_budget() >= 0.35
                 and self._remaining_scenario_seconds() >= 110.0
             )
+            if use_strong_adj:
+                used_strong_adjudicator = True
             resp, data = self._call_json_role(
                 role_name=next_role,
                 messages=messages,
@@ -1346,6 +1350,11 @@ class HarnessRunner:
                 if resp is not None and isinstance(ta_data, dict) and ta_data.get("tactics") is not None:
                     sample_outputs.append(ta_data.get("tactics"))
 
+        pid_to_cluster = {
+            pid: cids[0]
+            for pid, cids in self.toolbox.pid_to_clusters.items()
+            if cids
+        }
         if sample_outputs:
             ta_map = aggregate_voted_tactics(
                 sample_outputs,
@@ -1357,6 +1366,7 @@ class HarnessRunner:
                 min_high_prior_conf=min_hp,
                 min_general_conf=min_gen,
                 min_unanchored_conf=min_unanch,
+                pid_to_cluster=pid_to_cluster,
             )
             ta_source = f"specialist_vote_{len(sample_outputs)}of{t_count}"
         else:
@@ -1370,6 +1380,7 @@ class HarnessRunner:
                 min_high_prior_conf=min_hp,
                 min_general_conf=min_gen,
                 min_unanchored_conf=min_unanch,
+                pid_to_cluster=pid_to_cluster,
             )
             ta_source = "draft_fallback"
 

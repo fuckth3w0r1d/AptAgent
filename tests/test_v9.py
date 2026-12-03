@@ -612,6 +612,70 @@ class TestV9Phase3And4(unittest.TestCase):
         self.assertEqual(pred.physical_id_set, ["pr-001"])
         self.assertTrue(pred.metadata.get("loop1_benign_disputed"))
 
+    def test_ta_calibrator_semantic_evidence_grounding_cluster_diversity_and_unanchored_gate(self) -> None:
+        from submission_agent.pipeline.ta_calibrator import aggregate_voted_tactics
+
+        events = {
+            "p1": NormalizedEvent("p1", "f", 1, "ecar", timestamp=100.0, host="h1", pid="10", event_type="eCAR:PROCESS:CREATE", command_line="java -jar svc.jar"),
+            "p2": NormalizedEvent("p2", "f", 2, "ecar", timestamp=101.0, host="h1", pid="10", event_type="eCAR:FLOW:CONNECT", dst_ip="198.51.100.5", dst_port="443"),
+            "p3": NormalizedEvent("p3", "f", 3, "zeek_ssl", timestamp=101.0, host="sensor", uid="u1", event_type="zeek:ssl", dst_ip="198.51.100.5", dst_port="443"),
+            "p4": NormalizedEvent("p4", "f", 4, "ecar", timestamp=110.0, host="h1", pid="20", event_type="eCAR:PROCESS:CREATE", command_line="/usr/local/bin/tool"),
+            "p5": NormalizedEvent("p5", "f", 5, "ecar", timestamp=120.0, host="h1", pid="21", event_type="eCAR:PROCESS:CREATE", command_line="/usr/local/bin/dump"),
+        }
+        rule_hits = {"p3": [CandidateHit("p3", "u", "C2_SELF_SIGNED_IP_CERT", 0.90, ("TA0011",))]}
+        alias_to_pid = {f"E{i}": f"p{i}" for i in range(1, 6)}
+        pid_to_cluster = {"p1": "C001", "p2": "C001", "p3": "C001", "p4": "C002", "p5": "C002"}
+        sample_with_fp_ta3 = [
+            {"ta": "TA0011", "confidence": 0.95, "evidence_aliases": ["E3", "E2"]},
+            {"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1", "E2", "E3"]},
+            {"ta": "TA0003", "confidence": 0.85, "evidence_aliases": ["E4"]},
+        ]
+        sample_clean = [
+            {"ta": "TA0011", "confidence": 0.95, "evidence_aliases": ["E3", "E2"]},
+            {"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1", "E2", "E3"]},
+        ]
+        voted = aggregate_voted_tactics(
+            [sample_with_fp_ta3, sample_with_fp_ta3, sample_with_fp_ta3, sample_clean, sample_clean],
+            alias_to_pid=alias_to_pid,
+            confirmed_ids=["p1", "p2", "p3", "p4", "p5"],
+            events_by_id=events,
+            rule_hits_by_id=rule_hits,
+            pid_to_cluster=pid_to_cluster,
+        )
+        self.assertIn("TA0011", voted)
+        self.assertIn("TA0002", voted)
+        self.assertNotIn("TA0003", voted)
+        self.assertEqual(voted["TA0002"][0], "p1")
+        self.assertIn("p4", voted["TA0002"])
+        self.assertNotIn("p2", voted["TA0002"])
+        self.assertNotIn("p3", voted["TA0002"])
+
+        voted_super = aggregate_voted_tactics(
+            [sample_with_fp_ta3, sample_with_fp_ta3, sample_with_fp_ta3, sample_with_fp_ta3, sample_clean],
+            alias_to_pid=alias_to_pid,
+            confirmed_ids=["p1", "p2", "p3", "p4", "p5"],
+            events_by_id=events,
+            rule_hits_by_id=rule_hits,
+            pid_to_cluster=pid_to_cluster,
+        )
+        self.assertIn("TA0003", voted_super)
+
+        graph = _make_graph(n=1)
+        graph.events = {"p1": events["p1"]}
+        graph.rule_hits_by_id = {"p1": [CandidateHit("p1", "u", "EXEC_TEMP_SHM_BINARY", 0.88, ("TA0002", "TA0005"))]}
+        basket = EvidenceBasket(graph)
+        msgs = build_ta_specialist_messages(
+            graph=graph,
+            basket=basket,
+            confirmed_ids=["p1"],
+            attack_summary="exec",
+            draft_tactics=[],
+            pid_to_clusters={"p1": ["C001"]},
+        )
+        user_txt = msgs[1]["content"]
+        self.assertIn("Rule-anchored candidate tactics: ['TA0002']", user_txt)
+        self.assertIn("Semantic-only candidate tactics (require strict direct evidence to accept): ['TA0005']", user_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
