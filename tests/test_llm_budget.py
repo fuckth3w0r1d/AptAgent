@@ -33,8 +33,6 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
         self.assertEqual(safe_reasoning_effort("deepseek-v4.1-flash", "none"), "none")
         self.assertEqual(safe_reasoning_effort("deepseek-v4.1-flash", "medium"), "medium")
         self.assertEqual(safe_reasoning_effort("deepseek-v4.1-flash", "high"), "high")
-        self.assertEqual(safe_reasoning_effort("deepseek-v4-pro", "none"), "none")
-        self.assertEqual(safe_reasoning_effort("deepseek-v4-pro", "medium"), "medium")
         self.assertEqual(safe_reasoning_effort("hy4", "none"), "none")
         self.assertEqual(safe_reasoning_effort("hy4", "medium"), "medium")
 

@@ -39,14 +39,6 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_none_off=True,
         default_effort="low",
     ),
-    "deepseek-v4-pro": ModelSpec(
-        name="deepseek-v4-pro",
-        input_cny_per_million=6.0,
-        output_cny_per_million=18.0,
-        safe_efforts=("none", "low", "medium", "high", "max"),
-        supports_none_off=True,
-        default_effort="low",
-    ),
     "hy4": ModelSpec(
         name="hy4",
         input_cny_per_million=6.0,

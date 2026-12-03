@@ -959,7 +959,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                         detector="universal_rules",
                         rule_id="EVASION_SYSTEM_BIN_WRITE",
                         score=0.85,
-                        tactics=("TA0005", "TA0003"),
+                        tactics=("TA0005",),
                         reason=f"Executable/DLL written into Windows system directory: {event.target_path[:120]}",
                     )
                 )

@@ -24,6 +24,7 @@ from submission_agent.harness.agent_loop import (
 from submission_agent.harness.evidence_basket import EvidenceBasket
 from submission_agent.harness.forensic_tools import ForensicToolbox
 from submission_agent.llm.budget import BudgetTracker
+from submission_agent.llm.catalog import MODEL_CATALOG
 from submission_agent.llm.client import CallOutcome, LLMResponse, OpenAICompatClient
 from submission_agent.llm.cluster_prompts import render_evidence_bundle
 from submission_agent.novelty.baseline import CrossScenarioBaseline
@@ -584,6 +585,122 @@ class TestV10Stage3And4(unittest.TestCase):
         assert pred is not None
         self.assertEqual(pred.physical_id_set, ["pr-001"])
         self.assertIn("high", inv_efforts)
+
+    def test_official_catalog_exact_five_models_and_system_bin_write_ta0005_only(self) -> None:
+        self.assertEqual(
+            set(MODEL_CATALOG.keys()),
+            {"deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"},
+        )
+        ev = NormalizedEvent(
+            physical_id="pr-w1",
+            filepath="data/web-01/sysmon.xml",
+            linenumber=1,
+            source_type="sysmon",
+            event_type="Sysmon:11",
+            host="web-01",
+            image_path=r"C:\Windows\System32\cmd.exe",
+            target_path=r"C:\Windows\ADFS\version.dll",
+        )
+        hits = evaluate_universal_rules(ev)
+        sys_hits = [h for h in hits if h.rule_id == "EVASION_SYSTEM_BIN_WRITE"]
+        self.assertEqual(len(sys_hits), 1)
+        self.assertEqual(sys_hits[0].tactics, ("TA0005",))
+
+    def test_selective_sysmon7_preserves_delayed_syslib_pair_and_caps_unfiltered_flood(self) -> None:
+        from submission_agent.graph.entity_graph import ProcessNode
+
+        g = ScenarioEntityGraph(scenario_name="s-mod")
+        p_sel = ProcessNode(
+            key="p-sel",
+            host="web-01",
+            image=r"C:\Windows\ADFS\ServiceHost.exe",
+            create_ts=1000.0,
+            create_ids=["pr-c1"],
+        )
+        ev_s7 = NormalizedEvent(
+            physical_id="pr-s7",
+            filepath="data/web-01/sysmon.xml",
+            linenumber=2,
+            source_type="sysmon",
+            event_type="Sysmon:7",
+            host="web-01",
+            timestamp=1040.0,
+            target_path=r"C:\Windows\System32\mscoreei.dll",
+        )
+        ev_ecar_pair = NormalizedEvent(
+            physical_id="pr-ecar-pair",
+            filepath="data/web-01/ecar.json",
+            linenumber=2,
+            source_type="ecar",
+            event_type="eCAR:MODULE:LOAD",
+            host="web-01",
+            timestamp=1040.1,
+            target_path=r"C:\Windows\System32\mscoreei.dll",
+        )
+        ev_ecar_noise = NormalizedEvent(
+            physical_id="pr-ecar-noise",
+            filepath="data/web-01/ecar.json",
+            linenumber=3,
+            source_type="ecar",
+            event_type="eCAR:MODULE:LOAD",
+            host="web-01",
+            timestamp=4000.0,
+            target_path=r"C:\Windows\System32\gdi32.dll",
+        )
+        p_sel.module_events = [ev_s7, ev_ecar_pair, ev_ecar_noise]
+        p_sel.sysmon7_targets = {"c:/windows/system32/mscoreei.dll"}
+        g.procs["p-sel"] = p_sel
+        for ev in (ev_s7, ev_ecar_pair, ev_ecar_noise):
+            g.events[ev.physical_id] = ev
+        g.events["pr-c1"] = NormalizedEvent(
+            physical_id="pr-c1",
+            filepath="data/web-01/sysmon.xml",
+            linenumber=1,
+            source_type="sysmon",
+            event_type="Sysmon:1",
+            host="web-01",
+            timestamp=1000.0,
+            image_path=r"C:\Windows\ADFS\ServiceHost.exe",
+        )
+        kept_sel = set(g._collect_process_events(p_sel))
+        self.assertIn("pr-s7", kept_sel)
+        self.assertIn("pr-ecar-pair", kept_sel)
+        self.assertNotIn("pr-ecar-noise", kept_sel)
+
+        p_flood = ProcessNode(
+            key="p-flood",
+            host="web-01",
+            image=r"C:\Windows\System32\svchost.exe",
+            create_ts=2000.0,
+            create_ids=["pr-c2"],
+        )
+        g.events["pr-c2"] = NormalizedEvent(
+            physical_id="pr-c2",
+            filepath="data/web-01/sysmon.xml",
+            linenumber=10,
+            source_type="sysmon",
+            event_type="Sysmon:1",
+            host="web-01",
+            timestamp=2000.0,
+            image_path=r"C:\Windows\System32\svchost.exe",
+        )
+        for i in range(12):
+            mev = NormalizedEvent(
+                physical_id=f"pr-fl-{i}",
+                filepath="data/web-01/sysmon.xml",
+                linenumber=20 + i,
+                source_type="sysmon",
+                event_type="Sysmon:7",
+                host="web-01",
+                timestamp=2050.0 + i,
+                target_path=rf"C:\Windows\System32\lib{i}.dll",
+            )
+            p_flood.module_events.append(mev)
+            p_flood.sysmon7_targets.add(f"c:/windows/system32/lib{i}.dll")
+            g.events[mev.physical_id] = mev
+        g.procs["p-flood"] = p_flood
+        kept_flood = set(g._collect_process_events(p_flood))
+        self.assertEqual(kept_flood & {f"pr-fl-{i}" for i in range(12)}, set())
 
 
 if __name__ == "__main__":

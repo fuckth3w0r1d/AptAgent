@@ -3006,6 +3006,14 @@ class ScenarioEntityGraph:
         for xid in node.aux_ids:
             _add(xid)
 
+        sysmon7_sys_count = sum(
+            1
+            for mev in node.module_events
+            if mev.source_type == "sysmon"
+            and (mtgt := _norm_exact_path(mev.target_path))
+            and mtgt.startswith(_BENIGN_SYS_LIB_PREFIXES)
+        )
+        selective_sysmon7 = 0 < sysmon7_sys_count <= 8
         startup_sys_mods: list[tuple[int, float, str]] = []
         for mev in node.module_events:
             if mev.physical_id in self.rule_hits_by_id:
@@ -3014,6 +3022,9 @@ class ScenarioEntityGraph:
             tgt_norm = _norm_exact_path(mev.target_path)
             is_sys_lib = bool(tgt_norm and tgt_norm.startswith(_BENIGN_SYS_LIB_PREFIXES))
             if not is_sys_lib:
+                _add(mev.physical_id)
+                continue
+            if selective_sysmon7 and (mev.source_type == "sysmon" or tgt_norm in node.sysmon7_targets):
                 _add(mev.physical_id)
                 continue
             near_create = (
