@@ -166,11 +166,13 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "EVASION_USER_PATH_DLL_LOAD",
         "EVASION_SYSTEM_BIN_WRITE",
         "EXFIL_LARGE_EXT_UPLOAD",
+        "IMPAIR_AUDIT_POLICY_4719",
         "INIT_EXT_SSH_LOGIN",
         "INIT_EXT_WIN_LOGON",
         "INIT_SUSPICIOUS_EXT_SMTP",
         "DISCOVERY_RECON_TOOLS",
         "LATERAL_WINRM_SESSION",
+        "LATERAL_WMI_WINRM_CHILD",
         "PERSIST_AD_PRIV_GROUP",
         "PERSIST_NEW_USER_4720",
         "PERSIST_REGISTRY_RUN",
@@ -179,7 +181,9 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "COLLECT_ARCHIVE_SENSITIVE",
         "C2_DNS_TUNNEL_SUSPICIOUS",
         "C2_BITS_EXTERNAL_TRANSFER",
+        "C2_SUSPICIOUS_PORT",
         "RECON_WEB_SCAN_BURST",
+        "RECON_NET_SCAN_BURST",
     }
 )
 _KERB_INFRA_SPN_PREFIXES = (
@@ -194,6 +198,7 @@ _KERB_INFRA_SPN_PREFIXES = (
 )
 _SYS_BIN_OS_WRITERS = frozenset(
     {
+        "system",
         "trustedinstaller.exe",
         "tiworker.exe",
         "msiexec.exe",
@@ -203,6 +208,7 @@ _SYS_BIN_OS_WRITERS = frozenset(
         "wuauclt.exe",
         "usoclient.exe",
         "msmpeng.exe",
+        "mpcmdrun.exe",
         "ngentask.exe",
         "mscorsvw.exe",
         "services.exe",
@@ -218,6 +224,8 @@ _BENIGN_SYS_WRITE_PREFIXES = (
     "c:/windows/assembly/",
     "c:/windows/prefetch/",
     "c:/windows/installer/",
+    "c:/windows/cbstemp/",
+    "c:/windows/servic~1/",
 )
 _BENIGN_WIN_TASK_PREFIXES = (
     "\\microsoft\\windows\\",
@@ -227,10 +235,42 @@ _BENIGN_WIN_TASK_PREFIXES = (
 )
 _BENIGN_WIN_SVC_PATHS = (
     "\\windows\\system32\\drivers\\",
-    "c:\\windows\\system32\\",
+    "\\windows\\system32\\svchost.exe",
     "c:\\windows\\servicing\\",
     "c:\\program files\\windows defender\\",
-    "systemroot\\system32\\",
+)
+_SUSPICIOUS_C2_PORTS = frozenset({"4444", "4445", "6666", "1337", "31337"})
+_SENSITIVE_EXFIL_FILE_RE = re.compile(
+    r"(?:exfil|dump|loot|shadow|ntds|\bsam\b|\.(?:zip|rar|tgz|tar\.gz|7z|dmp)\b)",
+    re.IGNORECASE,
+)
+_UAC_BYPASS_REG_RE = re.compile(
+    r"(?:\\ms-settings\\shell\\open\\command|\\mscfile\\shell\\open\\command|\\appx82a6gwre4fdg3bt635tn5ctqjf8msdd2\\shell\\open\\command)",
+    re.IGNORECASE,
+)
+_UAC_BYPASS_BINS = frozenset({"fodhelper.exe", "sdclt.exe", "computerdefaults.exe", "eventvwr.exe"})
+_STANDARD_LINUX_SERVICES = frozenset(
+    {
+        "ssh",
+        "sshd",
+        "nginx",
+        "apache2",
+        "httpd",
+        "mysql",
+        "mariadb",
+        "postgresql",
+        "docker",
+        "containerd",
+        "cron",
+        "crond",
+        "rsyslog",
+        "auditd",
+        "ufw",
+        "firewalld",
+        "snapd",
+        "networking",
+        "networkmanager",
+    }
 )
 
 
@@ -421,8 +461,9 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\bmshta(?:\.exe)?\b.*(?:https?://|javascript:|vbscript:|\.hta\b)",
             r"\bbitsadmin(?:\.exe)?\b.*(?:/transfer|/addfile)",
             r"\bregsvr32(?:\.exe)?\b.*(?:/i:https?://|scrobj\.dll)",
-            r"\brundll32(?:\.exe)?\b.*(?:javascript:|comsvcs\.dll|url\.dll|advpack\.dll|\\temp\\|\\public\\|\\appdata\\)",
-            r"\bwmic(?:\.exe)?\b.*process\s+call\s+create",
+            r"\brundll32(?:\.exe)?\b.*(?:javascript:|comsvcs\.dll|url\.dll|advpack\.dll|davclnt\.dll\s*,\s*davsetcookie|\\temp\\|\\public\\|\\appdata\\)",
+            r"\bwmic(?:\.exe)?\b.*(?:process\s+call\s+create|/format:\s*[\"']?https?://)",
+            r"\binstallutil(?:\.exe)?\b.*(?:/u\b|/logfile=)",
         ),
     ),
     UniversalRule(
@@ -442,6 +483,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"comsvcs\.dll.*minidump|procdump.*lsass",
             r"\breg(?:\.exe)?\s+save\s+hklm\\(?:sam|security|system)\b",
             r"\bntdsutil\b.*(?:ifm|activate\s+instance\s+ntds|ac\s+i\s+ntds)",
+            r"\besentutl(?:\.exe)?\b.*(?:/vss\b|/y\b.*(?:sam|ntds\.dit|system|security))",
             r"\bvssadmin(?:\.exe)?\s+create\s+shadow\b",
             r"(?:cat|cp|scp|tar|base64|curl)\b.*(?:\.ssh/id_rsa|\.aws/credentials|\.kube/config)\b",
         ),
@@ -461,21 +503,24 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         score=0.93,
         tactics=("TA0112",),
         patterns=_rx(
-            r"\bwevtutil(?:\.exe)?\s+(?:cl|clear-log)\b",
+            r"\bwevtutil(?:\.exe)?\s+(?:cl|clear-log|sl|set-log)\b",
             r"set-mppreference\b.*-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning)",
-            r"\bauditpol(?:\.exe)?\s+/clear\b",
+            r"\bauditpol(?:\.exe)?\s+(?:/clear\b|/remove\b|/set\b.*:(?:disable|none)\b)",
             r"\bsystemctl\s+(?:stop|disable|mask)\s+(?:rsyslogd?|auditd|ufw|firewalld|falcon-sensor|defender)\b",
             r"\b(?:iptables\s+-f|ufw\s+disable|setenforce\s+0)\b",
         ),
     ),
     UniversalRule(
         rule_id="STEALTH_ARTIFACT_WIPE",
-        reason="Shell history or log file wiping",
+        reason="Shell history, artifact wiping, hidden file attribute, or direct ELF linker execution",
         score=0.88,
         tactics=("TA0005",),
         patterns=_rx(
             r"\b(?:shred|rm\s+-rf?)\b.*(?:\.bash_history|/var/log/(?:auth|secure|syslog|messages))",
             r"\bhistory\s+-c\b|unset\s+histfile",
+            r"\bsdelete(?:64)?(?:\.exe)?\b",
+            r"\battrib(?:\.exe)?\b.*\s\+h\b",
+            r"/lib(?:64)?/ld-linux[^\s]*\.so\.\d+\s+/",
         ),
     ),
     UniversalRule(
@@ -490,7 +535,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r">>\s*~?/?(?:\.ssh/authorized_keys|/root/\.ssh/authorized_keys)",
             r"\bcrontab\b.*(?:/dev/shm/|/tmp/|/var/tmp/|curl\b|wget\b|base64\b)",
             r"/etc/ld\.so\.preload",
-            r"(?:tee|cp|mv|>)\s+/etc/systemd/system/[^\s]+\.service\b",
+            r"(?:vim|vi|nano|tee|cp|mv|>)\s+[^\n]*/etc/systemd/system/[^\s]+\.service\b",
             r"(?:tee|>>)\s+/etc/(?:crontab|cron\.d/\S+)\b",
         ),
     ),
@@ -511,7 +556,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         score=0.90,
         tactics=("TA0008", "TA0002"),
         patterns=_rx(
-            r"\b(?:psexec|paexec|wmiexec|smbexec|atexec|evil-winrm)(?:\.exe|\.py)?\b",
+            r"\b(?:psexec(?:64)?|paexec|wmiexec|smbexec|atexec|evil-winrm)(?:\.exe|\.py)?\b",
             r"\bnet(?:\.exe)?\s+use\s+\\\\[^\\\s]+\\(?:admin\$|c\$|ipc\$)(?=$|\s|\\)",
             r"\bwinrs(?:\.exe)?\s+-r:",
         ),
@@ -539,7 +584,8 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\bpython[23]?\s+-c\b.*(?:socket\.socket|pty\.spawn|subprocess)",
             r"\b(?:curl|wget)\b.*\|\s*(?:ba)?sh\b",
             r"\b(?:curl|wget)\b.*(?:-o|-O)\s*(?:/dev/shm/|/tmp/|/var/tmp/)",
-            r"\bssh\b.*(?:\s-R\s+\d+:|\s-D\s+\d+)",
+            r"\b(?:ssh|plink(?:\.exe)?)\b.*(?:\s-R\s+|\s-D\s+\d+)",
+            r"invoke-webrequest\b.*https?://.*-outfile\s+[^\s]*\.(?:exe|dll|ps1|vbs|bat|scr)\b",
         ),
     ),
     UniversalRule(
@@ -556,11 +602,13 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
     ),
     UniversalRule(
         rule_id="COLLECT_ARCHIVE_SENSITIVE",
-        reason="Archiving sensitive directories or staging archives into temp paths",
-        score=0.79,
+        reason="Archiving sensitive directories, password-protected RAR, or local exfil staging",
+        score=0.82,
         tactics=("TA0009",),
         patterns=_rx(
             r"\b(?:tar|zip|7z|rar)\b.*(?:/tmp/|/dev/shm/|/var/tmp/|\\temp\\|\\public\\).*(?:/etc/|/home/|/var/www/|shadow|finance|secret|backup|\.sql\b|users\\)",
+            r"\brar(?:\.exe)?\s+a\b.*-hp\S+",
+            r">>\s*[\"']?[^\s\"']*(?:exfil|loot|recon|dump)\.txt",
             r"\bcompress-archive\b.*(?:\\temp\\|\\public\\|\\appdata\\)",
             r"\bmakecab(?:\.exe)?\b.*(?:\\temp\\|\\public\\|\\programdata\\)",
             r"\b(?:mysqldump|pg_dump)(?:\.exe)?\b.*(?:\\temp\\|\\public\\|/tmp/|/dev/shm/)",
@@ -568,13 +616,16 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
     ),
     UniversalRule(
         rule_id="IMPACT_RECOVERY_INHIBIT",
-        reason="Shadow copy deletion or recovery inhibition",
+        reason="Shadow copy deletion, recovery inhibition, or ransomware file encryption",
         score=0.94,
         tactics=("TA0040",),
         patterns=_rx(
             r"\bvssadmin(?:\.exe)?\s+delete\s+shadows\b",
             r"\bwbadmin(?:\.exe)?\s+delete\s+(?:catalog|systemstatebackup)\b",
             r"\bbcdedit(?:\.exe)?\s+/set\b.*recoveryenabled\s+no\b",
+            r"\bencrypt\s+/(?:media|data|home|var|srv|mnt|opt)/",
+            r"\b(?:openssl\s+enc\b|gpg\s+-[a-z]*c\b).*\b(?:rm\s+-[rf]+|shred\b)",
+            r"\b(?:donotcry|lockbit|blackcat|ryuk|conti)\b",
         ),
     ),
 )
@@ -620,6 +671,8 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     "\\windows\\system32\\werfault.exe",
                     "\\windows\\system32\\lsm.exe",
                     "\\windows\\system32\\wbem\\wmiprvse.exe",
+                    "\\windows\\sysmon.exe",
+                    "\\windows\\sysmon64.exe",
                     "\\programdata\\microsoft\\windows defender\\",
                     "\\program files\\windows defender\\",
                 )
@@ -651,6 +704,9 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 "\\windows\\system32\\searchindexer.exe",
                 "\\windows\\system32\\taskhostw.exe",
                 "\\windows\\system32\\wbem\\wmiprvse.exe",
+                "\\windows\\system32\\dwm.exe",
+                "microsoftedgeupdate.exe",
+                "googleupdate.exe",
                 "\\programdata\\microsoft\\windows defender\\",
                 "\\program files\\windows defender\\",
             )
@@ -817,6 +873,18 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
 
     if et in {"WinSys:7045", "WinSec:4697"}:
         svc_bin = f"{event.target_path} {event.extra.get('ServiceFileName', '')} {event.extra.get('ImagePath', '')}".lower().strip()
+        if "psexesvc" in svc_bin:
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="LATERAL_REMOTE_EXEC",
+                    score=0.92,
+                    tactics=("TA0008", "TA0002"),
+                    reason=f"PsExec remote service installed: {event.target_path[:120]}",
+                )
+            )
+            return hits
         if any(
             tok in svc_bin
             for tok in (
@@ -841,6 +909,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 "/tmp/",
                 "-enc",
                 "frombase64string",
+                "%comspec%",
             )
         ):
             hits.append(
@@ -859,7 +928,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     physical_id=event.physical_id,
                     detector="universal_rules",
                     rule_id="PERSIST_RARE_WIN_SERVICE",
-                    score=0.78,
+                    score=0.80,
                     tactics=("TA0003",),
                     reason=f"Windows service installed outside standard system paths: {event.target_path[:120]}",
                 )
@@ -868,7 +937,14 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
 
     if et == "WinSec:4662":
         props = str(event.extra.get("Properties", "")).lower()
-        if any(guid in props for guid in _DCSYNC_GUIDS):
+        u_low = event.user.strip().lower()
+        u_short = u_low.rsplit("\\", 1)[-1]
+        if (
+            any(guid in props for guid in _DCSYNC_GUIDS)
+            and u_short
+            and not u_short.endswith("$")
+            and u_short not in {"system", "-"}
+        ):
             hits.append(
                 CandidateHit(
                     physical_id=event.physical_id,
@@ -949,19 +1025,57 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         )
         return hits
 
-    if et == "Sysmon:13" or (
+    if et == "WinSec:4719":
+        hits.append(
+            CandidateHit(
+                physical_id=event.physical_id,
+                detector="universal_rules",
+                rule_id="IMPAIR_AUDIT_POLICY_4719",
+                score=0.85,
+                tactics=("TA0112",),
+                reason="System audit policy modified (Event 4719)",
+            )
+        )
+        return hits
+
+    if et in {"Sysmon:12", "Sysmon:13"} or (
         et.startswith("eCAR:REGISTRY:") and event.action.upper() in {"ADD", "EDIT", "SET", "MODIFY", "CREATE"}
     ):
         tgt_win = event.target_path.replace("/", "\\")
-        if tgt_win and _REG_RUN_KEY_RE.search(tgt_win):
-            details = str(
-                event.extra.get("Details")
-                or event.extra.get("registry_value")
-                or event.extra.get("value")
-                or ""
-            ).lower()
+        tgt_low = tgt_win.lower()
+        details = str(
+            event.extra.get("Details")
+            or event.extra.get("registry_value")
+            or event.extra.get("value")
+            or ""
+        ).lower()
+        if tgt_win and _UAC_BYPASS_REG_RE.search(tgt_win):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="PRIVESC_UAC_BYPASS",
+                    score=0.93,
+                    tactics=("TA0004",),
+                    reason=f"UAC bypass registry hijack: {event.target_path[:120]}",
+                )
+            )
+            return hits
+        if tgt_win and "\\services\\eventlog\\start" in tgt_low and ("0x00000004" in details or details.strip() == "4"):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="IMPAIR_REGISTRY_SECURITY",
+                    score=0.93,
+                    tactics=("TA0112",),
+                    reason=f"Windows EventLog service startup disabled via registry: {event.target_path[:120]}",
+                )
+            )
+            return hits
+        if et != "Sysmon:12" and tgt_win and _REG_RUN_KEY_RE.search(tgt_win):
             img_base = event.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            is_ifeo = "\\image file execution options\\" in tgt_win.lower()
+            is_ifeo = "\\image file execution options\\" in tgt_low
             is_benign_os_val = bool(
                 details
                 and (
@@ -1146,8 +1260,8 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             )
         return hits
 
-    if src == "zeek_conn":
-        if ip_class(event.dst_ip) == "ext":
+    if src in {"zeek_conn", "zeek_ssl"}:
+        if src == "zeek_conn" and ip_class(event.dst_ip) == "ext":
             orig_bytes = _safe_int(event.extra.get("orig_bytes"))
             if orig_bytes >= 5_000_000:
                 hits.append(
@@ -1160,6 +1274,17 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                         reason=f"Large external outbound transfer ({orig_bytes} bytes) to {event.dst_ip}:{event.dst_port}",
                     )
                 )
+        if event.dst_port in _SUSPICIOUS_C2_PORTS and ip_class(event.dst_ip) in {"int", "ext"}:
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="C2_SUSPICIOUS_PORT",
+                    score=0.86,
+                    tactics=("TA0011",),
+                    reason=f"Connection to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}",
+                )
+            )
         return hits
 
     if src == "zeek_dce_rpc":
@@ -1209,19 +1334,32 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             )
         return hits
 
-    if src == "syslog" and event.action.lower() == "sshd":
-        if event.extra.get("auth_outcome") == "accepted" and ip_class(event.src_ip) == "ext":
+    if src == "syslog":
+        if event.action.lower() == "sshd":
+            if event.extra.get("auth_outcome") == "accepted" and ip_class(event.src_ip) == "ext":
+                hits.append(
+                    CandidateHit(
+                        physical_id=event.physical_id,
+                        detector="universal_rules",
+                        rule_id="INIT_EXT_SSH_LOGIN",
+                        score=0.82,
+                        tactics=("TA0001",),
+                        reason=f"Accepted SSH login from external IP {event.src_ip} for {event.user}",
+                    )
+                )
+            return hits
+        if "entered promiscuous mode" in (event.summary or "").lower():
             hits.append(
                 CandidateHit(
                     physical_id=event.physical_id,
                     detector="universal_rules",
-                    rule_id="INIT_EXT_SSH_LOGIN",
-                    score=0.82,
-                    tactics=("TA0001",),
-                    reason=f"Accepted SSH login from external IP {event.src_ip} for {event.user}",
+                    rule_id="COLLECT_NET_SNIFF_PROMISC",
+                    score=0.88,
+                    tactics=("TA0009",),
+                    reason=f"Network interface entered promiscuous sniffing mode: {event.summary[:100]}",
                 )
             )
-        return hits
+            return hits
 
     if et not in _CMD_EVENT_TYPES and src != "syslog":
         return hits
@@ -1229,6 +1367,43 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
     if et in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688"}:
         pimg_low = event.parent_image.lower()
         img_low = event.image_path.lower()
+        pimg_base = pimg_low.replace("\\", "/").rsplit("/", 1)[-1]
+        img_base = img_low.replace("\\", "/").rsplit("/", 1)[-1]
+        if pimg_base in {"wsmprovhost.exe", "wmiprvse.exe"} and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe"}:
+            is_benign_winrm_wrapper = False
+            if pimg_base == "wsmprovhost.exe" and event.command_line:
+                dec_w = decode_ps_encoded_command(event.command_line) or ""
+                dec_low = dec_w.lower()
+                if dec_low and not _PS_SUSPICIOUS_DECODED_RE.search(dec_w) and (
+                    ("$exec_wrapper_str" in dec_low and "chcp.com 65001" in dec_low)
+                    or ("powercfg" in dec_low and "[console]::inputencoding" in dec_low)
+                ):
+                    is_benign_winrm_wrapper = True
+            if not is_benign_winrm_wrapper:
+                hits.append(
+                    CandidateHit(
+                        physical_id=event.physical_id,
+                        detector="universal_rules",
+                        rule_id="LATERAL_WMI_WINRM_CHILD",
+                        score=0.88,
+                        tactics=("TA0008", "TA0002"),
+                        reason=f"Remote WMI/WinRM host ({pimg_base}) spawned shell: {event.image_path}",
+                    )
+                )
+        if (
+            (pimg_base in _UAC_BYPASS_BINS and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe"})
+            or (img_base in _UAC_BYPASS_BINS and pimg_base in {"powershell.exe", "pwsh.exe", "cmd.exe"})
+        ):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="PRIVESC_UAC_BYPASS",
+                    score=0.90,
+                    tactics=("TA0004",),
+                    reason=f"UAC bypass execution chain ({pimg_base} -> {img_base})",
+                )
+            )
         if any(
             w in pimg_low
             for w in (
@@ -1318,7 +1493,10 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 )
             )
 
-    if (_CURL_UPLOAD_RE.search(cmd_text) and _has_external_url_or_ip(cmd_text)) or (
+    if (
+        _CURL_UPLOAD_RE.search(cmd_text)
+        and (_has_external_url_or_ip(cmd_text) or bool(_SENSITIVE_EXFIL_FILE_RE.search(cmd_text)))
+    ) or (
         _SCP_UPLOAD_RE.search(cmd_text) and _has_external_ip(cmd_text)
     ) or _RCLONE_EXFIL_RE.search(cmd_text):
         hits.append(
@@ -1329,6 +1507,19 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 score=0.89,
                 tactics=("TA0010",),
                 reason=f"Command-line file upload/exfiltration: {cmd_text[:110]}",
+            )
+        )
+
+    m_sys_en = re.search(r"\bsystemctl\s+(?:enable|start)\s+([a-zA-Z0-9_.-]+?)(?:\.service)?(?:\s|$)", cmd_text, re.IGNORECASE)
+    if m_sys_en and m_sys_en.group(1).lower() not in _STANDARD_LINUX_SERVICES and not m_sys_en.group(1).lower().startswith("systemd-"):
+        hits.append(
+            CandidateHit(
+                physical_id=event.physical_id,
+                detector="universal_rules",
+                rule_id="PERSIST_MECHANISM",
+                score=0.83,
+                tactics=("TA0003",),
+                reason=f"Custom Linux systemd service enabled/started: {m_sys_en.group(1)}",
             )
         )
 

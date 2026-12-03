@@ -242,3 +242,128 @@ class PersistenceInstallSequenceDetector:
                 )
             )
         return hits
+
+
+_RECON_SKIP_PORTS = frozenset({53, 67, 68, 123, 137, 138, 1900, 5353, 5355})
+_RECON_FAIL_STATES = frozenset({"S0", "REJ", "RSTO", "RSTR", "SH", "SHR"})
+
+
+class ZeekReconBurstDetector:
+    def __init__(self, *, burst_window: float = 120.0, anchor_window: float = 3600.0) -> None:
+        self.burst_window = burst_window
+        self.anchor_window = anchor_window
+        self._ext_to_int: dict[tuple[str, str], list[tuple[float, int, str]]] = defaultdict(list)
+        self._fail_scan: dict[tuple[str, str], list[tuple[float, int, str]]] = defaultdict(list)
+
+    def observe(self, ev: NormalizedEvent) -> None:
+        if ev.source_type != "zeek_conn" or ev.timestamp is None:
+            return
+        if not ev.src_ip or not ev.dst_ip or ev.src_ip == ev.dst_ip:
+            return
+        s_cls = ip_class(ev.src_ip)
+        d_cls = ip_class(ev.dst_ip)
+        if s_cls not in {"int", "ext"} or d_cls not in {"int", "ext"}:
+            return
+        try:
+            dp = int(ev.dst_port or 0)
+        except ValueError:
+            return
+        if dp <= 0 or dp >= 32768:
+            return
+        if s_cls == "ext" and d_cls == "int" and dp >= 1024 and dp not in _RECON_SKIP_PORTS:
+            self._ext_to_int[(ev.src_ip, ev.dst_ip)].append((ev.timestamp, dp, ev.physical_id))
+        state = str(ev.extra.get("conn_state") or "").upper()
+        if state in _RECON_FAIL_STATES and dp not in _RECON_SKIP_PORTS:
+            self._fail_scan[(ev.src_ip, ev.dst_ip)].append((ev.timestamp, dp, ev.physical_id))
+
+    def finalize(
+        self,
+        valid_pids: set[str],
+        *,
+        anchor_ips_ts: dict[str, list[float]] | None = None,
+        novel_pids: set[str] | None = None,
+    ) -> list[CandidateHit]:
+        hits: list[CandidateHit] = []
+        emitted: set[str] = set()
+
+        def _near_anchor(ip: str, win_start: float, win_end: float) -> bool:
+            if anchor_ips_ts is None:
+                return True
+            ts_list = anchor_ips_ts.get(ip)
+            if not ts_list:
+                return False
+            return any((win_start - 300.0) <= ats <= (win_end + self.anchor_window) for ats in ts_list)
+
+        for (src_ip, dst_ip), rows in self._ext_to_int.items():
+            if len(rows) < 6 or len(rows) > 30:
+                continue
+            rows.sort(key=lambda x: (x[0], x[2]))
+            best_win: list[tuple[float, int, str]] = []
+            left = 0
+            for right in range(len(rows)):
+                while rows[right][0] - rows[left][0] > self.burst_window:
+                    left += 1
+                if (right - left + 1) >= 6 and (right - left + 1) > len(best_win):
+                    best_win = rows[left : right + 1]
+            if not best_win:
+                continue
+            if not _near_anchor(dst_ip, best_win[0][0], best_win[-1][0]):
+                continue
+            ports = sorted({dp for _, dp, _ in best_win})
+            for _, _, pid in best_win[:12]:
+                if pid in valid_pids and pid not in emitted:
+                    emitted.add(pid)
+                    hits.append(
+                        CandidateHit(
+                            physical_id=pid,
+                            detector="sequence_detectors",
+                            rule_id="RECON_NET_SCAN_BURST",
+                            score=0.84,
+                            tactics=("TA0043", "TA0007"),
+                            reason=f"External probe burst ({len(best_win)} conns) from {src_ip} to {dst_ip}:{ports[:3]} preceding host compromise",
+                        )
+                    )
+
+        for (src_ip, dst_ip), rows in self._fail_scan.items():
+            if len(rows) < 25:
+                continue
+            rows.sort(key=lambda x: (x[0], x[2]))
+            best_win = []
+            left = 0
+            port_counts: Counter[int] = Counter()
+            for right in range(len(rows)):
+                port_counts[rows[right][1]] += 1
+                while rows[right][0] - rows[left][0] > 30.0:
+                    old_p = rows[left][1]
+                    port_counts[old_p] -= 1
+                    if port_counts[old_p] <= 0:
+                        del port_counts[old_p]
+                    left += 1
+                if len(port_counts) >= 25 and (right - left + 1) > len(best_win):
+                    best_win = rows[left : right + 1]
+            if not best_win:
+                continue
+            if anchor_ips_ts is not None and not (
+                _near_anchor(src_ip, best_win[0][0], best_win[-1][0])
+                or _near_anchor(dst_ip, best_win[0][0], best_win[-1][0])
+            ):
+                continue
+            tactics = ("TA0043",) if ip_class(src_ip) == "ext" else ("TA0007",)
+            step = max(1, len(best_win) // 6)
+            reps = [best_win[i] for i in range(0, len(best_win), step)][:6]
+            if best_win[-1] not in reps:
+                reps.append(best_win[-1])
+            for _, _, pid in reps:
+                if pid in valid_pids and pid not in emitted:
+                    emitted.add(pid)
+                    hits.append(
+                        CandidateHit(
+                            physical_id=pid,
+                            detector="sequence_detectors",
+                            rule_id="RECON_NET_SCAN_BURST",
+                            score=0.83,
+                            tactics=tactics,
+                            reason=f"Vertical port scan ({len({dp for _, dp, _ in best_win})} distinct ports in 30s) from {src_ip} to {dst_ip}",
+                        )
+                    )
+        return hits

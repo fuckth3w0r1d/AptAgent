@@ -5,6 +5,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from submission_agent.env.templates import ip_class, short_user
+from submission_agent.env.witness_extractor import is_security_sensitive_registry
 
 if TYPE_CHECKING:
     from submission_agent.env.graph_builder import ScenarioEntityGraph, _DisjointSet
@@ -13,6 +14,8 @@ _PERSIST_BRIDGE_TYPES = frozenset(
     {
         "WinSec:4698",
         "WinSec:4697",
+        "WinSec:4719",
+        "WinSec:1102",
         "WinSys:7045",
         "Sysmon:12",
         "Sysmon:13",
@@ -115,6 +118,12 @@ def apply_persistence_config_bridges(
         )
         if ev.event_type not in _PERSIST_BRIDGE_TYPES and not is_linux_persist:
             continue
+        if (
+            ev.event_type in {"Sysmon:12", "Sysmon:13", "Sysmon:14"}
+            and pid not in graph.rule_hits_by_id
+            and not is_security_sensitive_registry(ev.target_path)
+        ):
+            continue
         if pid not in graph.novelty_scores and pid not in graph.rule_hits_by_id:
             continue
 
@@ -164,10 +173,12 @@ def apply_persistence_config_bridges(
             s_idx = seed_procs_ts_by_host.get(ev.host)
             if s_idx is not None:
                 sts, spkeys = s_idx
-                lo = bisect.bisect_left(sts, ev.timestamp - 30.0)
-                hi = bisect.bisect_right(sts, ev.timestamp + 10.0)
+                win_before = 90.0 if ev.event_type in {"WinSec:4719", "WinSec:1102"} else 30.0
+                win_after = 60.0 if ev.event_type in {"WinSec:4719", "WinSec:1102"} else 10.0
+                lo = bisect.bisect_left(sts, ev.timestamp - win_before)
+                hi = bisect.bisect_right(sts, ev.timestamp + win_after)
                 best_k: str | None = None
-                best_d = 31.0
+                best_d = max(win_before, win_after) + 1.0
                 for i in range(lo, hi):
                     pk = spkeys[i]
                     pnode = graph.procs[pk]

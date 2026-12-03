@@ -1,6 +1,6 @@
 {
   "profile_name": "default",
-  "analyzer": "aptagent_v11",
+  "analyzer": "aptagent_v12",
   "enable_llm": true,
   "max_budget_cny": 3.0,
   "per_scenario_budget_cny": 1.0,

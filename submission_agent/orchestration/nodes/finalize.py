@@ -51,7 +51,7 @@ def finalize_node(state: InvestigationState) -> InvestigationState:
     extra_graph_s = state.ctx.prebuilt_graph_seconds if state.ctx.prebuilt_graph is not None else 0.0
     pred.metadata.update(
         {
-            "analyzer": "aptagent_v11",
+            "analyzer": "aptagent_v12",
             "tier": state.tier,
             "total_events": state.graph.total_events if state.graph is not None else 0,
             "store_events": len(state.graph.store) if state.graph is not None else 0,

@@ -18,6 +18,7 @@ logger = get_logger("aptagent.orchestration.build_env")
 
 def select_deterministic_clusters(graph: ScenarioEntityGraph) -> list[EntityCluster]:
     chosen: list[EntityCluster] = []
+    deferred_novel: list[EntityCluster] = []
     for c in graph.clusters[:16]:
         core_len = len(c.core_witness_ids or c.event_ids)
         if core_len > 250 and not c.has_novel_image:
@@ -39,14 +40,20 @@ def select_deterministic_clusters(graph: ScenarioEntityGraph) -> list[EntityClus
             c.max_rule_score >= 0.90
             or (c.max_rule_score >= 0.85 and has_second_signal)
             or (c.has_novel_image and c.max_rule_score >= 0.78)
-            or (
-                c.has_novel_image
-                and len(c.process_keys) >= 2
-                and c.score >= 4.0
-                and core_len <= 60
-            )
         ):
             chosen.append(c)
+        elif (
+            c.has_novel_image
+            and len(c.process_keys) >= 2
+            and c.score >= 4.0
+            and core_len <= 60
+        ):
+            deferred_novel.append(c)
+    if chosen and deferred_novel:
+        compromised_hosts = {h for c in chosen for h in c.hosts}
+        for c in deferred_novel:
+            if any(h in compromised_hosts for h in c.hosts):
+                chosen.append(c)
     return chosen[:6]
 
 

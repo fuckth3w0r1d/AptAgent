@@ -47,12 +47,12 @@ flowchart TD
 ### 2.3 跨场景基线与双层行为检测（`submission_agent/env/baseline.py`、`submission_agent/detectors/`）
 
 - **跨场景软先验与实体稀缺度**：在在线场景数达到 5 个及以上时，对仅在 A 榜先验中出现而在当前测试批次中从未出现（`b_other == 0`）的模板启用软降权而非一票硬杀；对跨 A/B 两榜均得到印证的背景模板则直接判定为强背景。同时引入实体级稀缺度统计（外部 IP、非常规域名、自签证书主体、外部发件人，排除公共云/CDN/CA 基础设施域与 OCSP/CRL）和 `PERIODIC_BG` 定时节律分类器（基于时间间隔中位数与变异系数识别周期性运维任务）。
-- **单事件通用规则 + 有状态跨事件序列检测**：`universal_rules.py` 覆盖 PowerShell 编码解码与 4104 恶意脚本块、LOLBin 代理执行、LSASS 掩码读取、跨进程远线程注入、WMI/服务/计划任务/注册表/Cron/Systemd/SSH 公钥持久化、双层 URL 解码 Web 利用与 Webshell 落盘、裸 IP 远程 MSI 安装、裸 IP 自签 TLS 证书 C2、日志清除与防御破坏、敏感归档与命令行外传；`sequence_detectors.py` 以有状态滑动窗口捕获“认证爆破转成功登录”、“Web 扫描转漏洞利用”与“可疑文件落盘转持久化注册”三类多事件攻击序列。
+- **单事件通用规则 + 有状态跨事件序列检测**：`universal_rules.py` 覆盖 PowerShell 编码解码与 4104 恶意脚本块、LOLBin 代理执行、LSASS 掩码读取、跨进程远线程注入、UAC 绕过注册表劫持与执行链、WMI/WinRM/PsExec 远程执行、服务/计划任务/注册表/Cron/Systemd/SSH 公钥持久化、双层 URL 解码 Web 利用与 Webshell 落盘、裸 IP 远程 MSI 安装、裸 IP 自签 TLS 证书与高危反向 Shell 端口 C2、日志清除与审计策略破坏（`TA0112`）、网卡混杂模式嗅探、敏感归档与命令行外传及勒索批量加密（`TA0040`）；`sequence_detectors.py` 以有状态滑动窗口捕获“认证爆破转成功登录”、“Web 扫描转漏洞利用”、“可疑文件落盘转持久化注册”与“因果锚定的外部高频端口探测/垂直扫描（`ZeekReconBurstDetector`）”四类多事件攻击序列。
 
 ### 2.4 精确实体图、五类因果桥接与核心证据分离（`submission_agent/env/`）
 
-- **实体图与因果桥接**（`graph_builder.py`、`causal_bridges.py`）：围绕进程生命周期、时间感知 IP→主机映射与 Zeek `uid`/`fuid` 建图，并显式挂接 5 类跨源因果桥：`<Execution ProcessID>` 宿主进程桥（关联 4104/WMI/MSI/BITS）、持久化配置内容反向文件/进程桥、SMTP 附件与独立外部邮件投递桥、SMB 共享/AD 敏感操作/跨数小时慢速横向会话桥、以及同主机 Web 利用命令与 Auditd/进程执行内容桥。
-- **核心证据与背景分离**（`witness_extractor.py`）：每个候选簇显式维护 `core_witness_ids` 与 `ambient_ids`。同一安装目录厂商软件对其自身非可执行缓存/索引/日志文件的读写删、常规系统库大批量加载及高并发容器常规流自动划归 `ambient_ids`，避免背景噪音拖垮事件精准率（`P_ID`）与步骤分（`StepScore`）。
+- **实体图与因果桥接**（`graph_builder.py`、`causal_bridges.py`）：围绕进程生命周期、时间感知 IP→主机映射与 Zeek `uid`/`fuid` 建图，并显式挂接 5 类跨源因果桥：`<Execution ProcessID>` 宿主进程桥（关联 4104/WMI/MSI/BITS）、持久化与安全审计配置（含敏感注册表、`WinSec:4719`/`1102`）反向文件/进程桥、SMTP 附件与独立外部邮件投递桥、SMB 共享/AD 敏感操作/跨数小时慢速横向会话桥、以及同主机 Web 利用命令与 Auditd/进程执行内容桥；对共享同一失陷内网 IP 的高危 Zeek 簇按时间窗自动聚合。
+- **核心证据与背景分离**（`witness_extractor.py`）：每个候选簇显式维护 `core_witness_ids` 与 `ambient_ids`。非安全敏感的常规注册表变更（`Sysmon:12/13/14`、`eCAR:REGISTRY:*`）、无规则命中的句柄/管道/归档删除事件（`Sysmon:9/10/17/18/23`、`eCAR:PROCESS:OPEN`）、`conhost.exe` 辅助进程、Windows Update/Defender 常规系统目录、同一安装目录厂商软件对其自身非可执行缓存文件的读写删、常规系统库大批量加载及静态资源 `zeek:files` 均自动划归 `ambient_ids`，避免真实主机背景噪音拖垮事件精准率（`P_ID`）与步骤分（`StepScore`）。
 - **软审计主机连贯性守卫**（`cohesion_guard.py`）：结合高置信规则锚点、跨源族互证、显式横向连接、慢速因果桥与共享稀有外联实体评估主机间因果连通性，同时融合智能体账本记录的跨主机因果边（`extra_causal_host_pairs`），仅剪除无因果证据支撑的旁观噪音主机。
 
 ## 3. 取证工具、上下文工程与多角色编排层
@@ -93,5 +93,5 @@ flowchart TD
 ### 3.4 模型路由、预算与容错边界（`submission_agent/llm/`、`submission_agent/app/`）
 
 - **官方 5 模型严格契约**：`configs/default.json` 与 `MODEL_CATALOG` 严格限定赛事官方支持的 5 个模型（`deepseek-v4.1-flash`、`glm-5.3-flash`、`glm-5.3`、`hy4-flash`、`hy4`），支持运行时按平台注入的 `OPENAI_MODEL` 自动路由与跨家族面板编排。
-- **空内容防护与 Schema 修复**：各思考角色统一将 `reasoning_effort` 校准在稳定低思考区间（`low` 配合 `4096–6144` `max_tokens`）或极速无思考（`none`）；若偶发思考截断返回空正文，路由器自动向 `effort=none` 降档重试；若返回 JSON 缺失关键字段或包含越界别名，路由器附带精确错误反馈触发一次轻量修复调用。
+- **空内容防护与 Schema 修复**：各思考角色统一将 `reasoning_effort` 校准在稳定低思考区间（`low` 配合 `4096–6144` `max_tokens`）或极速无思考（`none`）；若偶发思考截断返回空正文，路由器当次自动向 `effort=none` 降档重试，并按 `(role, model)` 独立统计空内容次数（仅对初筛/调查角色连续触发后局部降级，不影响终审与 TA 专家的推理深度）；若返回 JSON 缺失关键字段或包含越界别名，路由器附带精确错误反馈触发一次轻量修复调用。
 - **自适应并发与预算硬熔断**：`OpenAICompatClient` 内置可自适应缩容的并发槽位控制（遇 HTTP 429 并发限流自动收缩并发度）、单模型独立异常冷却与不支持模型即时拉黑机制；`BudgetTracker` 按 A 榜 3.00 元（准入 2.76 元）/ B 榜 20.00 元（准入 18.80 元，硬熔断 19.50 元）严格计费并在硬熔断或时限逼近时安全回落至检查点；主线程最终对全部场景执行落盘回读校验修复后写出 0 字节 `done.txt`。

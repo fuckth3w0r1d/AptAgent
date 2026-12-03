@@ -59,7 +59,7 @@ class LLMRoleConfig:
 @dataclass(slots=True)
 class PipelineConfig:
     profile_name: str = "default"
-    analyzer: str = "aptagent_v11"
+    analyzer: str = "aptagent_v12"
     enable_llm: bool = True
     max_budget_cny: float = 3.0
     per_scenario_budget_cny: float = 1.0
@@ -134,7 +134,7 @@ class PipelineConfig:
 
         return cls(
             profile_name=str(merged.get("profile_name", selected_profile or "default")),
-            analyzer=str(merged.get("analyzer", "aptagent_v11")),
+            analyzer=str(merged.get("analyzer", "aptagent_v12")),
             enable_llm=bool(merged.get("enable_llm", True)),
             max_budget_cny=float(merged.get("max_budget_cny", 3.0)),
             per_scenario_budget_cny=float(merged.get("per_scenario_budget_cny", 1.0)),

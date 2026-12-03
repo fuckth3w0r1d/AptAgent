@@ -13,6 +13,7 @@ from submission_agent.detectors.sequence_detectors import (
     AuthBruteToCompromiseDetector,
     PersistenceInstallSequenceDetector,
     WebScanToExploitDetector,
+    ZeekReconBurstDetector,
 )
 from submission_agent.detectors.universal_rules import (
     BG_SUPPRESSIBLE_RULES,
@@ -41,7 +42,10 @@ from submission_agent.env.templates import (
 from submission_agent.env.templates import (
     short_user as _short_user,
 )
-from submission_agent.env.witness_extractor import classify_process_events
+from submission_agent.env.witness_extractor import (
+    classify_process_events,
+    is_security_sensitive_registry,
+)
 from submission_agent.parsers import iter_normalized_events
 from submission_agent.schema import CandidateHit, NormalizedEvent, decode_ps_encoded_command
 
@@ -898,6 +902,7 @@ class ScenarioEntityGraph:
         auth_det = AuthBruteToCompromiseDetector()
         web_det = WebScanToExploitDetector()
         persist_det = PersistenceInstallSequenceDetector()
+        zeek_recon_det = ZeekReconBurstDetector()
         local_tpl_counts = baseline.per_scenario_counts.get(scenario_name)
         kerb_spn_ips: dict[str, set[str]] = defaultdict(set)
         kerb_user_spn_counts: dict[tuple[str, str], int] = defaultdict(int)
@@ -1010,6 +1015,7 @@ class ScenarioEntityGraph:
                 auth_det.observe(ev)
                 web_det.observe(ev)
                 persist_det.observe(ev)
+                zeek_recon_det.observe(ev)
 
                 if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
                     graph.ext_ip_total_hits[ev.dst_ip] += 1
@@ -1193,6 +1199,30 @@ class ScenarioEntityGraph:
                 existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
                 if hit.rule_id not in existing_rids:
                     graph.rule_hits_by_id[hit.physical_id].append(hit)
+
+        anchor_ips_ts: dict[str, list[float]] = defaultdict(list)
+        for pid, r_hits in graph.rule_hits_by_id.items():
+            if not any(h.score >= 0.80 and h.rule_id != "RECON_NET_SCAN_BURST" for h in r_hits):
+                continue
+            ev = graph.events.get(pid)
+            if ev is None or ev.timestamp is None:
+                continue
+            for ip in (ev.src_ip, ev.dst_ip):
+                if ip and ip_class(ip) == "int":
+                    anchor_ips_ts[ip].append(ev.timestamp)
+            if ev.host:
+                for hip in graph.host_to_ips.get(ev.host.lower(), ()):
+                    if ip_class(hip) == "int":
+                        anchor_ips_ts[hip].append(ev.timestamp)
+        novel_pids = set(graph.novelty_scores)
+        for hit in zeek_recon_det.finalize(
+            valid_pids,
+            anchor_ips_ts=anchor_ips_ts,
+            novel_pids=novel_pids,
+        ):
+            existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
+            if hit.rule_id not in existing_rids:
+                graph.rule_hits_by_id[hit.physical_id].append(hit)
 
         graph._attach_ecar_events(retained_ecar_terms, retained_ecar_ops)
         graph._attach_sysmon_events(retained_sysmon)
@@ -2545,14 +2575,25 @@ class ScenarioEntityGraph:
         claimed_event_ids.update(pre_log)
 
         unclaimed_zeek_uids = [u for u in sorted(seed_zeek_uids) if u not in claimed_zeek_uids]
+        high_zeek_by_int_ip: dict[str, list[tuple[float, str]]] = defaultdict(list)
         for zuid in unclaimed_zeek_uids:
             znode = f"Z:{zuid}"
             dsu.find(znode)
             matched_proc_dists: dict[str, float] = {}
+            z_is_high = False
+            z_int_ips: set[str] = set()
+            z_min_ts: float | None = None
             for zpid in self._expand_zeek_uid(zuid):
                 claimed_event_ids.add(zpid)
                 zev = self.events[zpid]
                 zts = zev.timestamp
+                if zts is not None and (z_min_ts is None or zts < z_min_ts):
+                    z_min_ts = zts
+                if any(h.score >= 0.80 for h in self.rule_hits_by_id.get(zpid, ())):
+                    z_is_high = True
+                for cand_ip in (zev.src_ip, zev.dst_ip):
+                    if cand_ip and ip_class(cand_ip) == "int":
+                        z_int_ips.add(cand_ip)
                 for cand_ip, cand_port in ((zev.dst_ip, zev.dst_port), (zev.src_ip, zev.src_port)):
                     if ip_class(cand_ip) != "ext" or not _is_rare_ext_ip(cand_ip):
                         continue
@@ -2568,7 +2609,21 @@ class ScenarioEntityGraph:
                             matched_proc_dists[pkey] = dist
             for pkey, _ in sorted(matched_proc_dists.items(), key=lambda item: (item[1], item[0]))[:2]:
                 dsu.union(znode, f"P:{pkey}")
+            if z_is_high and z_int_ips:
+                for iip in z_int_ips:
+                    high_zeek_by_int_ip[iip].append((z_min_ts if z_min_ts is not None else 0.0, znode))
 
+        for items in high_zeek_by_int_ip.values():
+            if len(items) < 2:
+                continue
+            items.sort(key=lambda x: (x[0], x[1]))
+            prev_ts, prev_node = items[0]
+            for cur_ts, cur_node in items[1:]:
+                if abs(cur_ts - prev_ts) <= 1800.0:
+                    dsu.union(prev_node, cur_node)
+                prev_ts, prev_node = cur_ts, cur_node
+
+        standalone_impair_by_host: dict[str, list[tuple[float, str]]] = defaultdict(list)
         for pid, ev in self.events.items():
             if pid in proc_owned_ids or pid in claimed_event_ids:
                 continue
@@ -2576,8 +2631,18 @@ class ScenarioEntityGraph:
                 continue
             if ev.source_type.startswith("zeek_"):
                 continue
+            if pid not in self.rule_hits_by_id:
+                if ev.event_type in {"Sysmon:9", "Sysmon:10", "Sysmon:17", "Sysmon:18", "Sysmon:23", "eCAR:PROCESS:OPEN"}:
+                    continue
+                if (
+                    ev.event_type in {"Sysmon:12", "Sysmon:13", "Sysmon:14"}
+                    or ev.event_type.startswith("eCAR:REGISTRY:")
+                ) and not is_security_sensitive_registry(ev.target_path):
+                    continue
             snode = f"E:{pid}"
             dsu.find(snode)
+            if ev.event_type in {"WinSec:4719", "WinSec:1102"} and ev.host:
+                standalone_impair_by_host[ev.host].append((ev.timestamp if ev.timestamp is not None else 0.0, snode))
             if ev.event_type == "WinPS:4104":
                 sb_id = str(ev.extra.get("ScriptBlockId") or "").strip().lower()
                 if sb_id:
@@ -2659,6 +2724,16 @@ class ScenarioEntityGraph:
                         web_matches[pkey] = dist
                 for pkey, _ in sorted(web_matches.items(), key=lambda item: (item[1], item[0]))[:2]:
                     dsu.union(snode, f"P:{pkey}")
+
+        for items in standalone_impair_by_host.values():
+            if len(items) < 2:
+                continue
+            items.sort(key=lambda x: (x[0], x[1]))
+            prev_ts, prev_node = items[0]
+            for cur_ts, cur_node in items[1:]:
+                if abs(cur_ts - prev_ts) <= 300.0:
+                    dsu.union(prev_node, cur_node)
+                prev_ts, prev_node = cur_ts, cur_node
 
         rare_ip_nodes: dict[str, list[tuple[float, str]]] = defaultdict(list)
         rare_ip_high_rule: set[str] = set()

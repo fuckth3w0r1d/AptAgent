@@ -280,3 +280,56 @@ AptAgent v11 完成五层单向无环架构构建（`app/`、`orchestration/`、
   - 成功构建 `linux/amd64` 镜像 `apt-agent:v11`（构建上下文 `1.93 MB`，耗时 `3.5s`）；
   - 元数据与镜像纯净度核查通过：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`，`/opt/contest` 仅含 `configs/` 与 `submission_agent/`，无任何 `.env` 或调试文件泄露；
   - 断网只读冒烟测试（`--network none` + `/data:ro` 挂载 `v4_blind_sim/`）：退出码 `0`、`verified=True`，`ANSWER_PATH` 仅包含各场景 `predict.json` 与 0 字节 `done.txt`，全部通过官方评分器 `scoring/score_predictions_v2.py` 校验。
+
+## 9. 权威真实评测基准与 AptAgent v12（真实脏日志精炼 + 全战术覆盖 + 因果锚定侦察）评测记录
+
+### 9.1 权威 21 场景真实评测基准（`data/bench_dev` + `data/bench_blind`）
+
+为消除早期合成压测集（`holdout_fullbg`、`eval_hard_b`、`v4_blind_sim`、`adapted_b_sim`）对真实企业噪声刻画不足的问题，项目基于官方 6 类日志契约（eCAR、Windows Event Sysmon/Security XML、官方 10 类 Zeek JSON、Linux Syslog、Web 访问日志、Bash 历史）与公开权威真实语料（OTRF/Mordor 真实攻击采集、OilRig eCAR、Windows-APT 2025、CyberClear、DAPT 2020、UWF-ZeekData22），由 `scripts/build_authoritative_bench.py` 构建 21 场景无重叠权威基准，与官方 A 榜 `train/` 完全隔离：
+
+- **开发验证集 `data/bench_dev/`（14 场景）**：10 个多阶段真实攻击场景（覆盖 APT29 Day1、OilRig eCAR 外传、Metasploit comsvcs LSASS、Empire DCSync+WMI、`TA0112` 防御削弱对比、ProxyLogon Webshell、CyberClear Linux Web 提权与 SSH 勒索、Covenant WinRM/WMI 持久化、DAPT 侦察+Rubeus+PsExec）与 4 个真实企业纯良性场景（含 EdgeUpdate、Sysmon 访问 LSASS、Windows Update、IT 运维与 Exchange 企业背景）。
+- **锁定黑盒测试集 `data/bench_blind/`（7 场景）**：5 个未参与任何规则与提示词调优的真实攻击场景（MSF Dumpert 直接系统调用、PurpleSharp AD/WinRM、Cobalt Strike DCOM/命名管道、Linux 外传与破坏组合、隐蔽防御规避 LOLBin 链）与 2 个真实企业纯良性场景（PandaLab 工作站与混合研发运维背景）。
+- **基准统计**：总计 1,047,923 条物理记录、480 条真值物理 ID、77 个攻击步骤，完整覆盖全部 14 个 ATT&CK v19 战术（`TA0001`–`TA0011`、`TA0040`、`TA0043`、`TA0112`），全部 21 场景通过评分契约自检。
+
+### 9.2 AptAgent v12 核心升级点
+
+1. **真实脏日志 Core Witness 精炼**：
+   - 收窄 `witness_extractor.py` 的直接晋升类型，取消对无规则命中 `Sysmon:9/10/12/13/14/17/18/23`、`eCAR:PROCESS:OPEN` 与常规 `eCAR:REGISTRY:*` 的无条件核心保留，引入 `is_security_sensitive_registry` 仅放行持久化、UAC 绕过、EventLog、LSA、Defender 排除项、IFEO、Winlogon 与 `Services\ImagePath` 等安全敏感键，将其余常规 OS 注册表/句柄/缓存与 `conhost.exe` 路由至 `ambient`。
+   - 在 `causal_bridges.py` 与 `graph_builder.py` 独立 `E:` 节点中同步施加敏感注册表门控，阻止常规 Windows 注册表变更回流至 `node.aux_ids` 与候选簇；将 `WinSec:4719` 与 `WinSec:1102` 纳入本地防御削弱桥接与同主机聚合，防止审计策略修改事件碎裂为孤立单事件簇。
+   - 补充 Windows Update / Defender 系统目录（`SoftwareDistribution`、`Windows Defender`、`USOPrivate`、`CbsTemp`、`__PSScriptPolicyTest_`、`ServiceState`）与常见静态 MIME `zeek:files` 噪声过滤。
+2. **ATT&CK v19 通用检测与因果锚定序列检测**：
+   - `universal_rules.py` 修正真实域控/主机误报（`WinSec:4662` 过滤域控机器账户 `$` 与 `SYSTEM`，`CRED_LSASS_ACCESS` 放行 Sysmon 自身进程，`EVASION_REMOTE_THREAD` 放行 `dwm.exe`/浏览器更新器，`LATERAL_WMI_WINRM_CHILD` 跳过无恶意载荷的 WinRM/Ansible 运维包装器）；新增或增强 `TA0112`（`WinSec:4719`、`wevtutil set-log/sl`、`auditpol /set ...:disable`、`EventLog\Start=4`）、`TA0004`（UAC 绕过注册表劫持与 `fodhelper`/`sdclt` 执行链）、`TA0008`（`psexec`、`PSEXESVC`、`wmiprvse`/`wsmprovhost` 远程 Shell）、`TA0009`（网卡混杂模式与归档外传暂存）、`TA0011`（典型反向 Shell 端口 `4444`/`4445`/`6666`/`1337`/`31337`）与 `TA0040`（Linux 命令行批量加密勒索）。
+   - `sequence_detectors.py` 新增 `ZeekReconBurstDetector`（`RECON_NET_SCAN_BURST`），结合失陷内网 IP 高危锚点时间窗与短时爆发计数识别外部前置端口探测与垂直扫描，避免对孤立互联网扫描背景产生误报；在 `graph_builder.py` 中对共享同一内网 IP 的高危 Zeek 簇按时间窗聚合。
+3. **两阶段离线兜底与角色隔离路由**：
+   - `build_env.py` 将离线零规则新镜像扩展限制在“已存在强规则锚点的同失陷主机”范围，兼顾纯良性场景零误报与多阶段失陷主机召回（保持 `train/uat4356` 离线满召回）。
+   - `router.py` 将空内容降级计数按 `(role, model)` 隔离并仅允许 `triage`/`investigate` 在连续两次空内容后降级至 `none`，避免初筛偶发思考截断影响 `adjudicate` 与 `ta_attribute` 的推理质量。
+
+### 9.3 单元测试与全量离线/在线留一法对照（`leave_one_out`）
+
+- **静态检查与单元测试**：`make lint` 零告警；`make test` 共 **33/33** 项全部通过（含 v12 脏日志裁剪、域控 4662 误报抑制、ATT&CK v19 规则与 `ZeekReconBurstDetector` 因果锚定单测）。
+- **本地联机模型配置**：通过 `.env`（仅保留 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL` 三项）以 `deepseek-flash` 为主力、`glm-5.3` 与 `glm-5.3-flash` 辅助执行全量去先验留一法（`profile=default` + `leave_one_out.json`），平台默认配置保持官方 5 模型契约不变。
+
+| 评测基准集 (`leave_one_out`) | 场景数 | v11 离线 (`rule_only`) | v12 离线 (`rule_only`) | v11 在线 | **v12 在线** | v12 在线良性满分 | v12 在线 `O2-NoFP` | v12 在线耗时 (s) | v12 在线费用 (元) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 官方 A 榜 `train/` | 3 | 95.00 | **95.00** | 95.00 | **92.15** | —（0 FP） | — | 192.7 | 1.7681 |
+| 权威开发集 `data/bench_dev/` | 14 | 34.80 | **73.88** (+39.08) | 52.61 | **67.96** (+15.35) | 3/4（离线 4/4） | **92.07** | 729.0 | 10.1205 |
+| 锁定黑盒集 `data/bench_blind/` | 7 | 31.90 | **63.01** (+31.11) | — | **64.77** | **2/2（0 FP）** | **92.77** | 307.4 | 4.5977 |
+
+### 9.4 锁定黑盒集 `data/bench_blind/`（7 场景）明细与 Oracle 反事实归因
+
+以下数据为冻结全部 `submission_agent/` 代码后在 `data/bench_blind/` 上的首次且唯一一次黑盒评测结果：
+
+| 黑盒场景 | v12 离线 | **v12 在线** | 在线 F1_TA (h/s/g) | 在线 F1_ID (TP/FP/FN) | 在线步骤 | 在线 `O2-NoFP` | 在线费用 (元) |
+| --- | ---: | ---: | --- | --- | --- | ---: | ---: |
+| `blind-01-msf-dumpert-direct-syscall` | 62.56 | **48.14** | 0.800 (4/5/5) | 0.345 (10/38/0) | **4/4** | 94.00 | 0.8488 |
+| `blind-02-purplesharp-ad-winrm` | 41.67 | **43.09** | **1.000 (4/4/4)** | 0.186 (18/156/2) | **5/5** | 98.95 | 1.3464 |
+| `blind-03-cobaltstrike-dcom-namedpipe` | 32.01 | **39.19** | 0.727 (4/5/6) | 0.246 (37/223/4) | **4/4** | 90.79 | 1.0965 |
+| `blind-04-linux-exfil-impact-combo` | 53.70 | **69.00** | 0.769 (5/5/8) | 0.421 (4/0/11) | 3/5 (P=1.00) | 69.00 | 0.4619 |
+| `blind-05-stealth-evasion-lolbin-chain` | 51.15 | **53.98** | 0.889 (4/5/4) | 0.390 (8/25/0) | **5/5** | 96.67 | 0.5487 |
+| `blind-06-benign-pandalab-workstation` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1716 |
+| `blind-07-benign-dev-soc-mixed` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1239 |
+| **MEAN（7 场景）** | **63.01** | **64.77** | — | **77 / 442 / 17** | **21/23 (91.3%)** | **92.77** | **4.5977** |
+
+- **泛化与效率结论**：黑盒均分（`64.77`）与开发集均分（`67.96`）仅相差 `3.19` 分，且 2/2 黑盒纯良性场景均为 `100.00`（`O1-Bin = +0.00`），5 个未知攻击场景步骤覆盖率达 **91.3%（21/23）**。按黑盒 7 场景实测消耗外推 B 榜 21 场景：预计总费用约 **13.79 元**（低于 20 元预算上限）、总墙钟时间约 **15.4 分钟**（低于 55 分钟安全时限）。
+- **下阶段（v13）优化方向**：Oracle 反事实消融在 `bench_dev`（`O2-NoFP = 92.07`，增量 `+24.11`）与 `bench_blind`（`O2-NoFP = 92.77`，增量 `+28.00`）上高度一致地指出，当前召回、步骤覆盖与战术归因天花板已突破 92 分，后续核心提分空间聚焦于攻击簇内部的精细化事件级去噪（压缩高并发真实主机中伴随攻击进程产生的常规文件/网络/旁支子进程噪声，同时保持高召回）。
+- **归档路径**：本轮权威基准 v11/v12 全部评测产物与 Oracle 归因 JSON 已统一归档于 `.local-output/v12-archive/`（含 `archive_index.json`），历史合成基准旧产物已清理。

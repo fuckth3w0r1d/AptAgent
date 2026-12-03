@@ -22,12 +22,7 @@ _SKELETON_TYPES = frozenset(
 _CORE_DIRECT_TYPES = frozenset(
     {
         "eCAR:THREAD:REMOTE_CREATE",
-        "eCAR:PROCESS:OPEN",
         "Sysmon:8",
-        "Sysmon:10",
-        "Sysmon:12",
-        "Sysmon:13",
-        "Sysmon:14",
         "Sysmon:19",
         "Sysmon:20",
         "Sysmon:21",
@@ -36,6 +31,7 @@ _CORE_DIRECT_TYPES = frozenset(
         "WinSec:4662",
         "WinSec:4697",
         "WinSec:4698",
+        "WinSec:4719",
         "WinSec:4720",
         "WinSec:4728",
         "WinSec:4732",
@@ -54,6 +50,39 @@ _CORE_DIRECT_TYPES = frozenset(
         "bash_history",
     }
 )
+_SENSITIVE_REG_MARKERS = (
+    "\\currentversion\\run",
+    "\\image file execution options\\",
+    "\\ms-settings\\shell\\open\\command",
+    "\\mscfile\\shell\\open\\command",
+    "\\services\\eventlog\\start",
+    "\\winlogon\\",
+    "\\control\\lsa\\",
+    "\\securityproviders\\wdigest",
+    "\\windows defender\\exclusions",
+    "\\policies\\microsoft\\windows defender",
+    "\\appinit_dlls",
+    "\\userinitmprlogonscript",
+    "\\control\\minint",
+    "\\control\\safeboot",
+)
+_MUNDANE_ZEEK_FILE_MIMES = frozenset(
+    {
+        "text/html",
+        "text/plain",
+        "text/css",
+        "text/javascript",
+        "application/xml",
+        "text/xml",
+        "application/json",
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/x-icon",
+    }
+)
+_HELPER_NOISE_IMAGES = frozenset({"conhost.exe"})
 _LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _SYS_LIB_PREFIXES = (
     "c:/windows/system32/",
@@ -61,8 +90,10 @@ _SYS_LIB_PREFIXES = (
     "c:/windows/winsxs/",
     "c:/windows/assembly/",
     "c:/windows/microsoft.net/",
+    "c:/windows/softwaredistribution/",
     "c:/program files/",
     "c:/program files (x86)/",
+    "c:/programdata/microsoft/windows defender/",
     "/usr/lib/",
     "/lib/",
 )
@@ -102,6 +133,13 @@ _NOISY_CACHE_MARKERS = (
     "/gpucache/",
     "/winsxs/",
     "/prefetch/",
+    "/cbstemp/",
+    "/softwaredistribution/",
+    "/cryptneturlcache/",
+    "/webcache/",
+    "/__psscriptpolicytest_",
+    "/windows/servicestate/",
+    "/usoprivate/",
 )
 _USER_DROP_SUBDIRS = frozenset({"temp", "tmp", "downloads", "public", "desktop"})
 _EXECUTABLE_DROP_EXTS = (
@@ -151,6 +189,22 @@ def _is_same_vendor_bundle_path(image_path: str, target_path: str) -> bool:
     return False
 
 
+def is_security_sensitive_registry(target_path: str) -> bool:
+    win = (target_path or "").replace("/", "\\").lower()
+    if not win:
+        return False
+    if any(m in win for m in _SENSITIVE_REG_MARKERS):
+        return True
+    return "\\services\\" in win and win.endswith("\\imagepath")
+
+
+def _is_mundane_zeek_file(ev: object) -> bool:
+    if getattr(ev, "event_type", "") != "zeek:files":
+        return False
+    mime = str(getattr(ev, "action", "") or "").strip().lower()
+    return mime in _MUNDANE_ZEEK_FILE_MIMES
+
+
 def classify_process_events(
     graph: ScenarioEntityGraph,
     node: ProcessNode,
@@ -171,10 +225,20 @@ def classify_process_events(
             seen.add(pid)
             ambient.append(pid)
 
+    img_norm = _norm_path(node.image)
+    img_base = img_norm.rsplit("/", 1)[-1] if img_norm else ""
+    is_helper_noise = img_base in _HELPER_NOISE_IMAGES and not node.rule_hits
+
     for cid in node.create_ids:
-        _add_core(cid)
+        if is_helper_noise:
+            _add_ambient(cid)
+        else:
+            _add_core(cid)
     for tid in node.term_ids:
-        _add_core(tid)
+        if is_helper_noise:
+            _add_ambient(tid)
+        else:
+            _add_core(tid)
 
     seed_timestamps = [
         graph.events[sid].timestamp
@@ -192,7 +256,19 @@ def classify_process_events(
         if aid in graph.rule_hits_by_id:
             _add_core(aid)
             continue
-        if aev.event_type in _CORE_DIRECT_TYPES or aev.event_type.startswith("eCAR:REGISTRY:"):
+        if is_helper_noise:
+            _add_ambient(aid)
+            continue
+        if aev.event_type in {"Sysmon:9", "Sysmon:10", "Sysmon:17", "Sysmon:18", "Sysmon:23", "eCAR:PROCESS:OPEN"}:
+            _add_ambient(aid)
+            continue
+        if aev.event_type in {"Sysmon:12", "Sysmon:13", "Sysmon:14"} or aev.event_type.startswith("eCAR:REGISTRY:"):
+            if is_security_sensitive_registry(aev.target_path):
+                _add_core(aid)
+            else:
+                _add_ambient(aid)
+            continue
+        if aev.event_type in _CORE_DIRECT_TYPES:
             _add_core(aid)
             continue
         if is_container:
@@ -200,6 +276,17 @@ def classify_process_events(
             continue
         if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY", "eCAR:FILE:DELETE", "eCAR:FILE:RENAME", "Sysmon:11"}:
             npath = _norm_path(aev.target_path)
+            is_self_or_sys_read = bool(
+                aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}
+                and npath
+                and (
+                    npath == img_norm
+                    or (
+                        npath.startswith(("c:/windows/system32/", "c:/windows/syswow64/", "/usr/bin/", "/bin/"))
+                        and npath.endswith((".exe", ".dll", ".sys", ".so"))
+                    )
+                )
+            )
             is_same_vendor_non_exec = (
                 bool(npath)
                 and _is_same_vendor_bundle_path(node.image, npath)
@@ -208,7 +295,8 @@ def classify_process_events(
             is_noisy_cache = bool(
                 npath
                 and (
-                    any(m in npath for m in _NOISY_CACHE_MARKERS)
+                    is_self_or_sys_read
+                    or any(m in npath for m in _NOISY_CACHE_MARKERS)
                     or is_same_vendor_non_exec
                     or (
                         aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}
@@ -220,10 +308,13 @@ def classify_process_events(
                 _add_ambient(aid)
                 continue
         if aid in graph.novelty_scores:
-            if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"} and len(node.action_ids) > 16:
+            if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"} and len(node.action_ids) > 8:
                 _add_ambient(aid)
             else:
                 _add_core(aid)
+            continue
+        if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"} and len(node.action_ids) > 8:
+            _add_ambient(aid)
             continue
         dist = (
             min(abs(aev.timestamp - sts) for sts in seed_timestamps)
@@ -241,6 +332,19 @@ def classify_process_events(
             _add_ambient(aid)
 
     for xid in node.aux_ids:
+        xev = graph.events.get(xid)
+        if xev is None:
+            continue
+        if xid not in graph.rule_hits_by_id:
+            if xev.event_type in {"Sysmon:9", "Sysmon:10", "Sysmon:17", "Sysmon:18", "Sysmon:23", "eCAR:PROCESS:OPEN"}:
+                _add_ambient(xid)
+                continue
+            if (
+                xev.event_type in {"Sysmon:12", "Sysmon:13", "Sysmon:14"}
+                or xev.event_type.startswith("eCAR:REGISTRY:")
+            ) and not is_security_sensitive_registry(xev.target_path):
+                _add_ambient(xid)
+                continue
         _add_core(xid)
 
     sysmon7_sys_count = sum(
@@ -325,7 +429,11 @@ def classify_process_events(
             _add_core(fev.physical_id)
             for zuid in graph._match_zeek_for_flow(fev):
                 for zpid in graph._expand_zeek_uid(zuid):
-                    _add_core(zpid)
+                    zev = graph.events.get(zpid)
+                    if zpid not in graph.rule_hits_by_id and zev is not None and _is_mundane_zeek_file(zev):
+                        _add_ambient(zpid)
+                    else:
+                        _add_core(zpid)
         else:
             _add_ambient(fev.physical_id)
 
@@ -352,7 +460,11 @@ def classify_process_events(
                 _add_ambient(zpid)
             continue
         for zpid in zpids:
-            _add_core(zpid)
+            zev = graph.events.get(zpid)
+            if not has_sig and zpid not in graph.rule_hits_by_id and zev is not None and _is_mundane_zeek_file(zev):
+                _add_ambient(zpid)
+            else:
+                _add_core(zpid)
         expanded_uids += 1
         if expanded_uids >= 40:
             break

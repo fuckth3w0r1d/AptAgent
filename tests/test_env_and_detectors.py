@@ -9,6 +9,7 @@ from submission_agent.detectors.sequence_detectors import (
     AuthBruteToCompromiseDetector,
     PersistenceInstallSequenceDetector,
     WebScanToExploitDetector,
+    ZeekReconBurstDetector,
 )
 from submission_agent.detectors.universal_rules import evaluate_universal_rules
 from submission_agent.env import (
@@ -426,6 +427,207 @@ class TestEnvAndDetectors(unittest.TestCase):
             merged_e = [c for c in graph.clusters if "e1" in c.event_ids]
             self.assertEqual(len(merged_e), 1)
             self.assertTrue({"e1", "e2", "e3"}.issubset(set(merged_e[0].event_ids)))
+
+    def test_v12_universal_rules_fp_suppression_and_attack_v19(self) -> None:
+        dc_4662 = NormalizedEvent(
+            physical_id="dc-1",
+            filepath="data/DC/windows_event_security.xml",
+            linenumber=1,
+            source_type="win_security",
+            host="dc",
+            event_type="WinSec:4662",
+            action="4662",
+            user="DC01$",
+            extra={"Properties": "{1131f6aa-9c07-11d1-f79f-00c04fc2dcd2}"},
+        )
+        self.assertEqual(evaluate_universal_rules(dc_4662), [])
+
+        sysmon_lsass = NormalizedEvent(
+            physical_id="sm-1",
+            filepath="data/WKS/windows_event_sysmon.xml",
+            linenumber=1,
+            source_type="sysmon",
+            host="wks",
+            event_type="Sysmon:10",
+            action="10",
+            image_path=r"C:\Windows\Sysmon64.exe",
+            target_path=r"C:\Windows\system32\lsass.exe",
+            extra={"GrantedAccess": "0x1010"},
+        )
+        self.assertEqual(evaluate_universal_rules(sysmon_lsass), [])
+
+        edge_rt = NormalizedEvent(
+            physical_id="rt-1",
+            filepath="data/WKS/windows_event_sysmon.xml",
+            linenumber=2,
+            source_type="sysmon",
+            host="wks",
+            event_type="Sysmon:8",
+            action="8",
+            image_path=r"C:\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe",
+            target_path=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        )
+        self.assertEqual(evaluate_universal_rules(edge_rt), [])
+
+        ev_4719 = NormalizedEvent(
+            physical_id="imp-1",
+            filepath="data/WKS/windows_event_security.xml",
+            linenumber=3,
+            source_type="win_security",
+            host="wks",
+            event_type="WinSec:4719",
+            action="4719",
+            extra={"AuditPolicyChanges": "Success removed"},
+        )
+        self.assertTrue(any(h.rule_id == "IMPAIR_AUDIT_POLICY_4719" and "TA0112" in h.tactics for h in evaluate_universal_rules(ev_4719)))
+
+        ev_reg_impair = NormalizedEvent(
+            physical_id="imp-2",
+            filepath="data/WKS/windows_event_sysmon.xml",
+            linenumber=4,
+            source_type="sysmon",
+            host="wks",
+            event_type="Sysmon:13",
+            action="13",
+            target_path=r"HKLM\System\CurrentControlSet\Services\EventLog\Start",
+            extra={"Details": "DWORD (0x00000004)"},
+        )
+        self.assertTrue(any(h.rule_id == "IMPAIR_REGISTRY_SECURITY" and "TA0112" in h.tactics for h in evaluate_universal_rules(ev_reg_impair)))
+
+        ev_uac = NormalizedEvent(
+            physical_id="uac-1",
+            filepath="data/WKS/windows_event_sysmon.xml",
+            linenumber=5,
+            source_type="sysmon",
+            host="wks",
+            event_type="Sysmon:13",
+            action="13",
+            target_path=r"HKCU\Software\Classes\ms-settings\Shell\Open\command\(Default)",
+            extra={"Details": r"C:\Windows\System32\cmd.exe"},
+        )
+        self.assertTrue(any(h.rule_id == "PRIVESC_UAC_BYPASS" and "TA0004" in h.tactics for h in evaluate_universal_rules(ev_uac)))
+
+        ev_promisc = NormalizedEvent(
+            physical_id="snf-1",
+            filepath="data/LNX/syslog.log",
+            linenumber=1,
+            source_type="syslog",
+            host="lnx",
+            event_type="syslog:kernel",
+            action="kernel",
+            summary="device eth0 entered promiscuous mode",
+        )
+        self.assertTrue(any(h.rule_id == "COLLECT_NET_SNIFF_PROMISC" and "TA0009" in h.tactics for h in evaluate_universal_rules(ev_promisc)))
+
+        ev_c2_port = NormalizedEvent(
+            physical_id="c2-1",
+            filepath="data/NET/conn.json",
+            linenumber=1,
+            source_type="zeek_conn",
+            host="net",
+            event_type="zeek:conn",
+            action="SF",
+            src_ip="10.0.0.5",
+            dst_ip="10.0.0.99",
+            dst_port="4444",
+        )
+        self.assertTrue(any(h.rule_id == "C2_SUSPICIOUS_PORT" and "TA0011" in h.tactics for h in evaluate_universal_rules(ev_c2_port)))
+
+        ev_ransom = NormalizedEvent(
+            physical_id="ran-1",
+            filepath="data/LNX/root.bash_history",
+            linenumber=1,
+            source_type="bash_history",
+            host="lnx",
+            event_type="bash_history",
+            action="exec",
+            command_line="for f in /srv/data/*; do openssl enc -aes-256-cbc -in $f -out $f.enc; rm -f $f; done",
+        )
+        self.assertTrue(any(h.rule_id == "IMPACT_RECOVERY_INHIBIT" and "TA0040" in h.tactics for h in evaluate_universal_rules(ev_ransom)))
+
+    def test_v12_zeek_recon_anchor_gating_and_dirty_ambient_pruning(self) -> None:
+        z_det = ZeekReconBurstDetector()
+        valid: set[str] = set()
+        for i in range(8):
+            pid = f"zc-{i}"
+            valid.add(pid)
+            z_det.observe(
+                NormalizedEvent(
+                    physical_id=pid,
+                    filepath="data/NET/conn.json",
+                    linenumber=i + 1,
+                    source_type="zeek_conn",
+                    host="net",
+                    timestamp=1700000000.0 + i * 2.0,
+                    event_type="zeek:conn",
+                    action="conn",
+                    src_ip="203.0.113.44",
+                    dst_ip="192.168.1.20",
+                    dst_port="9000",
+                )
+            )
+        self.assertEqual(z_det.finalize(valid, anchor_ips_ts={}), [])
+        anchored_hits = z_det.finalize(
+            valid,
+            anchor_ips_ts={"192.168.1.20": [1700000400.0]},
+            novel_pids=valid,
+        )
+        self.assertEqual(len(anchored_hits), 8)
+        self.assertTrue(all(h.rule_id == "RECON_NET_SCAN_BURST" for h in anchored_hits))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            h1 = data_dir / "WKS-01.example.local"
+            h1.mkdir(parents=True)
+            sysmon_xml = [
+                '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+                '<System><EventID>1</EventID><TimeCreated SystemTime="2025-01-01T10:00:00Z"/><Computer>WKS-01</Computer></System>'
+                '<EventData><Data Name="ProcessGuid">{aaaa-1}</Data><Data Name="ProcessId">100</Data>'
+                '<Data Name="Image">C:\\Windows\\System32\\wevtutil.exe</Data>'
+                '<Data Name="CommandLine">wevtutil.exe cl Security</Data></EventData></Event>',
+                '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+                '<System><EventID>12</EventID><TimeCreated SystemTime="2025-01-01T10:00:01Z"/><Computer>WKS-01</Computer></System>'
+                '<EventData><Data Name="ProcessGuid">{aaaa-1}</Data><Data Name="ProcessId">100</Data>'
+                '<Data Name="Image">C:\\Windows\\System32\\wevtutil.exe</Data>'
+                '<Data Name="TargetObject">HKLM\\SOFTWARE\\Microsoft\\CTF\\TIP\\RoutineKey</Data></EventData></Event>',
+                '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+                '<System><EventID>10</EventID><TimeCreated SystemTime="2025-01-01T10:00:02Z"/><Computer>WKS-01</Computer></System>'
+                '<EventData><Data Name="SourceProcessGUID">{aaaa-1}</Data><Data Name="SourceProcessId">100</Data>'
+                '<Data Name="SourceImage">C:\\Windows\\System32\\wevtutil.exe</Data>'
+                '<Data Name="TargetImage">C:\\Windows\\System32\\svchost.exe</Data></EventData></Event>',
+                '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+                '<System><EventID>13</EventID><TimeCreated SystemTime="2025-01-01T10:00:03Z"/><Computer>WKS-01</Computer></System>'
+                '<EventData><Data Name="ProcessGuid">{aaaa-1}</Data><Data Name="ProcessId">100</Data>'
+                '<Data Name="Image">C:\\Windows\\System32\\wevtutil.exe</Data>'
+                '<Data Name="TargetObject">HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Persist</Data>'
+                '<Data Name="Details">C:\\Users\\Public\\p.exe</Data></EventData></Event>',
+            ]
+            (h1 / "windows_event_sysmon.xml").write_text(
+                "<Events>\n" + "\n".join(sysmon_xml) + "\n</Events>",
+                encoding="utf-8",
+            )
+            idx = {
+                "s1": {"filepath": "data/WKS-01.example.local/windows_event_sysmon.xml", "linenumber": 1},
+                "s2": {"filepath": "data/WKS-01.example.local/windows_event_sysmon.xml", "linenumber": 2},
+                "s3": {"filepath": "data/WKS-01.example.local/windows_event_sysmon.xml", "linenumber": 3},
+                "s4": {"filepath": "data/WKS-01.example.local/windows_event_sysmon.xml", "linenumber": 4},
+            }
+            idx_path = root / "Label_Index.json"
+            idx_path.write_text(json.dumps(idx), encoding="utf-8")
+            graph = ScenarioEntityGraph.build(
+                scenario_name="s-dirty",
+                index_path=idx_path,
+                data_dir=data_dir,
+                baseline=CrossScenarioBaseline(num_online_scenarios=1),
+            )
+            c_list = [c for c in graph.clusters if "s1" in c.core_witness_ids]
+            self.assertEqual(len(c_list), 1)
+            self.assertIn("s4", c_list[0].core_witness_ids)
+            self.assertNotIn("s2", c_list[0].core_witness_ids)
+            self.assertNotIn("s3", c_list[0].core_witness_ids)
+            self.assertIn("s2", c_list[0].ambient_ids)
+            self.assertIn("s3", c_list[0].ambient_ids)
 
 
 if __name__ == "__main__":

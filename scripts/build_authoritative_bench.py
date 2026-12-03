@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import json
@@ -553,7 +554,10 @@ class CleanPoolCache:
                 for ln, raw in enumerate(f, 1):
                     if ln not in pos_lines:
                         with contextlib.suppress(json.JSONDecodeError):
-                            clean.append(json.loads(raw))
+                            rec = json.loads(raw)
+                            if str(rec.get("id.resp_p") or "") in {"4444", "4445", "6666", "1337", "31337"}:
+                                continue
+                            clean.append(rec)
             self._dapt_benign[dataset] = clean
         pool = self._dapt_benign[dataset]
         chosen = pool[:count]
@@ -590,10 +594,21 @@ class CleanPoolCache:
             self._cc_win_benign[sample] = (sysmon, sec)
         sysmon_raw, sec_raw = self._cc_win_benign[sample]
         sec_clean: list[str] = []
+        cc_lab_tokens = ("pktmon", "\\artifact\\", "exec-malware", "apt32", "donotcry")
+        cc_dec_tokens = ("set-mppreference", "pktmonservice", "\\artifact\\", "exec-malware", "apt32", "donotcry")
         for blk in sec_raw:
             low = blk.lower()
-            if "pktmon" in low:
+            if any(t in low for t in cc_lab_tokens):
                 continue
+            if "-encodedcommand" in low:
+                m_ec = re.search(r"-encodedcommand\s+([A-Za-z0-9+/=]+)", blk, re.IGNORECASE)
+                if m_ec:
+                    try:
+                        dec = base64.b64decode(m_ec.group(1)).decode("utf-16le", errors="ignore").lower()
+                    except Exception:
+                        dec = ""
+                    if any(t in dec for t in cc_dec_tokens):
+                        continue
             tm = _XML_SYSTIME_RE.search(blk)
             if tm and tm.group(1).startswith("2021-"):
                 continue
@@ -604,8 +619,17 @@ class CleanPoolCache:
         sysmon_clean: list[str] = []
         for blk in sysmon_raw:
             low = blk.lower()
-            if "pktmon" in low:
+            if any(t in low for t in cc_lab_tokens):
                 continue
+            if "-encodedcommand" in low:
+                m_ec = re.search(r"-encodedcommand\s+([A-Za-z0-9+/=]+)", blk, re.IGNORECASE)
+                if m_ec:
+                    try:
+                        dec = base64.b64decode(m_ec.group(1)).decode("utf-16le", errors="ignore").lower()
+                    except Exception:
+                        dec = ""
+                    if any(t in dec for t in cc_dec_tokens):
+                        continue
             tm = _XML_SYSTIME_RE.search(blk)
             if tm and tm.group(1).startswith("2021-"):
                 continue

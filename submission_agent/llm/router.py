@@ -82,7 +82,7 @@ class ModelRouter:
         self.config = config
         self.available_models = [str(m).strip() for m in available_models if str(m).strip()]
         self._lock = threading.Lock()
-        self._empty_counts: dict[str, int] = {}
+        self._empty_counts: dict[tuple[str, str], int] = {}
 
     def _active_models(self, *, exclude: set[str] | None = None) -> list[str]:
         excl = {m.strip().lower() for m in (exclude or set())}
@@ -186,18 +186,22 @@ class ModelRouter:
                 or "low"
             )
         with self._lock:
-            emp = self._empty_counts.get(base, 0)
-        if emp >= 2 and desired in {"medium", "high", "max"}:
+            emp = self._empty_counts.get((role, base), 0)
+        spec = get_model_spec(model)
+        if emp >= 2 and role in {"triage", "investigate"} and spec.supports_none_off and desired in {"low", "medium", "high", "max"}:
+            desired = "none"
+        elif emp >= 2 and desired in {"medium", "high", "max"}:
             desired = "low"
         eff = safe_reasoning_effort(model, desired)
         req_tokens = max_tokens_override if max_tokens_override is not None else role_cfg.max_tokens
         tokens = calibrate_max_tokens(eff, req_tokens)
         return eff, tokens
 
-    def _record_empty(self, model: str) -> None:
+    def _record_empty(self, role: str, model: str) -> None:
         base = model.strip().lower().rsplit("/", 1)[-1]
         with self._lock:
-            self._empty_counts[base] = self._empty_counts.get(base, 0) + 1
+            key = (role, base)
+            self._empty_counts[key] = self._empty_counts.get(key, 0) + 1
 
     def call_structured(
         self,
@@ -259,7 +263,7 @@ class ModelRouter:
                 last_resp = resp
                 break
             if resp is not None and not resp.content.strip():
-                self._record_empty(current_model)
+                self._record_empty(role, current_model)
                 logger.warning(
                     "Empty content from model=%s role=%s effort=%s r_chars=%d",
                     current_model,
