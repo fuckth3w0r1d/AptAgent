@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import unquote_plus
 
 from submission_agent.novelty.templates import ip_class
 from submission_agent.schema import CandidateHit, NormalizedEvent, decode_ps_encoded_command
@@ -22,6 +23,7 @@ _PS4104_PATTERNS = tuple(
         r"frombase64string.*(?:invoke|assembly\]?::load|memorystream|iex\b|virtualalloc)",
         r"amsiutils|amsiinitfailed|amsiscanbuffer",
         r"(?:downloadstring|downloaddata|net\.webclient).*(?:invoke-expression|\biex\b|frombase64string)",
+        r"(?:invoke-expression|\biex\b).*(?:downloadstring|downloaddata|net\.webclient|frombase64string)",
         r"\b(?:invoke-mimikatz|invoke-kerberoast|invoke-bloodhound|invoke-reflectivepeinjection|powerview|powersploit)\b",
     )
 )
@@ -157,19 +159,103 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "CRED_SHADOW_ACCESS",
         "CRED_AUTH_BRUTEFORCE",
         "EVASION_USER_PATH_DLL_LOAD",
+        "EVASION_SYSTEM_BIN_WRITE",
         "EXFIL_LARGE_EXT_UPLOAD",
         "INIT_EXT_SSH_LOGIN",
+        "INIT_EXT_WIN_LOGON",
         "INIT_SUSPICIOUS_EXT_SMTP",
         "DISCOVERY_RECON_TOOLS",
         "LATERAL_WINRM_SESSION",
         "PERSIST_AD_PRIV_GROUP",
         "PERSIST_NEW_USER_4720",
         "PERSIST_REGISTRY_RUN",
+        "PERSIST_RARE_SCHTASK_4698",
+        "PERSIST_RARE_WIN_SERVICE",
         "COLLECT_ARCHIVE_SENSITIVE",
         "C2_DNS_TUNNEL_SUSPICIOUS",
         "RECON_WEB_SCAN_BURST",
     }
 )
+_KERB_INFRA_SPN_PREFIXES = (
+    "host/",
+    "ldap/",
+    "cifs/",
+    "dns/",
+    "gc/",
+    "time/",
+    "wsman/",
+    "restrictedkrbhost/",
+)
+_SYS_BIN_OS_WRITERS = frozenset(
+    {
+        "trustedinstaller.exe",
+        "tiworker.exe",
+        "msiexec.exe",
+        "dismhost.exe",
+        "setup.exe",
+        "svchost.exe",
+        "wuauclt.exe",
+        "usoclient.exe",
+        "msmpeng.exe",
+        "ngentask.exe",
+        "mscorsvw.exe",
+        "services.exe",
+    }
+)
+_WEBROOT_PATH_MARKERS = ("/wwwroot/", "/htdocs/", "/var/www/", "/webapps/", "/inetpub/")
+_WEBSHELL_SCRIPT_EXTS = (".aspx", ".ashx", ".jsp", ".jspx", ".php", ".war", ".asp")
+_BENIGN_SYS_WRITE_PREFIXES = (
+    "c:/windows/temp/",
+    "c:/windows/winsxs/",
+    "c:/windows/softwaredistribution/",
+    "c:/windows/servicing/",
+    "c:/windows/assembly/",
+    "c:/windows/prefetch/",
+    "c:/windows/installer/",
+)
+_BENIGN_WIN_TASK_PREFIXES = (
+    "\\microsoft\\windows\\",
+    "c:\\windows\\system32\\",
+    "c:\\windows\\servicing\\",
+    "c:\\program files\\windows defender\\",
+)
+_BENIGN_WIN_SVC_PATHS = (
+    "\\windows\\system32\\drivers\\",
+    "c:\\windows\\system32\\",
+    "c:\\windows\\servicing\\",
+    "c:\\program files\\windows defender\\",
+    "systemroot\\system32\\",
+)
+
+
+def is_kerberoast_candidate_spn(svc: str, user: str = "") -> bool:
+    s = (svc or "").strip().lower()
+    if not s or s.endswith("$") or s == "krbtgt" or s.startswith("krbtgt/"):
+        return False
+    if any(s.startswith(pfx) for pfx in _KERB_INFRA_SPN_PREFIXES):
+        return False
+    u = (user or "").strip().lower()
+    return not u.endswith("$")
+
+
+def _parse_access_mask(raw: str) -> int | None:
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    try:
+        return int(text, 16) if text.startswith("0x") else int(text, 0)
+    except ValueError:
+        return None
+
+
+def _decode_url_twice(raw_url: str) -> str:
+    cur = raw_url
+    for _ in range(2):
+        nxt = unquote_plus(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
 _SHADOW_AUTH_DAEMONS = frozenset(
     {
         "sshd",
@@ -213,6 +299,25 @@ _REG_SUSPICIOUS_VAL_TOKENS = (
 )
 _REG_OS_WRITERS = frozenset({"svchost.exe", "services.exe", "trustedinstaller.exe", "msiexec.exe", "tiworker.exe"})
 _PRIV_LINUX_USERS = frozenset({"", "root", "0", "shadow"})
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    text = str(value).strip()
+    if not text or text == "-":
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return int(float(text))
+        except ValueError:
+            return default
 
 
 def _is_same_appdata_bundle(image_path: str, dll_path: str) -> bool:
@@ -288,7 +393,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         score=0.92,
         tactics=("TA0002", "TA0005"),
         patterns=_rx(
-            r"powershell(?:\.exe)?\b.*(?:frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b\s*\()",
+            r"(?:powershell|pwsh)(?:\.exe)?\b.*(?:frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b\s*\()",
         ),
     ),
     UniversalRule(
@@ -475,20 +580,13 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
 
     if et in {"Sysmon:10", "eCAR:PROCESS:OPEN"}:
         tgt_low = event.target_path.lower()
-        acc = str(event.extra.get("GrantedAccess") or event.extra.get("granted_access") or "").lower()
+        acc = str(event.extra.get("GrantedAccess") or event.extra.get("granted_access") or event.extra.get("access_mask") or "").lower()
+        mask = _parse_access_mask(acc)
         img_low = event.image_path.lower()
         if (
             tgt_low.endswith("lsass.exe")
-            and acc
-            in {
-                "0x1010",
-                "0x1410",
-                "0x1438",
-                "0x143a",
-                "0x1fffff",
-                "0x1f0fff",
-                "0x1038",
-            }
+            and mask is not None
+            and (mask & 0x0010) != 0
             and not any(
                 safe in img_low
                 for safe in (
@@ -498,8 +596,11 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     "\\windows\\system32\\services.exe",
                     "\\windows\\system32\\lsass.exe",
                     "\\windows\\system32\\taskmgr.exe",
+                    "\\windows\\system32\\werfault.exe",
+                    "\\windows\\system32\\lsm.exe",
                     "\\windows\\system32\\wbem\\wmiprvse.exe",
                     "\\programdata\\microsoft\\windows defender\\",
+                    "\\program files\\windows defender\\",
                 )
             )
         ):
@@ -579,7 +680,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
     if et == "WinSec:4769":
         enc = str(event.extra.get("TicketEncryptionType", "")).lower()
         svc = str(event.target_path or event.extra.get("ServiceName", "")).lower()
-        if enc in {"0x17", "23"} and svc and not svc.endswith("$") and svc != "krbtgt":
+        if enc in {"0x17", "23"} and is_kerberoast_candidate_spn(svc, event.user):
             hits.append(
                 CandidateHit(
                     physical_id=event.physical_id,
@@ -594,6 +695,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
 
     if et == "WinSec:4698":
         tcontent = str(event.extra.get("TaskContent", "")).lower()
+        task_name_low = (event.target_path or "").lower()
         if any(
             tok in tcontent
             for tok in (
@@ -604,6 +706,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 "\\users\\",
                 "/tmp/",
                 "powershell",
+                "pwsh",
                 "mshta",
                 "wscript",
                 "cscript",
@@ -629,15 +732,29 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     reason=f"Scheduled task registered with suspicious payload: {event.target_path}",
                 )
             )
+        elif (tcontent or task_name_low) and not any(
+            pfx in tcontent or pfx in task_name_low for pfx in _BENIGN_WIN_TASK_PREFIXES
+        ):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="PERSIST_RARE_SCHTASK_4698",
+                    score=0.78,
+                    tactics=("TA0003",),
+                    reason=f"Scheduled task registered outside standard Windows paths: {event.target_path}",
+                )
+            )
         return hits
 
     if et in {"WinSys:7045", "WinSec:4697"}:
-        svc_bin = f"{event.target_path} {event.extra.get('ServiceFileName', '')} {event.extra.get('ImagePath', '')}".lower()
+        svc_bin = f"{event.target_path} {event.extra.get('ServiceFileName', '')} {event.extra.get('ImagePath', '')}".lower().strip()
         if any(
             tok in svc_bin
             for tok in (
                 "cmd.exe",
                 "powershell",
+                "pwsh",
                 "mshta",
                 "rundll32",
                 "regsvr32",
@@ -666,6 +783,17 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     score=0.90,
                     tactics=("TA0003", "TA0002"),
                     reason=f"Suspicious Windows service installed: {event.target_path[:120]}",
+                )
+            )
+        elif svc_bin and not any(pfx in svc_bin for pfx in _BENIGN_WIN_SVC_PATHS):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="PERSIST_RARE_WIN_SERVICE",
+                    score=0.78,
+                    tactics=("TA0003",),
+                    reason=f"Windows service installed outside standard system paths: {event.target_path[:120]}",
                 )
             )
         return hits
@@ -697,6 +825,17 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                     score=0.88,
                     tactics=("TA0006", "TA0008"),
                     reason="Logon Type 9 with seclogo (NewCredentials / Pass-the-Hash indicator)",
+                )
+            )
+        if lt in {"10", "3"} and ip_class(event.src_ip) == "ext":
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="INIT_EXT_WIN_LOGON",
+                    score=0.82,
+                    tactics=("TA0001",),
+                    reason=f"External Windows logon (LogonType={lt}) from {event.src_ip} for {event.user}",
                 )
             )
         return hits
@@ -778,23 +917,52 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
 
     if et in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}:
         tgt_norm = event.target_path.replace("\\", "/").lower()
-        if tgt_norm and (
-            ("/start menu/programs/startup/" in tgt_norm and not tgt_norm.endswith("/desktop.ini"))
-            or (tgt_norm.startswith("/etc/systemd/system/") and tgt_norm.endswith((".service", ".timer")))
-            or tgt_norm.endswith("/.ssh/authorized_keys")
-            or tgt_norm.startswith("/etc/cron.d/")
-            or tgt_norm.startswith("/var/spool/cron/")
-        ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="PERSIST_FILE_WRITE",
-                    score=0.88,
-                    tactics=("TA0003",),
-                    reason=f"Persistence file written: {event.target_path[:120]}",
+        if tgt_norm:
+            if (
+                ("/start menu/programs/startup/" in tgt_norm and not tgt_norm.endswith("/desktop.ini"))
+                or (tgt_norm.startswith("/etc/systemd/system/") and tgt_norm.endswith((".service", ".timer")))
+                or tgt_norm.endswith("/.ssh/authorized_keys")
+                or tgt_norm.startswith("/etc/cron.d/")
+                or tgt_norm.startswith("/var/spool/cron/")
+            ):
+                hits.append(
+                    CandidateHit(
+                        physical_id=event.physical_id,
+                        detector="universal_rules",
+                        rule_id="PERSIST_FILE_WRITE",
+                        score=0.88,
+                        tactics=("TA0003",),
+                        reason=f"Persistence file written: {event.target_path[:120]}",
+                    )
                 )
-            )
+            if any(m in tgt_norm for m in _WEBROOT_PATH_MARKERS) and tgt_norm.endswith(_WEBSHELL_SCRIPT_EXTS):
+                hits.append(
+                    CandidateHit(
+                        physical_id=event.physical_id,
+                        detector="universal_rules",
+                        rule_id="PERSIST_WEBSHELL_DROP",
+                        score=0.90,
+                        tactics=("TA0003", "TA0001"),
+                        reason=f"Web script dropped into web root: {event.target_path[:120]}",
+                    )
+                )
+            img_base = event.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if (
+                tgt_norm.startswith("c:/windows/")
+                and not tgt_norm.startswith(_BENIGN_SYS_WRITE_PREFIXES)
+                and tgt_norm.endswith((".dll", ".exe"))
+                and img_base not in _SYS_BIN_OS_WRITERS
+            ):
+                hits.append(
+                    CandidateHit(
+                        physical_id=event.physical_id,
+                        detector="universal_rules",
+                        rule_id="EVASION_SYSTEM_BIN_WRITE",
+                        score=0.85,
+                        tactics=("TA0005", "TA0003"),
+                        reason=f"Executable/DLL written into Windows system directory: {event.target_path[:120]}",
+                    )
+                )
         return hits
 
     if et in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
@@ -838,17 +1006,19 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         return hits
 
     if src in {"web_access", "zeek_http"}:
-        if event.url and _SUSPICIOUS_WEB_URI_RE.search(event.url):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="INIT_WEB_EXPLOIT_OR_SHELL",
-                    score=0.88,
-                    tactics=("TA0001",),
-                    reason=f"Suspicious web exploit/webshell request: {event.url[:120]}",
+        if event.url:
+            decoded_url = _decode_url_twice(event.url)
+            if _SUSPICIOUS_WEB_URI_RE.search(decoded_url):
+                hits.append(
+                    CandidateHit(
+                        physical_id=event.physical_id,
+                        detector="universal_rules",
+                        rule_id="INIT_WEB_EXPLOIT_OR_SHELL",
+                        score=0.88,
+                        tactics=("TA0001",),
+                        reason=f"Suspicious web exploit/webshell request: {event.url[:120]}",
+                    )
                 )
-            )
         ua_text = str(event.extra.get("user_agent") or "")
         if ua_text and _WEB_SCANNER_UA_RE.search(ua_text) and ip_class(event.src_ip) != "local":
             hits.append(
@@ -897,7 +1067,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
 
     if src == "zeek_conn":
         if ip_class(event.dst_ip) == "ext":
-            orig_bytes = int(event.extra.get("orig_bytes") or 0)
+            orig_bytes = _safe_int(event.extra.get("orig_bytes"))
             if orig_bytes >= 5_000_000:
                 hits.append(
                     CandidateHit(
@@ -1052,6 +1222,8 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         return hits
 
     if et == "WinPS:4104":
+        if event.extra.get("script_block_continuation"):
+            return hits
         script_text = str(event.extra.get("ScriptBlockText") or cmd_text)
         if any(pat.search(script_text) for pat in _PS4104_PATTERNS):
             hits.append(
@@ -1079,7 +1251,8 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             )
         )
 
-    if "powershell" in cmd_text.lower():
+    cmd_low = cmd_text.lower()
+    if "powershell" in cmd_low or "pwsh" in cmd_low or " -enc" in cmd_low or " /enc" in cmd_low or " -ec " in cmd_low or " /ec " in cmd_low:
         decoded = decode_ps_encoded_command(cmd_text)
         if decoded and _PS_SUSPICIOUS_DECODED_RE.search(decoded):
             hits.append(

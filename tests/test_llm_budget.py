@@ -28,16 +28,13 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
         self.assertEqual(parse_openai_models("[]"), [])
 
     def test_safe_reasoning_effort_guards(self) -> None:
-        # glm-5.3 family rejects "none" with HTTP 400 -> must coerce to "low"
         self.assertEqual(safe_reasoning_effort("glm-5.3-flash", "none"), "low")
         self.assertEqual(safe_reasoning_effort("glm-5.3", "none"), "low")
-        # deepseek-v4.1-flash supports "none" and "low", starter README says no "medium"
         self.assertEqual(safe_reasoning_effort("deepseek-v4.1-flash", "none"), "none")
-        self.assertEqual(safe_reasoning_effort("deepseek-v4.1-flash", "medium"), "low")
+        self.assertEqual(safe_reasoning_effort("deepseek-v4.1-flash", "medium"), "medium")
         self.assertEqual(safe_reasoning_effort("deepseek-v4.1-flash", "high"), "high")
-        self.assertEqual(safe_reasoning_effort("deepseek-flash", "none"), "none")
-        self.assertEqual(safe_reasoning_effort("deepseek-flash", "medium"), "low")
-        # hy4 supports all 5
+        self.assertEqual(safe_reasoning_effort("deepseek-v4-pro", "none"), "none")
+        self.assertEqual(safe_reasoning_effort("deepseek-v4-pro", "medium"), "medium")
         self.assertEqual(safe_reasoning_effort("hy4", "none"), "none")
         self.assertEqual(safe_reasoning_effort("hy4", "medium"), "medium")
 

@@ -19,6 +19,9 @@ from submission_agent.schema import IndexedRef, NormalizedEvent
 _RFC5424_RE = re.compile(
     r"^(?:<\d+>\d*\s+)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+(?:-|(?:\[[^\]]*\])+)\s*(.*)$"
 )
+_ISO_SYSLOG_RE = re.compile(
+    r"^(?:<\d+>)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+([^\s\[:]+)(?:\[(\d+)\])?:\s*(.*)$"
+)
 _RFC3164_RE = re.compile(
     r"^(?:<\d+>)?([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^\s\[:]+)(?:\[(\d+)\])?:\s*(.*)$"
 )
@@ -87,6 +90,13 @@ def parse_syslog_record(
     m5424 = _RFC5424_RE.match(line)
     if m5424:
         ts_str, raw_host, prog, raw_pid, msg = m5424.groups()
+        timestamp = parse_iso_timestamp(ts_str)
+        host = normalize_host(raw_host, ref.filepath)
+        program = clean_str(prog)
+        pid = clean_str(raw_pid)
+        message = msg.strip()
+    elif (m_iso := _ISO_SYSLOG_RE.match(line)) is not None:
+        ts_str, raw_host, prog, raw_pid, msg = m_iso.groups()
         timestamp = parse_iso_timestamp(ts_str)
         host = normalize_host(raw_host, ref.filepath)
         program = clean_str(prog)

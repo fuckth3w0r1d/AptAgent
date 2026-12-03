@@ -18,8 +18,10 @@ _SYSTEM_TIME_RE = re.compile(r"""SystemTime=['"]([^'"]+)['"]""")
 _COMPUTER_RE = re.compile(r"<Computer>([^<]+)</Computer>")
 _CHANNEL_RE = re.compile(r"<Channel>([^<]+)</Channel>")
 _EXEC_PID_RE = re.compile(r"""<Execution\b[^>]*ProcessID=['"](\d+)['"]""")
-_DATA_RE = re.compile(r"""<Data\s+Name=['"]([^'"]+)['"](?:\s*/>|>([^<]*)</Data>)""")
+_DATA_RE = re.compile(r"""<Data\s+Name=['"]([^'"]+)['"](?:\s*/>|>(.*?)</Data>)""", re.DOTALL)
 _UNNAMED_DATA_RE = re.compile(r"<Data>([^<]+)</Data>")
+_USER_DATA_BLOCK_RE = re.compile(r"<UserData\b[^>]*>(.*?)</UserData>", re.DOTALL)
+_XML_LEAF_RE = re.compile(r"<(?:[\w.-]+:)?([A-Za-z_][\w.-]*)\b[^>]*>([^<]+)</(?:[\w.-]+:)?\1>")
 
 
 def parse_windows_xml_record(
@@ -57,6 +59,14 @@ def parse_windows_xml_record(
             if cleaned:
                 data[name] = cleaned
 
+    if not data and "<UserData" in xml_text:
+        ud_m = _USER_DATA_BLOCK_RE.search(xml_text)
+        if ud_m:
+            for tag_name, val in _XML_LEAF_RE.findall(ud_m.group(1)):
+                cleaned = clean_str(unescape_xml_text(val))
+                if cleaned and tag_name not in data:
+                    data[tag_name] = cleaned
+
     unnamed_vals: list[str] = []
     if not data:
         for val in _UNNAMED_DATA_RE.findall(xml_text):
@@ -68,6 +78,12 @@ def parse_windows_xml_record(
         prefix = "Sysmon"
     elif "powershell" in chan_low:
         prefix = "WinPS"
+    elif "taskscheduler" in chan_low:
+        prefix = "WinTask"
+    elif "defender" in chan_low:
+        prefix = "WinDef"
+    elif "winrm" in chan_low:
+        prefix = "WinRM"
     elif chan_low == "system":
         prefix = "WinSys"
     else:

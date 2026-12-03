@@ -11,8 +11,9 @@ from typing import Any
 from submission_agent.detectors.universal_rules import (
     BG_SUPPRESSIBLE_RULES,
     evaluate_universal_rules,
+    is_kerberoast_candidate_spn,
 )
-from submission_agent.novelty.baseline import CrossScenarioBaseline
+from submission_agent.novelty.baseline import CrossScenarioBaseline, source_family
 from submission_agent.novelty.templates import (
     DROP_BACKGROUND_EVENT_TYPES,
     build_image_key,
@@ -30,13 +31,9 @@ from submission_agent.schema import CandidateHit, NormalizedEvent, decode_ps_enc
 
 _COMPACT_RETAIN_TYPES = frozenset(
     {
-        "eCAR:PROCESS:CREATE",
-        "eCAR:PROCESS:TERMINATE",
         "eCAR:USER_SESSION:LOGIN",
         "eCAR:THREAD:REMOTE_CREATE",
         "eCAR:PROCESS:OPEN",
-        "Sysmon:1",
-        "Sysmon:5",
         "Sysmon:8",
         "Sysmon:10",
         "Sysmon:12",
@@ -50,8 +47,6 @@ _COMPACT_RETAIN_TYPES = frozenset(
         "WinSec:4625",
         "WinSec:4648",
         "WinSec:4662",
-        "WinSec:4688",
-        "WinSec:4689",
         "WinSec:4697",
         "WinSec:4698",
         "WinSec:4720",
@@ -59,12 +54,64 @@ _COMPACT_RETAIN_TYPES = frozenset(
         "WinSec:4732",
         "WinSec:4756",
         "WinSec:4768",
+        "WinSec:4769",
+        "WinSec:5140",
+        "WinSec:5145",
         "WinSec:1102",
         "WinSys:7045",
         "WinPS:4104",
         "bash_history",
     }
 )
+_BENIGN_SYS_LIB_PREFIXES = (
+    "c:/windows/system32/",
+    "c:/windows/syswow64/",
+    "c:/windows/winsxs/",
+    "c:/windows/microsoft.net/",
+    "c:/program files/",
+    "c:/program files (x86)/",
+    "/lib/",
+    "/lib64/",
+    "/usr/lib/",
+    "/usr/lib64/",
+)
+_CONTAINER_DROP_EXTS = (
+    ".exe",
+    ".dll",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".vbs",
+    ".js",
+    ".hta",
+    ".py",
+    ".sh",
+    ".elf",
+    ".so",
+    ".jsp",
+    ".jspx",
+    ".php",
+    ".aspx",
+    ".ashx",
+    ".war",
+    ".msi",
+)
+_HIGH_VALUE_ACTION_TYPES = frozenset(
+    {
+        "Sysmon:8",
+        "Sysmon:10",
+        "Sysmon:12",
+        "Sysmon:13",
+        "Sysmon:14",
+        "Sysmon:19",
+        "Sysmon:20",
+        "Sysmon:21",
+        "WinPS:4104",
+        "eCAR:THREAD:REMOTE_CREATE",
+        "eCAR:PROCESS:OPEN",
+    }
+)
+_REMOTE_EXEC_PARENTS = frozenset({"wsmprovhost.exe", "wmiprvse.exe", "sshd"})
 _COMPACT_RETAIN_ZEEK_SOURCES = frozenset(
     {
         "zeek_smtp",
@@ -507,6 +554,11 @@ class EntityCluster:
     repeat_count: int = 1
     card_summary: str = ""
     modalities: list[str] = field(default_factory=list)
+    ext_ips: list[str] = field(default_factory=list)
+    ext_domains: list[str] = field(default_factory=list)
+    has_self_signed_ip_cert: bool = False
+    has_bare_ip_tls: bool = False
+    search_text: str = ""
 
 
 class _DisjointSet:
@@ -568,8 +620,15 @@ class ScenarioEntityGraph:
         self.logins_by_host_src_ip: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.bash_by_host_user: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.web_by_host: dict[str, list[str]] = defaultdict(list)
+        self.ps4104_by_block: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.ext_ip_total_hits: dict[str, int] = defaultdict(int)
         self.ext_dom_total_hits: dict[str, int] = defaultdict(int)
+        self.ext_ip_hosts: dict[str, set[str]] = defaultdict(set)
+        self.ext_ip_procs: dict[str, set[str]] = defaultdict(set)
+        self.ext_dom_hosts: dict[str, set[str]] = defaultdict(set)
+        self.ext_dom_procs: dict[str, set[str]] = defaultdict(set)
+        self.proc_injection_edges: list[tuple[str, str, str]] = []
+        self.file_write_events_by_path: dict[tuple[str, str], list[tuple[float | None, str]]] = defaultdict(list)
         self.source_counts: Counter[str] = Counter()
         self.sensor_hosts: set[str] = set()
         self.endpoint_hosts: set[str] = set()
@@ -578,6 +637,8 @@ class ScenarioEntityGraph:
         self.cross_cluster_links: list[dict[str, Any]] = []
         self.scenario_min_ts: float | None = None
         self.scenario_max_ts: float | None = None
+        self.baseline: CrossScenarioBaseline | None = None
+        self.host_pattern: re.Pattern[str] | None = None
         self._lateral_pair_timestamps: dict[tuple[str, str], list[float]] | None = None
         self._pattern_group_notes: dict[str, str] = {}
 
@@ -609,10 +670,72 @@ class ScenarioEntityGraph:
             if idx + 1 < len(obs):
                 prev_ts, prev_h, _ = obs[idx]
                 next_ts, next_h, _ = obs[idx + 1]
-                if prev_h != next_h and (next_ts - ts) < (ts - prev_ts) and (ts - prev_ts) > 3600.0:
+                prev_gap = ts - prev_ts
+                next_gap = next_ts - ts
+                if prev_h != next_h and (
+                    (next_gap <= 30.0 and prev_gap > next_gap * 3.0)
+                    or (next_gap < prev_gap and prev_gap > 600.0)
+                ):
                     return next_h
             return obs[idx][1]
         return obs[0][1]
+
+    def is_rare_ext_ip(self, ip: str) -> bool:
+        if not ip or ip_class(ip) != "ext":
+            return False
+        hosts = self.ext_ip_hosts.get(ip)
+        procs = self.ext_ip_procs.get(ip)
+        if hosts or procs:
+            h_cnt = len(hosts) if hosts else 0
+            p_cnt = len(procs) if procs else 0
+            return h_cnt <= 2 and p_cnt <= 2
+        return self.ext_ip_total_hits.get(ip, 0) <= _RARE_EXT_IP_MAX_HITS
+
+    def is_rare_ext_domain(self, domain: str) -> str:
+        d = _norm_ext_domain(domain)
+        if not d:
+            return ""
+        hosts = self.ext_dom_hosts.get(d)
+        procs = self.ext_dom_procs.get(d)
+        if hosts or procs:
+            h_cnt = len(hosts) if hosts else 0
+            p_cnt = len(procs) if procs else 0
+            if h_cnt > 2 or p_cnt > 2:
+                return ""
+            return d
+        if self.ext_dom_total_hits.get(d, 0) <= _RARE_EXT_IP_MAX_HITS:
+            return d
+        return ""
+
+    def _build_ext_entity_stats(self) -> None:
+        self.ext_ip_hosts.clear()
+        self.ext_ip_procs.clear()
+        self.ext_dom_hosts.clear()
+        self.ext_dom_procs.clear()
+        for ev in self.events.values():
+            ep_hosts: set[str] = set()
+            if ev.host and not self.is_sensor_host(ev.host):
+                ep_hosts.add(ev.host.lower())
+            else:
+                for cand_ip in (ev.src_ip, ev.dst_ip):
+                    if cand_ip and ip_class(cand_ip) == "int":
+                        h = self.resolve_ip_host(cand_ip, ev.timestamp)
+                        if h and not self.is_sensor_host(h):
+                            ep_hosts.add(h.lower())
+            pbase = _basename(ev.image_path)
+            for ext_ip in (ev.dst_ip, ev.src_ip):
+                if ext_ip and ip_class(ext_ip) == "ext":
+                    if ep_hosts:
+                        self.ext_ip_hosts[ext_ip].update(ep_hosts)
+                    if pbase:
+                        self.ext_ip_procs[ext_ip].add(pbase)
+            if ev.domain:
+                dom = _norm_ext_domain(ev.domain)
+                if dom:
+                    if ep_hosts:
+                        self.ext_dom_hosts[dom].update(ep_hosts)
+                    if pbase:
+                        self.ext_dom_procs[dom].add(pbase)
 
     def _event_lateral_pair(self, ev: NormalizedEvent) -> tuple[str, str] | None:
         ev_host = self.resolve_host_name(ev.host)
@@ -739,19 +862,10 @@ class ScenarioEntityGraph:
             )
             for h, evs in host_events.items()
         }
-        def _rare_ext(ip: str) -> bool:
-            return bool(ip) and ip_class(ip) == "ext" and self.ext_ip_total_hits.get(ip, 0) <= _RARE_EXT_IP_MAX_HITS
-
-        def _rare_dom(dom: str) -> str:
-            d = _norm_ext_domain(dom)
-            if d and self.ext_dom_total_hits.get(d, 0) <= _RARE_EXT_IP_MAX_HITS:
-                return d
-            return ""
-
         ext_by_host = {
             h: (
-                {ip for ev in evs for ip in (ev.src_ip, ev.dst_ip) if _rare_ext(ip)}
-                | {d for ev in evs if (d := _rare_dom(ev.domain))}
+                {ip for ev in evs for ip in (ev.src_ip, ev.dst_ip) if self.is_rare_ext_ip(ip)}
+                | {d for ev in evs if (d := self.is_rare_ext_domain(ev.domain))}
             )
             for h, evs in host_events.items()
         }
@@ -765,8 +879,8 @@ class ScenarioEntityGraph:
                 for ph in peer_hosts:
                     if max_s > strength[ph]:
                         strength[ph] = max_s
-            rare_ips = {ip for ip in (sev.src_ip, sev.dst_ip) if _rare_ext(ip)}
-            if rare_dom := _rare_dom(sev.domain):
+            rare_ips = {ip for ip in (sev.src_ip, sev.dst_ip) if self.is_rare_ext_ip(ip)}
+            if rare_dom := self.is_rare_ext_domain(sev.domain):
                 rare_ips.add(rare_dom)
             if rare_ips:
                 for ph in peer_hosts:
@@ -780,6 +894,47 @@ class ScenarioEntityGraph:
             proc_rule_max = max((h.score for h in node.rule_hits if h.physical_id in pid_set), default=0.0)
             if proc_rule_max >= 0.78:
                 linked.add(node.host)
+        for h, evs in host_events.items():
+            if h in linked:
+                continue
+            if strength.get(h, 0.0) < 0.75:
+                continue
+            sig_families: set[str] = set()
+            rule_ids_h: set[str] = set()
+            has_novel_h = False
+            has_rare_h = False
+            for ev in evs:
+                hits = self.rule_hits_by_id.get(ev.physical_id, ())
+                ev_r = max((hit.score for hit in hits), default=0.0)
+                if ev_r >= 0.72:
+                    sig_families.add(source_family(ev.source_type))
+                    for hit in hits:
+                        if hit.score >= 0.72:
+                            rule_ids_h.add(hit.rule_id)
+                if ev.physical_id in self.novel_image_ids:
+                    has_novel_h = True
+                if any(self.is_rare_ext_ip(ip) for ip in (ev.src_ip, ev.dst_ip)) or bool(
+                    self.is_rare_ext_domain(ev.domain)
+                ):
+                    has_rare_h = True
+                    sig_families.add("network")
+            for sev in sensor_events:
+                if h not in self._sensor_event_endpoint_hosts(sev):
+                    continue
+                s_hits = self.rule_hits_by_id.get(sev.physical_id, ())
+                s_r = max((hit.score for hit in s_hits), default=0.0)
+                if s_r >= 0.72:
+                    sig_families.add("network")
+                    for hit in s_hits:
+                        if hit.score >= 0.72:
+                            rule_ids_h.add(hit.rule_id)
+                if any(self.is_rare_ext_ip(ip) for ip in (sev.src_ip, sev.dst_ip)) or bool(
+                    self.is_rare_ext_domain(sev.domain)
+                ):
+                    has_rare_h = True
+                    sig_families.add("network")
+            if len(rule_ids_h) >= 2 or len(sig_families) >= 2 or (has_novel_h and has_rare_h):
+                linked.add(h)
         if not linked:
             return list(pids), set()
         windows: dict[str, tuple[float, float]] = {}
@@ -802,12 +957,31 @@ class ScenarioEntityGraph:
 
         candidates = set(host_events)
 
+        cand_word_pats = [
+            (eh, re.compile(rf"(?<![a-z0-9_-]){re.escape(eh)}(?![a-z0-9_-])"))
+            for eh in candidates
+            if len(eh) >= 4
+        ]
         for pid in pids:
             ev = self.events.get(pid)
             pair = self._event_lateral_pair(ev) if ev is not None else None
             if pair and pair[0] in candidates and pair[1] in candidates:
                 link_pairs.add(pair)
                 link_pairs.add((pair[1], pair[0]))
+            if (
+                ev is not None
+                and ev.host in candidates
+                and ev.command_line
+                and any(
+                    h.rule_id in {"LATERAL_REMOTE_EXEC", "LATERAL_WINRM_SESSION", "LATERAL_SMB_ADMIN_SHARE"}
+                    for h in self.rule_hits_by_id.get(pid, ())
+                )
+            ):
+                cmd_low = ev.command_line.lower()
+                for eh, hpat in cand_word_pats:
+                    if eh != ev.host and hpat.search(cmd_low):
+                        link_pairs.add((ev.host, eh))
+                        link_pairs.add((eh, ev.host))
 
         pair_index = (
             self._lateral_pair_timestamps
@@ -922,8 +1096,6 @@ class ScenarioEntityGraph:
         failed_auth_by_pair: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
         web_err_by_pair: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
         local_tpl_counts = baseline.per_scenario_counts.get(scenario_name)
-        computed_local_counts: dict[str, int] = defaultdict(int)
-        pending_tpl_hashes: list[tuple[str, str]] = []
         kerb_spn_ips: dict[str, set[str]] = defaultdict(set)
         kerb_user_spn_counts: dict[tuple[str, str], int] = defaultdict(int)
         kerb_user_spns: dict[str, set[str]] = defaultdict(set)
@@ -950,200 +1122,246 @@ class ScenarioEntityGraph:
         zeek_hosts: set[str] = set()
         endpoint_hosts: set[str] = set()
         host_pat = discover_scenario_host_pattern(data_dir)
+        graph.baseline = baseline
+        graph.host_pattern = host_pat
+
+        local_img_counts = baseline.per_scenario_image_counts.get(scenario_name)
+        if local_tpl_counts is None:
+            computed_local_counts: dict[str, int] = defaultdict(int)
+            computed_img_counts: dict[str, int] = defaultdict(int)
+            pre_deadline = (
+                time.monotonic() + min(25.0, max(5.0, (deadline - time.monotonic()) * 0.35))
+                if deadline is not None
+                else None
+            )
+            pre_scanned = 0
+            for ev in iter_normalized_events(index_path, data_dir):
+                pre_scanned += 1
+                if pre_deadline is not None and (pre_scanned & 8191) == 0 and time.monotonic() >= pre_deadline:
+                    break
+                try:
+                    tpl = build_template_key(ev, host_pattern=host_pat)
+                    if tpl is not None:
+                        th = hash_template(tpl)
+                        if computed_local_counts[th] < 100:
+                            computed_local_counts[th] += 1
+                    img_k = build_image_key(ev, host_pattern=host_pat)
+                    if img_k is not None:
+                        ih = hash_template(img_k)
+                        if computed_img_counts[ih] < 100:
+                            computed_img_counts[ih] += 1
+                except Exception:
+                    continue
+            local_tpl_counts = dict(computed_local_counts)
+            if local_img_counts is None:
+                local_img_counts = dict(computed_img_counts)
 
         for ev in iter_normalized_events(index_path, data_dir):
             graph.total_events += 1
-            graph.source_counts[ev.source_type] += 1
-            if ev.timestamp is not None:
-                if graph.scenario_min_ts is None or ev.timestamp < graph.scenario_min_ts:
-                    graph.scenario_min_ts = ev.timestamp
-                if graph.scenario_max_ts is None or ev.timestamp > graph.scenario_max_ts:
-                    graph.scenario_max_ts = ev.timestamp
-            if ev.host:
-                if ev.source_type.startswith("zeek_"):
-                    zeek_hosts.add(ev.host.lower())
-                else:
-                    endpoint_hosts.add(ev.host.lower())
-                h_alias = str(ev.extra.get("host_alias") or "").strip().lower()
-                if h_alias and h_alias != ev.host.lower():
-                    graph.host_aliases[h_alias] = ev.host.lower()
             if deadline is not None and (graph.total_events & 8191) == 0 and time.monotonic() >= deadline:
                 break
-            tpl = build_template_key(ev, host_pattern=host_pat)
-            tpl_hash = hash_template(tpl) if tpl is not None else ""
-            if local_tpl_counts is None and tpl_hash:
-                computed_local_counts[tpl_hash] += 1
+            try:
+                graph.source_counts[ev.source_type] += 1
+                fam = source_family(ev.source_type)
+                if ev.timestamp is not None:
+                    if graph.scenario_min_ts is None or ev.timestamp < graph.scenario_min_ts:
+                        graph.scenario_min_ts = ev.timestamp
+                    if graph.scenario_max_ts is None or ev.timestamp > graph.scenario_max_ts:
+                        graph.scenario_max_ts = ev.timestamp
+                if ev.host:
+                    if ev.source_type.startswith("zeek_"):
+                        zeek_hosts.add(ev.host.lower())
+                    else:
+                        endpoint_hosts.add(ev.host.lower())
+                    h_alias = str(ev.extra.get("host_alias") or "").strip().lower()
+                    if h_alias and h_alias != ev.host.lower():
+                        graph.host_aliases[h_alias] = ev.host.lower()
+                tpl = build_template_key(ev, host_pattern=host_pat)
+                tpl_hash = hash_template(tpl) if tpl is not None else ""
 
-            should_suppress_bg_rule = bool(tpl_hash and baseline.should_suppress_rule(scenario_name, tpl_hash))
+                should_suppress_bg_rule = bool(
+                    tpl_hash and baseline.should_suppress_rule(scenario_name, tpl_hash, source_family=fam)
+                )
 
-            if ev.source_type == "zeek_dhcp":
-                dhcp_ip = str(ev.extra.get("assigned_addr") or ev.src_ip or "").strip()
-                dhcp_host = str(ev.extra.get("host_name") or "").strip()
-                _record_ip_vote(dhcp_ip, dhcp_host, 2, ev.timestamp)
+                if ev.source_type == "zeek_dhcp":
+                    dhcp_ip = str(ev.extra.get("assigned_addr") or ev.src_ip or "").strip()
+                    dhcp_host = str(ev.extra.get("host_name") or "").strip()
+                    _record_ip_vote(dhcp_ip, dhcp_host, 2, ev.timestamp)
 
-            if ev.event_type == "WinSec:4769":
-                enc = str(ev.extra.get("TicketEncryptionType", "")).lower()
-                svc = str(ev.target_path or ev.extra.get("ServiceName", "")).lower()
-                if enc in {"0x17", "23"} and svc and not svc.endswith("$") and svc != "krbtgt":
-                    su = _short_user(ev.user)
-                    if ev.src_ip:
-                        kerb_spn_ips[svc].add(ev.src_ip)
-                    kerb_user_spn_counts[(su, svc)] += 1
-                    kerb_spn_total[svc] += 1
-                    if su:
-                        kerb_user_spns[su].add(svc)
+                if ev.event_type == "WinSec:4769":
+                    enc = str(ev.extra.get("TicketEncryptionType", "")).lower()
+                    svc = str(ev.target_path or ev.extra.get("ServiceName", "")).lower()
+                    if enc in {"0x17", "23"} and is_kerberoast_candidate_spn(svc, ev.user):
+                        su = _short_user(ev.user)
+                        if ev.src_ip:
+                            kerb_spn_ips[svc].add(ev.src_ip)
+                        kerb_user_spn_counts[(su, svc)] += 1
+                        kerb_spn_total[svc] += 1
+                        if su:
+                            kerb_user_spns[su].add(svc)
 
-            if (
-                ev.timestamp is not None
-                and ev.host
-                and ev.src_ip
-                and ip_class(ev.src_ip) in {"int", "ext"}
-                and (
-                    ev.event_type == "WinSec:4625"
-                    or (
-                        ev.source_type == "syslog"
-                        and ev.action.lower() == "sshd"
-                        and ev.extra.get("auth_outcome") == "failed"
+                if (
+                    ev.timestamp is not None
+                    and ev.host
+                    and ev.src_ip
+                    and ip_class(ev.src_ip) in {"int", "ext"}
+                    and (
+                        ev.event_type == "WinSec:4625"
+                        or (
+                            ev.source_type == "syslog"
+                            and ev.action.lower() == "sshd"
+                            and ev.extra.get("auth_outcome") == "failed"
+                        )
                     )
-                )
-            ):
-                failed_auth_by_pair[(ev.host.lower(), ev.src_ip)].append((ev.timestamp, ev.physical_id))
+                ):
+                    failed_auth_by_pair[(ev.host.lower(), ev.src_ip)].append((ev.timestamp, ev.physical_id))
 
-            if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
-                graph.ext_ip_total_hits[ev.dst_ip] += 1
-            if ev.src_ip and ip_class(ev.src_ip) == "ext":
-                graph.ext_ip_total_hits[ev.src_ip] += 1
-            if ev.domain:
-                ext_dom = _norm_ext_domain(ev.domain)
-                if ext_dom:
-                    graph.ext_dom_total_hits[ext_dom] += 1
-            if (
-                ev.source_type in {"web_access", "zeek_http"}
-                and ev.timestamp is not None
-                and ev.src_ip
-                and ip_class(ev.src_ip) == "ext"
-                and str(ev.extra.get("status_code") or ev.action or "").strip() in {"400", "403", "404", "405", "500"}
-            ):
-                web_err_by_pair[(ev.host.lower(), ev.src_ip)].append(
-                    (ev.timestamp, ev.url.split("?", 1)[0][:120], ev.physical_id)
-                )
+                if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
+                    graph.ext_ip_total_hits[ev.dst_ip] += 1
+                if ev.src_ip and ip_class(ev.src_ip) == "ext":
+                    graph.ext_ip_total_hits[ev.src_ip] += 1
+                if ev.domain:
+                    ext_dom = _norm_ext_domain(ev.domain)
+                    if ext_dom:
+                        graph.ext_dom_total_hits[ext_dom] += 1
+                if (
+                    ev.source_type in {"web_access", "zeek_http"}
+                    and ev.timestamp is not None
+                    and ev.src_ip
+                    and ip_class(ev.src_ip) == "ext"
+                    and str(ev.extra.get("status_code") or ev.action or "").strip() in {"400", "403", "404", "405", "500"}
+                ):
+                    web_err_by_pair[(ev.host.lower(), ev.src_ip)].append(
+                        (ev.timestamp, ev.url.split("?", 1)[0][:120], ev.physical_id)
+                    )
 
-            rule_hits = evaluate_universal_rules(ev)
-            if rule_hits and should_suppress_bg_rule:
-                rule_hits = [
-                    h
-                    for h in rule_hits
-                    if h.score >= 0.86 or h.rule_id not in BG_SUPPRESSIBLE_RULES
-                ]
-            if rule_hits:
-                graph.rule_hits_by_id[ev.physical_id].extend(rule_hits)
+                rule_hits = evaluate_universal_rules(ev)
+                if rule_hits and should_suppress_bg_rule:
+                    rule_hits = [
+                        h
+                        for h in rule_hits
+                        if h.score >= 0.86 or h.rule_id not in BG_SUPPRESSIBLE_RULES
+                    ]
+                if rule_hits:
+                    graph.rule_hits_by_id[ev.physical_id].extend(rule_hits)
 
-            if local_tpl_counts is not None and tpl_hash:
-                nscore = baseline.novelty_score(scenario_name, tpl_hash)
-                if nscore > 0.0:
-                    graph.novelty_scores[ev.physical_id] = nscore
-            elif tpl_hash:
-                pending_tpl_hashes.append((ev.physical_id, tpl_hash))
+                if tpl_hash:
+                    nscore = baseline.novelty_score(
+                        scenario_name,
+                        tpl_hash,
+                        local_count=local_tpl_counts.get(tpl_hash, 1),
+                        source_family=fam,
+                    )
+                    if nscore > 0.0:
+                        graph.novelty_scores[ev.physical_id] = nscore
 
-            img_k = build_image_key(ev, host_pattern=host_pat)
-            if img_k is not None and baseline.is_novel_image(scenario_name, hash_template(img_k)):
-                graph.novel_image_ids.add(ev.physical_id)
+                img_k = build_image_key(ev, host_pattern=host_pat)
+                if img_k is not None:
+                    img_h = hash_template(img_k)
+                    img_lcnt = local_img_counts.get(img_h, 1) if local_img_counts is not None else None
+                    if baseline.is_novel_image(
+                        scenario_name,
+                        img_h,
+                        source_family=fam,
+                        local_count=img_lcnt,
+                    ):
+                        graph.novel_image_ids.add(ev.physical_id)
 
-            if ev.source_type == "ecar" and ev.event_type == "eCAR:FLOW:CONNECT":
-                direction = str(ev.extra.get("direction", "")).upper()
-                if direction == "INBOUND":
-                    _record_ip_vote(ev.dst_ip, ev.host, 3, ev.timestamp)
-                else:
-                    _record_ip_vote(ev.src_ip, ev.host, 3, ev.timestamp)
-            elif ev.source_type == "sysmon" and ev.action == "3":
-                initiated = str(ev.extra.get("Initiated", "")).strip().lower()
-                if initiated == "false":
-                    _record_ip_vote(ev.dst_ip, ev.host, 2, ev.timestamp)
-                else:
-                    _record_ip_vote(ev.src_ip, ev.host, 2, ev.timestamp)
-                src_hn = str(ev.extra.get("SourceHostname") or "").strip()
-                if src_hn:
-                    _record_ip_vote(ev.src_ip, src_hn, 2, ev.timestamp)
-                dst_hn = str(ev.extra.get("DestinationHostname") or "").strip()
-                if dst_hn:
-                    _record_ip_vote(ev.dst_ip, dst_hn, 2, ev.timestamp)
-            elif ev.source_type == "win_security" and ev.action == "4624":
-                ws = str(ev.extra.get("WorkstationName", "")).strip()
-                _record_ip_vote(ev.src_ip, ws, 1, ev.timestamp)
+                if ev.source_type == "ecar" and ev.event_type == "eCAR:FLOW:CONNECT":
+                    direction = str(ev.extra.get("direction", "")).upper()
+                    if direction == "INBOUND":
+                        _record_ip_vote(ev.dst_ip, ev.host, 3, ev.timestamp)
+                    else:
+                        _record_ip_vote(ev.src_ip, ev.host, 3, ev.timestamp)
+                elif ev.source_type == "sysmon" and ev.action == "3":
+                    initiated = str(ev.extra.get("Initiated", "")).strip().lower()
+                    if initiated == "false":
+                        _record_ip_vote(ev.dst_ip, ev.host, 2, ev.timestamp)
+                    else:
+                        _record_ip_vote(ev.src_ip, ev.host, 2, ev.timestamp)
+                    src_hn = str(ev.extra.get("SourceHostname") or "").strip()
+                    if src_hn:
+                        _record_ip_vote(ev.src_ip, src_hn, 2, ev.timestamp)
+                    dst_hn = str(ev.extra.get("DestinationHostname") or "").strip()
+                    if dst_hn:
+                        _record_ip_vote(ev.dst_ip, dst_hn, 2, ev.timestamp)
+                elif ev.source_type == "win_security" and ev.action == "4624":
+                    ws = str(ev.extra.get("WorkstationName", "")).strip()
+                    _record_ip_vote(ev.src_ip, ws, 1, ev.timestamp)
 
-            is_hit = bool(rule_hits or ev.physical_id in graph.novelty_scores)
-            if not is_hit and ev.event_type in DROP_BACKGROUND_EVENT_TYPES:
-                continue
-            if not is_hit and ev.source_type == "syslog":
-                prog = ev.action.lower()
-                low_sum = ev.summary.lower()
-                keep_syslog = (
-                    prog in _ALWAYS_RETAIN_SYSLOG_PROGS
-                    or (prog in _CONDITIONAL_SYSLOG_PROGS and any(tok in low_sum for tok in _SYSLOG_SIGNAL_TOKENS))
-                    or any(tok in low_sum for tok in ("session opened", "new session", "accepted ", "command="))
-                )
-                if not keep_syslog:
+                is_hit = bool(rule_hits or ev.physical_id in graph.novelty_scores)
+                if not is_hit and ev.event_type in DROP_BACKGROUND_EVENT_TYPES:
                     continue
-
-            graph.events[ev.physical_id] = ev
-
-            if ev.source_type == "ecar":
-                if ev.event_type == "eCAR:PROCESS:CREATE":
-                    oid = ev.object_id or f"pid:{ev.pid}:{ev.linenumber}"
-                    pkey = f"{ev.host}:{oid}"
-                    node = ProcessNode(
-                        key=pkey,
-                        host=ev.host,
-                        ecar_oid=oid,
-                        parent_ecar_oid=ev.actor_id,
-                        pid=ev.pid,
-                        ppid=ev.ppid,
-                        user=ev.user,
-                        logon_id=ev.logon_id,
-                        session_id=ev.session_id,
-                        image=ev.image_path,
-                        parent_image=ev.parent_image,
-                        command_line=ev.command_line,
-                        create_ts=ev.timestamp,
-                        create_ids=[ev.physical_id],
+                if not is_hit and ev.source_type == "syslog":
+                    prog = ev.action.lower()
+                    low_sum = ev.summary.lower()
+                    keep_syslog = (
+                        prog in _ALWAYS_RETAIN_SYSLOG_PROGS
+                        or (prog in _CONDITIONAL_SYSLOG_PROGS and any(tok in low_sum for tok in _SYSLOG_SIGNAL_TOKENS))
+                        or any(tok in low_sum for tok in ("session opened", "new session", "accepted ", "command="))
                     )
-                    graph.procs[pkey] = node
-                    graph.proc_by_ecar_oid[(ev.host, oid)] = pkey
-                    if ev.pid:
-                        graph.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
-                elif ev.event_type == "eCAR:PROCESS:TERMINATE":
-                    retained_ecar_terms.append(ev)
-                elif ev.event_type == "eCAR:USER_SESSION:LOGIN":
-                    if ev.logon_id:
-                        graph.ecar_logins_by_logon[(ev.host, ev.logon_id)].append(ev.physical_id)
-                    if ev.session_id:
-                        graph.ecar_logins_by_session[(ev.host, ev.session_id)].append(ev.physical_id)
-                    if ev.src_ip and ip_class(ev.src_ip) in {"int", "ext"}:
-                        graph.logins_by_host_src_ip[(ev.host, ev.src_ip)].append(ev.physical_id)
-                else:
-                    retained_ecar_ops.append(ev)
-            elif ev.source_type == "sysmon":
-                retained_sysmon.append(ev)
-            elif ev.source_type in {"win_security", "win_xml"}:
-                retained_winsec.append(ev)
-            elif ev.source_type.startswith("zeek_"):
-                graph._index_zeek_event(ev)
-            elif ev.source_type == "syslog":
-                graph._index_syslog_event(ev)
-            elif ev.source_type == "bash_history":
-                graph.bash_by_host_user[(ev.host, _short_user(ev.user))].append(ev.physical_id)
-            elif ev.source_type == "web_access":
-                graph.web_by_host[ev.host].append(ev.physical_id)
+                    if not keep_syslog:
+                        continue
 
-        if local_tpl_counts is None and pending_tpl_hashes:
-            for pid, th in pending_tpl_hashes:
-                nscore = baseline.novelty_score(
-                    scenario_name,
-                    th,
-                    local_count=computed_local_counts[th],
-                )
-                if nscore > 0.0:
-                    graph.novelty_scores[pid] = nscore
+                graph.events[ev.physical_id] = ev
+                if ev.event_type in {"eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "Sysmon:11"} and ev.host and ev.target_path:
+                    npath = _norm_exact_path(ev.target_path)
+                    if npath and not any(npath.endswith(ext) for ext in _GENERIC_CACHE_EXTS):
+                        graph.file_write_events_by_path[(ev.host, npath)].append((ev.timestamp, ev.physical_id))
+                if ev.event_type == "WinPS:4104":
+                    sb_id = str(ev.extra.get("ScriptBlockId") or "").strip().lower()
+                    if sb_id:
+                        graph.ps4104_by_block[(ev.host, sb_id)].append(ev.physical_id)
+
+                if ev.source_type == "ecar":
+                    if ev.event_type == "eCAR:PROCESS:CREATE":
+                        oid = ev.object_id or f"pid:{ev.pid}:{ev.linenumber}"
+                        pkey = f"{ev.host}:{oid}"
+                        node = ProcessNode(
+                            key=pkey,
+                            host=ev.host,
+                            ecar_oid=oid,
+                            parent_ecar_oid=ev.actor_id,
+                            pid=ev.pid,
+                            ppid=ev.ppid,
+                            user=ev.user,
+                            logon_id=ev.logon_id,
+                            session_id=ev.session_id,
+                            image=ev.image_path,
+                            parent_image=ev.parent_image,
+                            command_line=ev.command_line,
+                            create_ts=ev.timestamp,
+                            create_ids=[ev.physical_id],
+                        )
+                        graph.procs[pkey] = node
+                        graph.proc_by_ecar_oid[(ev.host, oid)] = pkey
+                        if ev.pid:
+                            graph.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
+                    elif ev.event_type == "eCAR:PROCESS:TERMINATE":
+                        retained_ecar_terms.append(ev)
+                    elif ev.event_type == "eCAR:USER_SESSION:LOGIN":
+                        if ev.logon_id:
+                            graph.ecar_logins_by_logon[(ev.host, ev.logon_id)].append(ev.physical_id)
+                        if ev.session_id:
+                            graph.ecar_logins_by_session[(ev.host, ev.session_id)].append(ev.physical_id)
+                        if ev.src_ip and ip_class(ev.src_ip) in {"int", "ext"}:
+                            graph.logins_by_host_src_ip[(ev.host, ev.src_ip)].append(ev.physical_id)
+                    else:
+                        retained_ecar_ops.append(ev)
+                elif ev.source_type == "sysmon":
+                    retained_sysmon.append(ev)
+                elif ev.source_type in {"win_security", "win_xml"}:
+                    retained_winsec.append(ev)
+                elif ev.source_type.startswith("zeek_"):
+                    graph._index_zeek_event(ev)
+                elif ev.source_type == "syslog":
+                    graph._index_syslog_event(ev)
+                elif ev.source_type == "bash_history":
+                    graph.bash_by_host_user[(ev.host, _short_user(ev.user))].append(ev.physical_id)
+                elif ev.source_type == "web_access":
+                    graph.web_by_host[ev.host].append(ev.physical_id)
+            except Exception:
+                continue
 
         graph.endpoint_hosts = endpoint_hosts
         graph.sensor_hosts = zeek_hosts - endpoint_hosts
@@ -1173,6 +1391,7 @@ class ScenarioEntityGraph:
                     graph.ip_host_observations[ip] = obs_canon
                     graph._ip_obs_ts[ip] = [item[0] for item in obs_canon]
 
+        graph._build_ext_entity_stats()
         graph._refine_kerberoast_hits(
             kerb_spn_ips=kerb_spn_ips,
             kerb_user_spn_counts=kerb_user_spn_counts,
@@ -1195,11 +1414,52 @@ class ScenarioEntityGraph:
         if len(self.events) <= 25_000:
             return
         keep_ids: set[str] = set()
+        keep_proc_keys: set[str] = set()
+        cluster_windows_by_host: dict[str, list[tuple[float, float]]] = defaultdict(list)
         for c in self.clusters:
             keep_ids.update(c.event_ids)
+            keep_proc_keys.update(c.process_keys)
+            if c.start_ts is not None and c.end_ts is not None:
+                for h in c.hosts:
+                    if h and not self.is_sensor_host(h):
+                        cluster_windows_by_host[h].append((c.start_ts - 180.0, c.end_ts + 180.0))
         keep_ids.update(self.novelty_scores.keys())
         keep_ids.update(self.rule_hits_by_id.keys())
         keep_ids.update(self.novel_image_ids)
+
+        for pkey, node in self.procs.items():
+            if (
+                node.has_signal()
+                or node.has_novel_image
+                or node.flow_events
+                or (node.logon_id and node.logon_id not in _SYSTEM_LOGON_IDS and node.zeek_uids)
+            ):
+                keep_proc_keys.add(pkey)
+            elif node.create_ts is not None and node.host in cluster_windows_by_host:
+                for lo, hi in cluster_windows_by_host[node.host]:
+                    if lo <= node.create_ts <= hi:
+                        keep_proc_keys.add(pkey)
+                        break
+
+        neighbor_keys: set[str] = set()
+        for pkey in list(keep_proc_keys):
+            node = self.procs.get(pkey)
+            if node is None:
+                continue
+            if node.parent_key and node.parent_key in self.procs:
+                neighbor_keys.add(node.parent_key)
+            for ckey in node.child_keys[:8]:
+                if ckey in self.procs:
+                    neighbor_keys.add(ckey)
+        keep_proc_keys.update(neighbor_keys)
+
+        for pkey in keep_proc_keys:
+            node = self.procs.get(pkey)
+            if node is None:
+                continue
+            keep_ids.update(node.create_ids)
+            keep_ids.update(node.term_ids)
+            keep_ids.update(node.aux_ids)
 
         for pid, ev in self.events.items():
             if pid in keep_ids:
@@ -1211,7 +1471,7 @@ class ScenarioEntityGraph:
             ):
                 keep_ids.add(pid)
                 continue
-            if ev.event_type == "Sysmon:11":
+            if ev.event_type in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:READ", "eCAR:FILE:DELETE"}:
                 npath = _norm_exact_path(ev.target_path)
                 if npath and not any(npath.endswith(ext) for ext in _GENERIC_CACHE_EXTS):
                     keep_ids.add(pid)
@@ -1228,10 +1488,7 @@ class ScenarioEntityGraph:
             ):
                 keep_ids.add(pid)
                 continue
-            if (
-                (ev.dst_ip and ip_class(ev.dst_ip) == "ext" and self.ext_ip_total_hits.get(ev.dst_ip, 0) <= _RARE_EXT_IP_MAX_HITS)
-                or (ev.src_ip and ip_class(ev.src_ip) == "ext" and self.ext_ip_total_hits.get(ev.src_ip, 0) <= _RARE_EXT_IP_MAX_HITS)
-            ):
+            if self.is_rare_ext_ip(ev.dst_ip) or self.is_rare_ext_ip(ev.src_ip):
                 keep_ids.add(pid)
 
         keep_uids: set[str] = set()
@@ -1285,7 +1542,18 @@ class ScenarioEntityGraph:
         )
         self.zeek_conn_by_tuple.clear()
         self.zeek_dns_by_src_dom.clear()
-        for node in self.procs.values():
+        self.file_write_events_by_path = defaultdict(
+            list,
+            {
+                k: kept
+                for k, rows in self.file_write_events_by_path.items()
+                if (kept := [(ts, p) for ts, p in rows if p in keep_ids])
+            },
+        )
+        retained_procs: dict[str, ProcessNode] = {}
+        for pkey, node in self.procs.items():
+            node.create_ids = [p for p in node.create_ids if p in keep_ids]
+            node.term_ids = [p for p in node.term_ids if p in keep_ids]
             if node.action_ids:
                 node.action_ids = [p for p in node.action_ids if p in keep_ids]
             if node.module_events:
@@ -1294,6 +1562,23 @@ class ScenarioEntityGraph:
                 node.flow_events = [f for f in node.flow_events if f.physical_id in keep_ids]
             if node.aux_ids:
                 node.aux_ids = [p for p in node.aux_ids if p in keep_ids]
+            if (
+                pkey in keep_proc_keys
+                or node.create_ids
+                or node.term_ids
+                or node.action_ids
+                or node.module_events
+                or node.flow_events
+                or node.aux_ids
+            ):
+                retained_procs[pkey] = node
+        self.procs = retained_procs
+        self.proc_by_ecar_oid = {k: v for k, v in self.proc_by_ecar_oid.items() if v in retained_procs}
+        self.proc_by_sysmon_guid = {k: v for k, v in self.proc_by_sysmon_guid.items() if v in retained_procs}
+        self.procs_by_host_pid = defaultdict(
+            list,
+            {k: kept for k, pks in self.procs_by_host_pid.items() if (kept := [p for p in pks if p in retained_procs])},
+        )
 
     def _detect_web_scan_bursts(
         self,
@@ -1392,6 +1677,9 @@ class ScenarioEntityGraph:
             if ev is None:
                 continue
             svc = str(ev.target_path or ev.extra.get("ServiceName", "")).lower()
+            if not is_kerberoast_candidate_spn(svc, ev.user):
+                to_remove.append(pid)
+                continue
             su = _short_user(ev.user)
             distinct_spns = len(kerb_user_spns.get(su, ())) if su else 0
             host_cnt = len(kerb_spn_ips.get(svc, ()))
@@ -1477,7 +1765,13 @@ class ScenarioEntityGraph:
         low_sum = ev.summary.lower()
         if ev.session_id:
             self.syslog_by_session[(ev.host, ev.session_id)].append(ev.physical_id)
-        if prog in {"login", "sshd", "systemd-logind"} or "session opened" in low_sum or "new session" in low_sum or "accepted " in low_sum:
+        is_accepted_auth = (
+            ev.extra.get("auth_outcome") == "accepted"
+            or "session opened" in low_sum
+            or "new session" in low_sum
+            or "accepted " in low_sum
+        )
+        if is_accepted_auth:
             if ev.user:
                 self.syslog_auth_by_host_user[(ev.host, _short_user(ev.user))].append(ev.physical_id)
             if ev.src_ip and ip_class(ev.src_ip) in {"int", "ext"}:
@@ -1513,6 +1807,24 @@ class ScenarioEntityGraph:
                 node.flow_events.append(ev)
             else:
                 node.action_ids.append(ev.physical_id)
+                if ev.event_type == "eCAR:THREAD:REMOTE_CREATE" or (
+                    ev.event_type == "eCAR:PROCESS:OPEN"
+                    and (ev.physical_id in self.rule_hits_by_id or ev.physical_id in self.novelty_scores)
+                ):
+                    tgt_oid = str(ev.extra.get("target_process_uuid") or ev.object_id or "").strip()
+                    tgt_key = self.proc_by_ecar_oid.get((ev.host, tgt_oid)) if tgt_oid else None
+                    if tgt_key is None:
+                        tgt_pid = str(ev.extra.get("target_pid") or "").strip()
+                        if tgt_pid:
+                            tgt_key = self._match_proc_by_pid_time(
+                                ev.host,
+                                tgt_pid,
+                                ev.timestamp,
+                                is_create=False,
+                                image_hint=ev.target_path,
+                            )
+                    if tgt_key and tgt_key != pkey:
+                        self.proc_injection_edges.append((pkey, tgt_key, ev.event_type))
 
     def _match_proc_by_pid_time(
         self,
@@ -1661,6 +1973,24 @@ class ScenarioEntityGraph:
                 node.flow_events.append(ev)
             else:
                 node.action_ids.append(ev.physical_id)
+                if ev.action == "8" or (
+                    ev.action == "10"
+                    and (ev.physical_id in self.rule_hits_by_id or ev.physical_id in self.novelty_scores)
+                ):
+                    tguid = str(ev.extra.get("TargetProcessGuid") or ev.extra.get("TargetProcessGUID") or "").strip().lower()
+                    tgt_key = self.proc_by_sysmon_guid.get((ev.host, tguid)) if tguid else None
+                    if tgt_key is None:
+                        tpid = str(ev.extra.get("target_pid") or "").strip()
+                        if tpid:
+                            tgt_key = self._match_proc_by_pid_time(
+                                ev.host,
+                                tpid,
+                                ev.timestamp,
+                                is_create=False,
+                                image_hint=ev.target_path,
+                            )
+                    if tgt_key and tgt_key != pkey:
+                        self.proc_injection_edges.append((pkey, tgt_key, ev.event_type))
 
     def _attach_winsec_events(self, winsec_events: list[NormalizedEvent]) -> None:
         for ev in winsec_events:
@@ -1712,6 +2042,16 @@ class ScenarioEntityGraph:
                     node.term_ids.append(ev.physical_id)
                     if ev.timestamp is not None and node.term_ts is None:
                         node.term_ts = ev.timestamp
+            elif ev.event_type == "WinPS:4104" and ev.pid:
+                pkey = self._match_proc_by_pid_time(
+                    ev.host,
+                    ev.pid,
+                    ev.timestamp,
+                    is_create=False,
+                    image_hint="powershell.exe",
+                )
+                if pkey is not None:
+                    self.procs[pkey].action_ids.append(ev.physical_id)
 
     def _wire_process_tree(self) -> None:
         for pkey, node in self.procs.items():
@@ -1945,36 +2285,75 @@ class ScenarioEntityGraph:
             for i in range(1, len(children)):
                 dsu.union(f"P:{children[0]}", f"P:{children[i]}")
 
-        file_prod_by_oid: dict[tuple[str, str], str] = {}
-        file_prod_by_path: dict[tuple[str, str], str] = {}
-        file_prods_by_host: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-        for pkey in list(seed_proc_keys):
-            node = self.procs[pkey]
+        file_prod_by_oid: dict[tuple[str, str], list[tuple[float | None, str, str]]] = defaultdict(list)
+        file_prod_by_path: dict[tuple[str, str], list[tuple[float | None, str, str]]] = defaultdict(list)
+        file_prods_by_host: dict[str, list[tuple[str, str, float | None, str]]] = defaultdict(list)
+        container_file_drops: dict[tuple[str, str], list[tuple[float | None, str]]] = defaultdict(list)
+
+        for pkey, node in self.procs.items():
+            is_cont = _basename(node.image) in _CONTAINER_BASENAMES
+            is_seed_p = pkey in seed_proc_keys
+            if not is_seed_p and not is_cont:
+                continue
             for aid in node.action_ids:
                 ev = self.events[aid]
-                if ev.event_type in {"eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "Sysmon:11"}:
-                    npath = _norm_exact_path(ev.target_path)
-                    is_cache = bool(npath and any(npath.endswith(ext) for ext in _GENERIC_CACHE_EXTS))
-                    if is_cache:
-                        continue
-                    if ev.object_id and ev.source_type == "ecar":
-                        file_prod_by_oid[(node.host, ev.object_id)] = pkey
-                    if npath:
-                        file_prod_by_path[(node.host, npath)] = pkey
-                        fname = _basename(npath)
-                        if len(npath) >= 12 and len(fname) >= 4:
-                            file_prods_by_host[node.host].append((fname, npath, pkey))
+                if ev.event_type not in {"eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "Sysmon:11"}:
+                    continue
+                npath = _norm_exact_path(ev.target_path)
+                if not npath or any(npath.endswith(ext) for ext in _GENERIC_CACHE_EXTS):
+                    continue
+                if is_cont and npath.endswith(_CONTAINER_DROP_EXTS):
+                    container_file_drops[(node.host, npath)].append((ev.timestamp, aid))
+                if not is_seed_p or is_cont:
+                    continue
+                if ev.object_id and ev.source_type == "ecar":
+                    file_prod_by_oid[(node.host, ev.object_id)].append((ev.timestamp, pkey, aid))
+                file_prod_by_path[(node.host, npath)].append((ev.timestamp, pkey, aid))
+                fname = _basename(npath)
+                if len(npath) >= 12 and len(fname) >= 4:
+                    file_prods_by_host[node.host].append((fname, npath, ev.timestamp, pkey))
 
-        file_prods_by_host_tok: dict[str, dict[str, list[tuple[str, str, str]]]] = defaultdict(
+        def _match_unambiguous_writer(
+            entries: list[tuple[float | None, str, str]],
+            consume_ts: float | None,
+            consumer_pkey: str,
+        ) -> str | None:
+            valid = [
+                (wts, pk)
+                for wts, pk, _ in entries
+                if pk != consumer_pkey and (wts is None or consume_ts is None or wts <= consume_ts + 2.0)
+            ]
+            if not valid:
+                return None
+            distinct_pks = {pk for _, pk in valid}
+            if len(distinct_pks) == 1:
+                return next(iter(distinct_pks))
+            return None
+
+        def _latest_container_drop(
+            entries: list[tuple[float | None, str]],
+            consume_ts: float | None,
+        ) -> str | None:
+            valid = [
+                (wts if wts is not None else -1.0, aid)
+                for wts, aid in entries
+                if wts is None or consume_ts is None or wts <= consume_ts + 2.0
+            ]
+            if not valid:
+                return None
+            valid.sort(key=lambda item: (item[0], item[1]))
+            return valid[-1][1]
+
+        file_prods_by_host_tok: dict[str, dict[str, list[tuple[str, str, float | None, str]]]] = defaultdict(
             lambda: defaultdict(list)
         )
         for h, prods in file_prods_by_host.items():
             if len(prods) > 16:
                 tok_map = file_prods_by_host_tok[h]
-                for fname, fpath, prod_k in prods:
+                for fname, fpath, wts, prod_k in prods:
                     toks = _CMD_TOKEN_RE.findall(fname)
                     key_tok = toks[-1] if toks else fname
-                    tok_map[key_tok].append((fname, fpath, prod_k))
+                    tok_map[key_tok].append((fname, fpath, wts, prod_k))
 
         weak_read_procs: set[str] = set()
         file_bridged_seeds: list[str] = []
@@ -1983,34 +2362,61 @@ class ScenarioEntityGraph:
             matched_read: set[str] = set()
             img_p = _norm_exact_path(node.image)
             if img_p and (node.host, img_p) in file_prod_by_path:
-                matched_strong.add(file_prod_by_path[(node.host, img_p)])
+                prod_k = _match_unambiguous_writer(file_prod_by_path[(node.host, img_p)], node.create_ts, pkey)
+                if prod_k:
+                    matched_strong.add(prod_k)
             host_prods = file_prods_by_host.get(node.host)
             if host_prods and node.command_line:
                 cmd_low = node.command_line.replace("\\", "/").lower()
+                path_writers: dict[str, set[str]] = defaultdict(set)
                 if len(host_prods) <= 16:
-                    for fname, fpath, prod_k in host_prods:
-                        if prod_k != pkey and fname in cmd_low and fpath in cmd_low:
-                            matched_strong.add(prod_k)
+                    for fname, fpath, wts, prod_k in host_prods:
+                        if (
+                            prod_k != pkey
+                            and fname in cmd_low
+                            and fpath in cmd_low
+                            and (wts is None or node.create_ts is None or wts <= node.create_ts + 2.0)
+                        ):
+                            path_writers[fpath].add(prod_k)
                 else:
                     tok_map = file_prods_by_host_tok[node.host]
                     for tok in set(_CMD_TOKEN_RE.findall(cmd_low)):
-                        for fname, fpath, prod_k in tok_map.get(tok, ()):
-                            if prod_k != pkey and fname in cmd_low and fpath in cmd_low:
-                                matched_strong.add(prod_k)
+                        for fname, fpath, wts, prod_k in tok_map.get(tok, ()):
+                            if (
+                                prod_k != pkey
+                                and fname in cmd_low
+                                and fpath in cmd_low
+                                and (wts is None or node.create_ts is None or wts <= node.create_ts + 2.0)
+                            ):
+                                path_writers[fpath].add(prod_k)
+                for writers in path_writers.values():
+                    if len(writers) == 1:
+                        matched_strong.update(writers)
             for mev in node.module_events:
                 mp = _norm_exact_path(mev.target_path)
                 if mp and (node.host, mp) in file_prod_by_path:
-                    matched_strong.add(file_prod_by_path[(node.host, mp)])
+                    prod_k = _match_unambiguous_writer(
+                        file_prod_by_path[(node.host, mp)],
+                        mev.timestamp if mev.timestamp is not None else node.create_ts,
+                        pkey,
+                    )
+                    if prod_k:
+                        matched_strong.add(prod_k)
             for aid in node.action_ids:
                 ev = self.events[aid]
                 if ev.event_type == "eCAR:FILE:READ":
                     rp = _norm_exact_path(ev.target_path)
                     if rp and any(rp.endswith(ext) for ext in _GENERIC_CACHE_EXTS):
                         continue
+                    r_ts = ev.timestamp if ev.timestamp is not None else node.create_ts
                     if ev.object_id and (node.host, ev.object_id) in file_prod_by_oid:
-                        matched_read.add(file_prod_by_oid[(node.host, ev.object_id)])
+                        prod_k = _match_unambiguous_writer(file_prod_by_oid[(node.host, ev.object_id)], r_ts, pkey)
+                        if prod_k:
+                            matched_read.add(prod_k)
                     if rp and (node.host, rp) in file_prod_by_path:
-                        matched_read.add(file_prod_by_path[(node.host, rp)])
+                        prod_k = _match_unambiguous_writer(file_prod_by_path[(node.host, rp)], r_ts, pkey)
+                        if prod_k:
+                            matched_read.add(prod_k)
             matched_strong.discard(pkey)
             matched_read.discard(pkey)
             if matched_strong:
@@ -2041,6 +2447,27 @@ class ScenarioEntityGraph:
                         seed_proc_keys.add(pkey)
                         for prod_k in high_sig_prods:
                             dsu.union(f"P:{prod_k}", f"P:{pkey}")
+
+        for pkey in list(seed_proc_keys):
+            node = self.procs[pkey]
+            if not (node.has_novel_image or node.rule_hits or node.is_create_seed):
+                continue
+            if _basename(node.image) in _CONTAINER_BASENAMES:
+                continue
+            drop_targets: list[tuple[str, float | None]] = []
+            img_p = _norm_exact_path(node.image)
+            if img_p and (node.host, img_p) in container_file_drops:
+                drop_targets.append((img_p, node.create_ts))
+            for mev in node.module_events:
+                mp = _norm_exact_path(mev.target_path)
+                if mp and (node.host, mp) in container_file_drops:
+                    drop_targets.append((mp, mev.timestamp if mev.timestamp is not None else node.create_ts))
+            for path_cand, cts in drop_targets:
+                drop_aid = _latest_container_drop(container_file_drops[(node.host, path_cand)], cts)
+                if drop_aid and drop_aid not in node.aux_ids:
+                    node.aux_ids.append(drop_aid)
+                    node.rule_hits.extend(self.rule_hits_by_id.get(drop_aid, []))
+                    claimed_event_ids.add(drop_aid)
 
         if file_bridged_seeds:
             fb_queue = list(file_bridged_seeds)
@@ -2080,7 +2507,7 @@ class ScenarioEntityGraph:
                 continue
             tcontent = str(ev.extra.get("TaskContent", "")).replace("\\", "/").lower()
             linked_k: str | None = None
-            for fname, fpath, prod_k in file_prods_by_host.get(ev.host, ()):
+            for fname, fpath, _, prod_k in file_prods_by_host.get(ev.host, ()):
                 if fname in tcontent and fpath in tcontent:
                     linked_k = prod_k
                     break
@@ -2169,6 +2596,10 @@ class ScenarioEntityGraph:
 
         lateral_login_ids_by_proc: dict[str, list[str]] = defaultdict(list)
         known_endpoint_hosts = sorted((h for h in self.endpoint_hosts if len(h) >= 4), key=len, reverse=True)
+        host_word_patterns: list[tuple[str, re.Pattern[str]]] = [
+            (eh, re.compile(rf"(?<![a-z0-9_-]){re.escape(eh)}(?![a-z0-9_-])"))
+            for eh in known_endpoint_hosts
+        ]
         for pkey in list(seed_proc_keys):
             if pkey in weak_read_procs:
                 continue
@@ -2187,8 +2618,8 @@ class ScenarioEntityGraph:
                 target_host = self.resolve_ip_host(fev.dst_ip, fev.timestamp)
                 if not target_host:
                     cmd_low = node.command_line.lower()
-                    for eh in known_endpoint_hosts:
-                        if eh != node.host and eh in cmd_low:
+                    for eh, hpat in host_word_patterns:
+                        if eh != node.host and hpat.search(cmd_low):
                             target_host = eh
                             break
                 if not target_host and attempt_src_ips:
@@ -2210,8 +2641,8 @@ class ScenarioEntityGraph:
             if not lateral_attempts and has_lateral_rule and node.command_line:
                 cmd_low = node.command_line.lower()
                 ft = node.create_ts or 0.0
-                for eh in known_endpoint_hosts:
-                    if eh != node.host and eh in cmd_low:
+                for eh, hpat in host_word_patterns:
+                    if eh != node.host and hpat.search(cmd_low):
                         lateral_attempts.append((eh, ft, src_ips))
                         break
 
@@ -2252,6 +2683,13 @@ class ScenarioEntityGraph:
                         if tkey in seen_tkeys:
                             continue
                         tnode = self.procs[tkey]
+                        if (
+                            matched_logon_ids
+                            and tnode.logon_id
+                            and tnode.logon_id not in _SYSTEM_LOGON_IDS
+                            and tnode.logon_id not in matched_logon_ids
+                        ):
+                            continue
                         t_high = tnode.has_novel_image or any(h.score >= 0.85 for h in tnode.rule_hits)
                         win = 90.0 if t_high else 60.0
                         in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
@@ -2297,7 +2735,7 @@ class ScenarioEntityGraph:
                     ext_ip_flows[fev.dst_ip].append((fev.timestamp, pkey))
 
         def _is_rare_ext_ip(ip: str) -> bool:
-            return len(ext_ip_procs.get(ip, ())) <= 2 and self.ext_ip_total_hits.get(ip, 0) <= _RARE_EXT_IP_MAX_HITS
+            return len(ext_ip_procs.get(ip, ())) <= 2 and self.is_rare_ext_ip(ip)
 
         claimed_zeek_uids: set[str] = set()
         for pkey in seed_proc_keys:
@@ -2358,6 +2796,15 @@ class ScenarioEntityGraph:
                 continue
             snode = f"E:{pid}"
             dsu.find(snode)
+            if ev.event_type == "WinPS:4104":
+                sb_id = str(ev.extra.get("ScriptBlockId") or "").strip().lower()
+                if sb_id:
+                    for sib_pid in self.ps4104_by_block.get((ev.host, sb_id), ()):
+                        if sib_pid != pid and sib_pid not in proc_owned_ids:
+                            sib_node = f"E:{sib_pid}"
+                            dsu.find(sib_node)
+                            dsu.union(snode, sib_node)
+                            claimed_event_ids.add(sib_pid)
             if ev.event_type in {"WinSec:4769", "WinSec:4768", "WinSec:4648"} and ev.src_ip:
                 src_host = self.resolve_ip_host(ev.src_ip, ev.timestamp)
                 s_idx = seed_procs_ts_by_host.get(src_host) if src_host else None
@@ -2404,9 +2851,7 @@ class ScenarioEntityGraph:
         rare_ip_web_victims: dict[str, list[tuple[str, float]]] = defaultdict(list)
 
         def _register_ext_ip_tag(ip: str, ts: float | None, tag: str, has_high: bool) -> None:
-            if not ip or ip_class(ip) != "ext":
-                return
-            if self.ext_ip_total_hits.get(ip, 0) > _RARE_EXT_IP_MAX_HITS:
+            if not ip or not self.is_rare_ext_ip(ip):
                 return
             rare_ip_nodes[ip].append((ts if ts is not None else 0.0, tag))
             if has_high:
@@ -2526,26 +2971,63 @@ class ScenarioEntityGraph:
             _add(cid)
         for tid in node.term_ids:
             _add(tid)
+        ordinary_actions: list[tuple[float, str]] = []
+        seed_timestamps = [
+            self.events[sid].timestamp
+            for sid in node.seed_ids
+            if sid in self.events and self.events[sid].timestamp is not None
+        ]
+        if not seed_timestamps and node.create_ts is not None:
+            seed_timestamps = [node.create_ts]
         for aid in node.action_ids:
-            if is_container and aid not in self.novelty_scores and aid not in self.rule_hits_by_id:
+            if aid in self.novelty_scores or aid in self.rule_hits_by_id:
+                _add(aid)
                 continue
+            if is_container:
+                continue
+            aev = self.events.get(aid)
+            if aev is None:
+                continue
+            if aev.event_type in _HIGH_VALUE_ACTION_TYPES or aev.event_type.startswith("eCAR:REGISTRY:"):
+                _add(aid)
+                continue
+            if aev.event_type in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:READ", "eCAR:FILE:MODIFY", "eCAR:FILE:DELETE"}:
+                npath = _norm_exact_path(aev.target_path)
+                if npath and any(npath.endswith(ext) for ext in _GENERIC_CACHE_EXTS):
+                    continue
+            if aev.timestamp is not None and seed_timestamps:
+                dist = min(abs(aev.timestamp - sts) for sts in seed_timestamps)
+            else:
+                dist = 1e9
+            ordinary_actions.append((dist, aid))
+        ordinary_actions.sort(key=lambda item: (item[0], item[1]))
+        for _, aid in ordinary_actions[:12]:
             _add(aid)
         for xid in node.aux_ids:
             _add(xid)
 
+        startup_sys_mods: list[tuple[int, float, str]] = []
         for mev in node.module_events:
-            if mev.source_type == "sysmon":
+            if mev.physical_id in self.rule_hits_by_id:
                 _add(mev.physical_id)
                 continue
             tgt_norm = _norm_exact_path(mev.target_path)
-            is_sys32 = tgt_norm.startswith("c:/windows/system32/")
+            is_sys_lib = bool(tgt_norm and tgt_norm.startswith(_BENIGN_SYS_LIB_PREFIXES))
+            if not is_sys_lib:
+                _add(mev.physical_id)
+                continue
             near_create = (
                 node.create_ts is not None
                 and mev.timestamp is not None
                 and -1.0 <= (mev.timestamp - node.create_ts) <= 5.0
             )
-            if (not is_sys32) or (tgt_norm in node.sysmon7_targets) or near_create:
-                _add(mev.physical_id)
+            if near_create:
+                in_sysmon = 0 if (tgt_norm in node.sysmon7_targets or mev.source_type == "sysmon") else 1
+                delta = abs((mev.timestamp or 0.0) - (node.create_ts or 0.0))
+                startup_sys_mods.append((in_sysmon, delta, mev.physical_id))
+        startup_sys_mods.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _, _, mpid in startup_sys_mods[:4]:
+            _add(mpid)
 
         include_all_flows = (not is_container) and (
             node.is_create_seed or any(h.score >= 0.85 for h in node.rule_hits)
@@ -2592,7 +3074,8 @@ class ScenarioEntityGraph:
             if node.parent_key and node.parent_key not in pkey_set and node.parent_key in self.procs:
                 cur_key = node.parent_key
                 cur = self.procs[cur_key]
-                if _basename(cur.image) in _INTERACTIVE_SHELL_BASENAMES:
+                cur_base = _basename(cur.image)
+                if cur_base in _INTERACTIVE_SHELL_BASENAMES:
                     depth = 0
                     while cur_key and depth < 4:
                         cnode = self.procs[cur_key]
@@ -2613,6 +3096,16 @@ class ScenarioEntityGraph:
                             depth += 1
                         else:
                             break
+                elif cur_base in _REMOTE_EXEC_PARENTS and (
+                    (node.logon_id and node.logon_id not in _SYSTEM_LOGON_IDS)
+                    or (cur.logon_id and cur.logon_id not in _SYSTEM_LOGON_IDS)
+                    or bool(node.session_id or cur.session_id)
+                ):
+                    for cid in cur.create_ids:
+                        if cid not in seen_anc:
+                            seen_anc.add(cid)
+                            ancestor_ids.append(cid)
+                    self._add_login_for_node(cur, login_ids, seen_log)
             if not node.parent_key or node.parent_key not in pkey_set:
                 self._add_login_for_node(node, login_ids, seen_log)
 
@@ -2793,6 +3286,8 @@ class ScenarioEntityGraph:
             max_rule_score=max_rule,
         )
 
+        ext_ips, ext_domains, has_self_signed, has_bare_tls, search_text = self._build_cluster_member_index(evs)
+
         return EntityCluster(
             cluster_id=cluster_id,
             hosts=hosts,
@@ -2813,7 +3308,68 @@ class ScenarioEntityGraph:
             signature=sig,
             card_summary=card,
             modalities=modalities,
+            ext_ips=ext_ips,
+            ext_domains=ext_domains,
+            has_self_signed_ip_cert=has_self_signed,
+            has_bare_ip_tls=has_bare_tls,
+            search_text=search_text,
         )
+
+    def _build_cluster_member_index(
+        self,
+        evs: list[NormalizedEvent],
+    ) -> tuple[list[str], list[str], bool, bool, str]:
+        ext_ips: set[str] = set()
+        ext_domains: set[str] = set()
+        has_self_signed = False
+        has_bare_tls = False
+        vocab: list[str] = []
+        seen_vocab: set[str] = set()
+        vocab_chars = 0
+
+        def _add_vocab(piece: str) -> None:
+            nonlocal vocab_chars
+            if not piece or vocab_chars >= 12000:
+                return
+            low = piece.strip().lower()
+            if not low or low in seen_vocab:
+                return
+            seen_vocab.add(low)
+            vocab.append(low)
+            vocab_chars += len(low) + 1
+
+        for ev in evs:
+            for ip in (ev.src_ip, ev.dst_ip):
+                if ip and ip_class(ip) == "ext":
+                    ext_ips.add(ip)
+                    _add_vocab(ip)
+            if ev.domain:
+                dom = _norm_ext_domain(ev.domain)
+                if dom:
+                    ext_domains.add(dom)
+                _add_vocab(ev.domain)
+            if ev.source_type == "zeek_x509":
+                subj = str(ev.extra.get("certificate.subject") or "").strip()
+                iss = str(ev.extra.get("certificate.issuer") or "").strip()
+                if subj and iss and subj == iss and _IPV4_RE.search(subj):
+                    has_self_signed = True
+            elif ev.source_type == "zeek_ssl" and ip_class(ev.dst_ip) == "ext" and not ev.domain:
+                has_bare_tls = True
+            for field_val in (
+                ev.event_type,
+                ev.user,
+                ev.image_path,
+                ev.parent_image,
+                ev.target_path,
+                ev.url,
+                ev.command_line[:240] if ev.command_line else "",
+            ):
+                if field_val:
+                    _add_vocab(field_val)
+            if not ev.command_line and ev.summary:
+                _add_vocab(ev.summary[:180])
+
+        return sorted(ext_ips), sorted(ext_domains), has_self_signed, has_bare_tls, " ".join(vocab)
 
     def _proc_highlight_key(self, pkey: str) -> tuple[int, float, int, bool, float, str]:
         node = self.procs[pkey]
@@ -3032,6 +3588,13 @@ class ScenarioEntityGraph:
                         max_novelty=rep.max_novelty,
                         max_rule_score=rep.max_rule_score,
                     )
+                    (
+                        rep.ext_ips,
+                        rep.ext_domains,
+                        rep.has_self_signed_ip_cert,
+                        rep.has_bare_ip_tls,
+                        rep.search_text,
+                    ) = self._build_cluster_member_index(evs)
             if rep.repeat_count >= 4 and rep.max_rule_score < 0.80:
                 rep.score = round(rep.score * 0.45, 4)
             elif rep.repeat_count >= 2 and rep.max_rule_score < 0.80:
@@ -3063,32 +3626,59 @@ class ScenarioEntityGraph:
         clusters_by_host: dict[str, list[EntityCluster]] = defaultdict(list)
         clusters_by_ext_ip: dict[str, list[EntityCluster]] = defaultdict(list)
         clusters_by_ext_dom: dict[str, list[EntityCluster]] = defaultdict(list)
+        proc_to_cluster: dict[str, str] = {}
         for c in self.clusters[:400]:
             for h in c.hosts:
                 if not self.is_sensor_host(h):
                     clusters_by_host[h].append(c)
-            seen_ips: set[str] = set()
-            seen_doms: set[str] = set()
-            for pid in c.event_ids[:80]:
-                ev = self.events.get(pid)
-                if ev is None:
-                    continue
-                for ip in (ev.src_ip, ev.dst_ip):
-                    if (
-                        ip
-                        and ip not in seen_ips
-                        and ip_class(ip) == "ext"
-                        and self.ext_ip_total_hits.get(ip, 0) <= _RARE_EXT_IP_MAX_HITS
-                    ):
-                        seen_ips.add(ip)
-                        clusters_by_ext_ip[ip].append(c)
-                if ev.domain:
-                    dom = _norm_ext_domain(ev.domain)
-                    if dom and dom not in seen_doms and self.ext_dom_total_hits.get(dom, 0) <= _RARE_EXT_IP_MAX_HITS:
-                        seen_doms.add(dom)
-                        clusters_by_ext_dom[dom].append(c)
+            for pkey in c.process_keys:
+                proc_to_cluster[pkey] = c.cluster_id
+            if c.ext_ips or c.ext_domains or c.search_text:
+                cand_ips = c.ext_ips
+                cand_doms = c.ext_domains
+            else:
+                seen_i: set[str] = set()
+                seen_d: set[str] = set()
+                for pid in c.event_ids:
+                    ev = self.events.get(pid)
+                    if ev is None:
+                        continue
+                    for ip in (ev.src_ip, ev.dst_ip):
+                        if ip and ip_class(ip) == "ext":
+                            seen_i.add(ip)
+                    if ev.domain:
+                        dom = _norm_ext_domain(ev.domain)
+                        if dom:
+                            seen_d.add(dom)
+                cand_ips = sorted(seen_i)
+                cand_doms = sorted(seen_d)
+            for ip in cand_ips:
+                if self.is_rare_ext_ip(ip):
+                    clusters_by_ext_ip[ip].append(c)
+            for dom in cand_doms:
+                if self.is_rare_ext_domain(dom):
+                    clusters_by_ext_dom[dom].append(c)
 
         seen_edges: set[tuple[str, str, str]] = set()
+        for src_pk, tgt_pk, ev_type in self.proc_injection_edges:
+            src_cid = proc_to_cluster.get(src_pk)
+            tgt_cid = proc_to_cluster.get(tgt_pk)
+            if not src_cid or not tgt_cid or src_cid == tgt_cid:
+                continue
+            key = (src_cid, tgt_cid, f"inj:{ev_type}")
+            if key not in seen_edges:
+                seen_edges.add(key)
+                s_img = _basename(self.procs[src_pk].image) if src_pk in self.procs else "proc"
+                t_img = _basename(self.procs[tgt_pk].image) if tgt_pk in self.procs else "proc"
+                self.cross_cluster_links.append(
+                    {
+                        "src": src_cid,
+                        "dst": tgt_cid,
+                        "type": "process_injection",
+                        "indicator": f"{ev_type}:{s_img}->{t_img}",
+                    }
+                )
+
         for ip, group in clusters_by_ext_ip.items():
             if 2 <= len(group) <= 6:
                 for i in range(len(group)):
@@ -3169,32 +3759,42 @@ class ScenarioEntityGraph:
         self,
         cluster: EntityCluster,
     ) -> tuple[tuple[float, int, int, int, int, int, int, float], str]:
-        cert_anom = 0
-        bare_ip_tls = 0
-        min_ext_hits = 999999
-        for pid in cluster.event_ids[:80]:
-            ev = self.events.get(pid)
-            if ev is None:
-                continue
-            if ev.source_type == "zeek_x509":
-                subj = str(ev.extra.get("certificate.subject") or "").strip()
-                iss = str(ev.extra.get("certificate.issuer") or "").strip()
-                if subj and iss and subj == iss and _IPV4_RE.search(subj):
-                    cert_anom = 1
-            elif ev.source_type == "zeek_ssl" and ip_class(ev.dst_ip) == "ext" and not ev.domain:
-                bare_ip_tls = 1
-            for ip in (ev.dst_ip, ev.src_ip):
-                if ip and ip_class(ip) == "ext":
-                    cnt = self.ext_ip_total_hits.get(ip, 1)
-                    if cnt < min_ext_hits:
-                        min_ext_hits = cnt
-        rare_ext = 1 if min_ext_hits <= _RARE_EXT_IP_MAX_HITS else 0
+        if cluster.ext_ips or cluster.ext_domains or cluster.search_text or cluster.has_self_signed_ip_cert or cluster.has_bare_ip_tls:
+            cert_anom = 1 if cluster.has_self_signed_ip_cert else 0
+            bare_ip_tls = 1 if cluster.has_bare_ip_tls else 0
+            rare_ips = [ip for ip in cluster.ext_ips if self.is_rare_ext_ip(ip)]
+            min_ext_hits = min((self.ext_ip_total_hits.get(ip, 1) for ip in rare_ips), default=999999)
+            rare_ext = 1 if rare_ips or any(self.is_rare_ext_domain(d) for d in cluster.ext_domains) else 0
+        else:
+            cert_anom = 0
+            bare_ip_tls = 0
+            min_ext_hits = 999999
+            rare_ext = 0
+            for pid in cluster.event_ids:
+                ev = self.events.get(pid)
+                if ev is None:
+                    continue
+                if ev.source_type == "zeek_x509":
+                    subj = str(ev.extra.get("certificate.subject") or "").strip()
+                    iss = str(ev.extra.get("certificate.issuer") or "").strip()
+                    if subj and iss and subj == iss and _IPV4_RE.search(subj):
+                        cert_anom = 1
+                elif ev.source_type == "zeek_ssl" and ip_class(ev.dst_ip) == "ext" and not ev.domain:
+                    bare_ip_tls = 1
+                for ip in (ev.dst_ip, ev.src_ip):
+                    if ip and self.is_rare_ext_ip(ip):
+                        rare_ext = 1
+                        cnt = self.ext_ip_total_hits.get(ip, 1)
+                        if cnt < min_ext_hits:
+                            min_ext_hits = cnt
+                if ev.domain and self.is_rare_ext_domain(ev.domain):
+                    rare_ext = 1
         rank = (
             round(cluster.max_rule_score, 3),
             cert_anom,
             bare_ip_tls,
             rare_ext,
-            -min_ext_hits if rare_ext else 0,
+            -min_ext_hits if (rare_ext and min_ext_hits < 999999) else 0,
             1 if cluster.has_novel_image else 0,
             1 if len(cluster.hosts) >= 2 else 0,
             round(cluster.score, 4),
@@ -3207,7 +3807,7 @@ class ScenarioEntityGraph:
         elif bare_ip_tls:
             tags.append("bare_ip_tls")
         if rare_ext:
-            tags.append(f"rare_ext({min_ext_hits})")
+            tags.append(f"rare_ext({min_ext_hits})" if min_ext_hits < 999999 else "rare_ext")
         if cluster.has_novel_image:
             tags.append("NEW_BIN")
         if len(cluster.hosts) >= 2:
@@ -3229,23 +3829,38 @@ class ScenarioEntityGraph:
             scored = [(self._cluster_anomaly_info(m), m) for m in members]
             scored.sort(key=lambda item: (item[0][0], item[1].score), reverse=True)
             chosen_here: list[EntityCluster] = [scored[0][1], scored[1][1]]
-            for (rank_t, _), m in scored[2:4]:
-                if rank_t[0] >= 0.85 or (rank_t[5] == 1 and m.score >= 3.5):
+            chosen_ids = {m.cluster_id for m in chosen_here}
+            covered_hosts = {
+                h for m in chosen_here for h in m.hosts if h and not self.is_sensor_host(h)
+            }
+            for (rank_t, _), m in scored[2:]:
+                if len(chosen_here) >= 6:
+                    break
+                if m.cluster_id in chosen_ids:
+                    continue
+                m_hosts = {h for h in m.hosts if h and not self.is_sensor_host(h)}
+                adds_new_host = bool(m_hosts - covered_hosts)
+                is_strong = rank_t[0] >= 0.85 or (rank_t[5] == 1 and m.score >= 3.5)
+                if adds_new_host or (is_strong and len(chosen_here) < 4):
                     chosen_here.append(m)
+                    chosen_ids.add(m.cluster_id)
+                    covered_hosts.update(m_hosts)
             for m in chosen_here:
                 eligible_ids.add(m.cluster_id)
 
+            all_group_hosts = {h for m in members for h in m.hosts if h and not self.is_sensor_host(h)}
             anomalous_labels: list[str] = []
             for (rank_t, tag_str), m in scored[:4]:
                 if tag_str and (rank_t[0] >= 0.70 or rank_t[1] == 1 or rank_t[2] == 1 or rank_t[3] == 1 or rank_t[5] == 1):
                     anomalous_labels.append(f"{m.cluster_id}({tag_str})")
             rep = scored[0][1]
+            host_span_note = f" across {len(all_group_hosts)} hosts" if len(all_group_hosts) >= 2 else ""
             if anomalous_labels:
                 notes[rep.cluster_id] = (
-                    f" [pattern_group: {len(members)} similar clusters; anomalous: {', '.join(anomalous_labels[:3])}]"
+                    f" [pattern_group: {len(members)} similar clusters{host_span_note}; anomalous: {', '.join(anomalous_labels[:3])}]"
                 )
             else:
-                notes[rep.cluster_id] = f" [pattern_group: {len(members)} similar clusters]"
+                notes[rep.cluster_id] = f" [pattern_group: {len(members)} similar clusters{host_span_note}]"
 
         self._pattern_group_notes = notes
         return [c for c in self.clusters if c.cluster_id in eligible_ids]
@@ -3398,7 +4013,7 @@ class ScenarioEntityGraph:
             host_entries.append(f"{h}({','.join(ips[:2])})" if ips else h)
         src_parts = [f"{k}:{v}" for k, v in self.source_counts.most_common(12)]
         rare_ext = sorted(
-            ((ip, cnt) for ip, cnt in self.ext_ip_total_hits.items() if cnt <= _RARE_EXT_IP_MAX_HITS),
+            ((ip, cnt) for ip, cnt in self.ext_ip_total_hits.items() if self.is_rare_ext_ip(ip)),
             key=lambda item: (item[1], item[0]),
         )[:12]
         rule_counts: Counter[str] = Counter()

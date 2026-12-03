@@ -42,11 +42,21 @@ class TestTAAndAdjudicator(unittest.TestCase):
     def test_calibrate_llm_tactics_prunes_low_confidence_non_core_ta(self) -> None:
         events = {
             "pr-1": NormalizedEvent("pr-1", "f", 1, "ecar", timestamp=100.0, host="h1", pid="10", event_type="eCAR:PROCESS:CREATE"),
-            "pr-2": NormalizedEvent("pr-2", "f", 2, "sysmon", timestamp=101.0, host="h1", pid="10", event_type="Sysmon:7"),
+            "pr-2": NormalizedEvent(
+                "pr-2",
+                "f",
+                2,
+                "sysmon",
+                timestamp=101.0,
+                host="h1",
+                pid="10",
+                event_type="Sysmon:7",
+                target_path=r"C:\Users\Public\sideload.dll",
+            ),
         }
         raw_tactics = [
             {"ta": "TA0002", "confidence": 0.92, "evidence_aliases": ["E1"]},
-            {"ta": "TA0005", "confidence": 0.65, "evidence_aliases": ["E2"]},
+            {"ta": "TA0005", "confidence": 0.75, "evidence_aliases": ["E2"]},
             {"ta": "TA0001", "confidence": 0.55, "evidence_aliases": ["E1"]},
             {"ta": "TA0003", "confidence": 0.68, "evidence_aliases": ["E2"]},
         ]

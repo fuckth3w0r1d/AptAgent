@@ -186,3 +186,40 @@ v9 聚焦线上真实泛化：全角色提示词彻底移除场景名泄漏；�
 | 官方格式外部集 `data/external/adapted_b_sim/`（3 个 `ext-*` 场景） | 100 / 92.50 / 100 | **97.50** | **13 / 0 / 0** | **7/7** | 76.5 | 0.2451 |
 
 全部 4 套数据集共 16 个场景合计 **186/186 TP、0 FP、0 FN、67/67 步骤全覆盖**，全部 3 个纯良性场景均 100.00（0 FP）。全部评测摘要留存于 `.local-output/v9-final/`。
+
+## 7. v10 完整版（全链路稳定性重构 + 模态单调基线 + DeepSeek 高阶思考主轴与 GLM 异构辅助 + 对称 TA 门控）评测记录
+
+v10 针对实战 B 榜 21 场景大规模未知环境与历史波动根因实施四阶段系统性升级：
+
+1. **底座、并发与契约加固**：严格按 A 榜 3.00 元（准入 2.76）/ B 榜 20.00 元（准入 18.80 / 硬熔断 19.50）封顶并加入单场景实际花费跟踪；客户端实现信号量排队后重算超时、UTF-8 字节保守预估、按模型局部退避流式与 400/422 思考档位自动降级、宽安全阀空内容保护与空内容自动降档重发；修复 `WinPS:4104` 有界分片重组与仅头部打分、`<UserData>`（`WinSec:1102`）、多行 `4698`、裸名 `.bash_history`、无扩展名 syslog、紧凑 ISO rsyslog、eCAR 字符串/ISO 时间戳与 `MODULE` 路径回填缺陷；增加构图检查点、主线程落盘回读校验修复，并杜绝致命错误下写假 `done.txt`。
+2. **模态归一化基线与实体图精化**：跨场景基线按来源模态（`win_ep`/`linux`/`network`/`web`）维护在线分母，保证 `novelty_score` 在跨场景频率与场景内频次上严格单调非增并收紧 `is_novel_image` 门槛至 0.16；统一 `4769` SPN 过滤、LSASS 按位权限掩码、`pwsh`/无前缀 `-enc`、双层 URL 解码、Webshell 落盘、系统目录写可执行文件与外部 `4624` 规则；强化时间感知快 DHCP 解析、心跳免疫稀缺外联、时序文件桥与容器单条落盘、失败 SSH 排除、`Sysmon:8/10` 进程注入跨簇边、`wsmprovhost` 远程父进程登录回溯及系统库启动期裁剪。
+3. **取证工具、复核视野与物理准入**：新增第 7 个只读取证工具 `get_entity_baseline` 与 `expand_event_context` 反向文件溯源；全图扫描 `strong_signal_clusters` 并在 0 工具良性早退时由编排器直接内存注入候选簇原始事件；`render_evidence_bundle` 升级为 180 条两阶段配额分配（独立保障每簇与 `extra_pids`）；修复复核簇留存分母按 `attack_votes` 归一化并取消对 `zeek_*`/低分规则的 blanket 豁免；消除 `host_cohesion_filter` 重复调用与 `ta_must_keep` 反向污染，在 260 上限中优先保护核准 `extra_ids`。
+4. **高阶思考路由与对称 TA 门控**：主路由切换为 DeepSeek 高阶思考主导（初筛 3× `none` + 2× `glm-5.3-flash low`，调查 `medium` + `adjudicator high` 收口，争议场景追加 `glm-5.3` 独立盲审，复核 2× DeepSeek + 1× GLM，TA 3× DeepSeek + 2× GLM）；收窄 `HIGH_PRIOR_TACTICS` 仅保留含执行事件的 `TA0002` 并移除 `TA0005` 填充后门，建立支持“≥3/5 高置信聚焦同一具体非终止证据”的对称三档 TA 门控，修正 `TA0010` 大小写与 `TA0112` 安全服务过滤，并锁定高共识证据首位不被零票回退池挤占。
+
+### 7.1 单元测试与 21 场景匿名化去先验离线仿真
+
+- **静态检查与单元测试**：`make lint && make test` 零告警，**96/96** 项单元测试全部通过（含新增 `tests/test_v10.py` 全量覆盖 4 阶段机制）。
+- **21 场景匿名化去先验离线仿真（`leave_one_out`，零 LLM，300 万+ 原始事件）**：将 `train/`（3 景）、`holdout_fullbg/`（6 景）、`v4_blind_sim/`（4 景）与 `adapted_b_sim/`（8 景）全部匿名化为 `case_01`–`case_21` 批量运行，总耗时 **146.6s**（基线首扫 34.0s），`verified=True`，全部 21 份 `predict.json` 与 0 字节 `done.txt` 严格通过评分契约校验，全部 3 个匿名纯良性场景均 **100.00（0 FP）**。
+
+### 7.2 v10 三轮独立去先验联机稳定性评测（`leave_one_out`，关闭内置先验）
+
+以下评测均在完全关闭 A 榜内置先验（`profile=leave_one_out`）条件下执行 3 轮独立重复，评估真实泛化稳定性、最差轮下限与开销：
+
+| 去先验基准集 (`leave_one_out`) | R1 | R2 | R3（终版） | 3 轮均值 / 最差轮 | 平均费用 (元) | 平均耗时 (s) | 纯良性误报 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 完整背景留出集 `data/holdout_fullbg/`（6 景，176 万条） | 100.00 | 99.55 | 99.44 | **99.66 / 99.44** | 2.6839 | 320.0 | **0 / 3 轮** |
+| 盲测集 `data/external/v4_blind_sim/`（4 景） | 100.00 | 100.00 | 100.00 | **100.00 / 100.00** | 0.4722 | 91.5 | **0 / 3 轮** |
+| 官方格式外部集 `data/external/adapted_b_sim/`（3 景完整标注） | 97.50 | 96.39 | 96.39 | **96.76 / 96.39** | 0.3414 | 112.4 | **0 / 3 轮** |
+| A 榜严格留一法 `train/`（3 景） | 91.46 | 69.65（修复前） | **91.46** | 84.19（修复后 91.46） | 2.1151 | 287.8 | — |
+
+说明：R2 在 `train/` 上暴露出 `host_cohesion_filter` 将单进程三端镜像重复计入跨源互证以及 `loop1_benign_disputed` 带入过多低分初筛簇两处稳定性缺陷；修复后 R3 立即恢复全部 16 个去先验场景 **0 误报**、总均分 **97.51**（其中 `holdout-01`–`04` 与纯良性 `holdout-06` 连续 3 轮全满分 100.00，`v4_blind_sim` 连续 3 轮 4/4 全满分 100.00）。
+
+按完整企业背景留出集 `holdout_fullbg` 三轮实测均值（2.6839 元 / 320.0s / 6 场景）外推 B 榜 21 场景：预计总费用约 **9.39 元**（远低于 20 元预算上限）、总墙钟时间约 **18.7 分钟**（远低于 55 分钟安全时限）。全部评测摘要归档于 `.local-output/v10-final/v10_summary.json`。
+
+### 7.3 Docker 镜像导出与离线契约签收
+
+- **镜像构建与导出**：通过 `IMAGE_NAME=apt-agent TAG=v10 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 构建并导出至 `.local-output/submissions/apt-agent_v10.tar`（45 MB），同时保留历史基线 `apt-agent_v8.tar` 与 `apt-agent_v9.tar`。
+- **元数据与容器内容核查**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`；`/opt/contest` 仅包含 `configs/` 与 `submission_agent/`，未打入任何本地 `.env` 或调试凭据，`configs/default.json` 严格仅声明赛事官方模型名（`deepseek-v4.1-flash`、`glm-5.3-flash`、`glm-5.3`、`hy4-flash`、`hy4`）。
+- **断网只读冒烟测试（`--network none` + `/data:ro`）**：
+  - `train/`（3 场景）：耗时 **69.27s**，`verified=True`，输出目录仅含各场景 `predict.json` 与 0 字节 `done.txt`，官方评分器 `scoring/score_predictions_v2.py` 全量 `status=ok`，离线兜底均分 **91.46**（`apt28` 100.00 / `apt29-adfs` 89.38 / `uat4356` 85.00）。
+  - `data/external/v4_blind_sim/`（4 场景）：耗时 **2.45s**，`verified=True`，输出目录严格纯净，全量 `status=ok`，离线兜底均分 **71.16**（`blind-pure-benign-enterprise` 100.00、`blind-web-rce-lateral-dc` 100.00、`blind-delayed-task-multistage` 84.63；零规则纯 LOTL 场景 `blind-zero-p0-smtp-lotl` 离线保守为 0.00，联机 3 轮均为 100.00）。

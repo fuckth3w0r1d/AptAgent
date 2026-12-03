@@ -7,8 +7,27 @@ from submission_agent.parsers.common import (
     extract_host_alias,
     normalize_host,
     normalize_ip,
+    parse_iso_timestamp,
 )
 from submission_agent.schema import IndexedRef, NormalizedEvent
+
+
+def _parse_ecar_timestamp(ts_val: Any) -> float | None:
+    if isinstance(ts_val, bool) or ts_val is None:
+        return None
+    if isinstance(ts_val, (int, float)):
+        val = float(ts_val)
+        return val / 1000.0 if val > 1e11 else val
+    if isinstance(ts_val, str):
+        text = ts_val.strip()
+        if not text:
+            return None
+        try:
+            val = float(text)
+            return val / 1000.0 if val > 1e11 else val
+        except ValueError:
+            return parse_iso_timestamp(text)
+    return None
 
 
 def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
@@ -16,17 +35,19 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     if not isinstance(props, dict):
         props = {}
 
-    ts_ms = raw.get("timestamp_ms")
-    timestamp: float | None = None
-    if isinstance(ts_ms, (int, float)):
-        timestamp = float(ts_ms) / 1000.0 if ts_ms > 1e11 else float(ts_ms)
+    timestamp = _parse_ecar_timestamp(raw.get("timestamp_ms") or raw.get("timestamp"))
 
     obj = clean_str(raw.get("object"))
     action = clean_str(raw.get("action"))
     event_type = f"eCAR:{obj}:{action}" if (obj or action) else "eCAR"
 
     command_line = clean_str(props.get("command_line"))
-    image_path = clean_str(props.get("image_path") or props.get("module_path"))
+    if obj.upper() == "MODULE":
+        image_path = clean_str(props.get("image_path") or props.get("process_image_path"))
+    else:
+        image_path = clean_str(
+            props.get("image_path") or props.get("process_image_path") or props.get("module_path")
+        )
     parent_image = clean_str(props.get("parent_image_path"))
     target_path = clean_str(
         props.get("file_path")

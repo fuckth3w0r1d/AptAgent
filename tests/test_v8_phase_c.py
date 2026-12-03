@@ -579,9 +579,10 @@ class TestV8PhaseC(unittest.TestCase):
             )
             loaded = list(iter_normalized_events(idx_path, root / "data"))
             self.assertEqual(len(loaded), 2)
-            for ev in loaded:
-                self.assertEqual(ev.extra.get("ScriptBlockText"), "Invoke-Expression $payload")
-                self.assertEqual(ev.command_line, "Invoke-Expression $payload")
+            self.assertEqual(loaded[0].extra.get("ScriptBlockText"), "Invoke-Expression $payload")
+            self.assertEqual(loaded[0].command_line, "Invoke-Expression $payload")
+            self.assertTrue(loaded[0].extra.get("script_block_assembled"))
+            self.assertTrue(loaded[1].extra.get("script_block_continuation"))
 
     def test_c7_prompts_de_overfitted(self) -> None:
         joined = "\n".join(

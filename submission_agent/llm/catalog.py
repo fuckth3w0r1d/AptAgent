@@ -35,15 +35,15 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         name="deepseek-v4.1-flash",
         input_cny_per_million=2.0,
         output_cny_per_million=8.0,
-        safe_efforts=("none", "low", "high", "max"),
+        safe_efforts=("none", "low", "medium", "high", "max"),
         supports_none_off=True,
         default_effort="low",
     ),
-    "deepseek-flash": ModelSpec(
-        name="deepseek-flash",
-        input_cny_per_million=2.0,
-        output_cny_per_million=8.0,
-        safe_efforts=("none", "low", "high", "max"),
+    "deepseek-v4-pro": ModelSpec(
+        name="deepseek-v4-pro",
+        input_cny_per_million=6.0,
+        output_cny_per_million=18.0,
+        safe_efforts=("none", "low", "medium", "high", "max"),
         supports_none_off=True,
         default_effort="low",
     ),
@@ -75,13 +75,24 @@ _FALLBACK_SPEC = ModelSpec(
 )
 
 
+_LOCAL_COMPAT_ALIASES: dict[str, str] = {
+    "deepseek-flash": "deepseek-v4.1-flash",
+}
+
+
 def get_model_spec(model_name: str) -> ModelSpec:
     low = model_name.strip().lower()
     spec = MODEL_CATALOG.get(low)
     if spec is not None:
         return spec
     base = low.rsplit("/", 1)[-1]
-    return MODEL_CATALOG.get(base, _FALLBACK_SPEC)
+    spec = MODEL_CATALOG.get(base)
+    if spec is not None:
+        return spec
+    aliased = _LOCAL_COMPAT_ALIASES.get(base)
+    if aliased is not None:
+        return MODEL_CATALOG[aliased]
+    return _FALLBACK_SPEC
 
 
 def safe_reasoning_effort(model_name: str, desired: str) -> str:
@@ -128,6 +139,9 @@ def select_available_model(
         cand_base = cand.rsplit("/", 1)[-1]
         if cand_base in orig_by_base:
             return orig_by_base[cand_base]
+        for alias_name, canonical in _LOCAL_COMPAT_ALIASES.items():
+            if cand_base == canonical and alias_name in orig_by_base:
+                return orig_by_base[alias_name]
     best_low = min(
         orig_by_low,
         key=lambda m: (

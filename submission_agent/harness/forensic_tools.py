@@ -3,6 +3,7 @@ from __future__ import annotations
 import bisect
 import json
 import re
+import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -10,14 +11,31 @@ from typing import Any
 
 from submission_agent.graph.entity_graph import ScenarioEntityGraph
 from submission_agent.harness.evidence_basket import EvidenceBasket
-from submission_agent.novelty.templates import ip_class
+from submission_agent.novelty.baseline import source_family
+from submission_agent.novelty.templates import (
+    build_image_key,
+    build_template_key,
+    hash_template,
+    ip_class,
+)
 from submission_agent.schema import decode_ps_encoded_command
 
 _LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _CLUSTER_NUM_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
 _ALIAS_NUM_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
 _SHOWN_ALIAS_RE = re.compile(r"(?:\[E(\d+)\]|(?:^|\n)\s*E(\d+)\s*\|)")
-_SHOWN_CLUSTER_RE = re.compile(r"\bC0*(\d+)\b")
+_SHOWN_CLUSTER_RE = re.compile(
+    r"(?:\[C0*(\d+)\]|inspect_cluster\(C0*(\d+)\b|\[GRAPH_LINK\]\s*C0*(\d+)<->C0*(\d+)|clusters=[A-Z0-9,]*\bC0*(\d+)\b)"
+)
+_SYS_FILE_PREFIXES = (
+    "c:/windows/system32/",
+    "c:/windows/syswow64/",
+    "c:/windows/winsxs/",
+    "/usr/lib/",
+    "/lib/",
+    "/usr/bin/",
+    "/bin/",
+)
 _HIGH_VALUE_TIMELINE_TYPES = frozenset(
     {
         "eCAR:PROCESS:CREATE",
@@ -282,16 +300,16 @@ class ForensicToolbox:
                 continue
             if m_q and not any(m_q in cm.lower() for cm in c.modalities):
                 continue
-            if (
-                k_q
-                and k_q not in c.card_summary.lower()
-                and not any(
+            if k_q and k_q not in c.card_summary.lower():
+                if c.search_text:
+                    if k_q not in c.search_text:
+                        continue
+                elif not any(
                     k_q in self.graph.events[pid].searchable_text()
-                    for pid in c.event_ids[:80]
+                    for pid in c.event_ids
                     if pid in self.graph.events
-                )
-            ):
-                continue
+                ):
+                    continue
             matched.append(c)
 
         shown = matched[:lim]
@@ -547,6 +565,38 @@ class ForensicToolbox:
             for zpid in self.graph._expand_zeek_uid(ev.uid):
                 _add(zpid)
 
+        file_writer_notes: list[str] = []
+        if ev.host:
+            cand_paths: list[str] = []
+            for raw_p in (ev.image_path, ev.target_path):
+                np = (raw_p or "").strip().replace("\\", "/").lower()
+                if np and not np.startswith(_SYS_FILE_PREFIXES) and np not in cand_paths:
+                    cand_paths.append(np)
+            for np in cand_paths:
+                writers = self.graph.file_write_events_by_path.get((ev.host, np))
+                if not writers:
+                    continue
+                prior_writes = [
+                    (wts if wts is not None else 0.0, wpid)
+                    for wts, wpid in writers
+                    if wpid != pid and (wts is None or ev.timestamp is None or wts <= ev.timestamp + 2.0)
+                ]
+                if not prior_writes:
+                    continue
+                prior_writes.sort(key=lambda item: (-item[0], item[1]))
+                for _, wpid in prior_writes[:4]:
+                    _add(wpid)
+                    wpk = self.pid_to_proc_key.get(wpid)
+                    if wpk and wpk in self.graph.procs:
+                        wnode = self.graph.procs[wpk]
+                        for cid_w in wnode.create_ids[:1]:
+                            _add(cid_w)
+                        w_img = (wnode.image or "").replace("\\", "/").rsplit("/", 1)[-1]
+                        if w_img and w_img not in file_writer_notes:
+                            file_writer_notes.append(w_img)
+        if file_writer_notes:
+            proc_notes.append(f"file_writers={','.join(file_writer_notes[:4])}")
+
         cids = self.pid_to_clusters.get(pid, [])
         related_cids = list(cids)
         for rpid in related_pids:
@@ -567,6 +617,165 @@ class ForensicToolbox:
         new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
         new_ev = len(self.basket.alias_to_pid) - before_ev
         return "\n".join(lines), new_c, new_ev
+
+    def get_entity_baseline(
+        self,
+        *,
+        image_path: str = "",
+        target_path: str = "",
+        dst_ip: str = "",
+        domain: str = "",
+        host: str = "",
+    ) -> tuple[str, int, int]:
+        img_q = (image_path or "").strip().replace("\\", "/").lower()
+        tgt_q = (target_path or "").strip().replace("\\", "/").lower()
+        ip_q = (dst_ip or "").strip().lower()
+        dom_q = (domain or "").strip().lower().rstrip(".")
+        h_q = (host or "").strip().lower().split(".", 1)[0]
+        if not (img_q or tgt_q or ip_q or dom_q):
+            return (
+                "get_entity_baseline error: provide at least one of image_path, target_path, dst_ip, or domain.",
+                0,
+                0,
+            )
+
+        host_counts: Counter[str] = Counter()
+        proc_counts: Counter[str] = Counter()
+        src_counts: Counter[str] = Counter()
+        rule_counts: Counter[str] = Counter()
+        users: set[str] = set()
+        timestamps: list[float] = []
+        related_cids: list[str] = []
+        seen_cids: set[str] = set()
+        img_hashes: Counter[str] = Counter()
+        tpl_hashes: Counter[str] = Counter()
+        families: set[str] = set()
+        matched_count = 0
+
+        for pid, ev in self.graph.events.items():
+            if h_q and h_q not in (ev.host or "").lower():
+                continue
+            ev_img = (ev.image_path or "").replace("\\", "/").lower()
+            ev_tgt = (ev.target_path or "").replace("\\", "/").lower()
+            ev_dom = (ev.domain or "").strip().lower().rstrip(".")
+            if img_q and img_q not in ev_img:
+                continue
+            if tgt_q and tgt_q not in ev_tgt:
+                continue
+            if ip_q and ip_q != (ev.dst_ip or "").strip().lower() and ip_q != (ev.src_ip or "").strip().lower():
+                continue
+            if dom_q and dom_q not in ev_dom:
+                continue
+            matched_count += 1
+            if ev.host:
+                host_counts[ev.host] += 1
+            if ev_img:
+                proc_counts[ev_img.rsplit("/", 1)[-1]] += 1
+            if ev.source_type:
+                src_counts[ev.source_type] += 1
+                families.add(source_family(ev.source_type))
+            if ev.user:
+                users.add(ev.user.lower())
+            if ev.timestamp is not None:
+                timestamps.append(ev.timestamp)
+            for h in self.graph.rule_hits_by_id.get(pid, ()):
+                rule_counts[h.rule_id] += 1
+            for cid in self.pid_to_clusters.get(pid, ()):
+                if cid not in seen_cids:
+                    seen_cids.add(cid)
+                    related_cids.append(cid)
+            if self.graph.baseline is not None and matched_count <= 200:
+                if img_q:
+                    ik = build_image_key(ev, host_pattern=self.graph.host_pattern)
+                    if ik:
+                        img_hashes[hash_template(ik)] += 1
+                tk = build_template_key(ev, host_pattern=self.graph.host_pattern)
+                if tk:
+                    tpl_hashes[hash_template(tk)] += 1
+
+        q_desc = ", ".join(
+            f"{k}={v!r}"
+            for k, v in (
+                ("image_path", image_path),
+                ("target_path", target_path),
+                ("dst_ip", dst_ip),
+                ("domain", domain),
+                ("host", host),
+            )
+            if v
+        )
+        lines = [f"get_entity_baseline({q_desc}) | retained_matches={matched_count}"]
+        if host_counts:
+            lines.append("  hosts: " + ", ".join(f"{h}:{n}" for h, n in host_counts.most_common(6)))
+        if proc_counts:
+            lines.append("  processes: " + ", ".join(f"{p}:{n}" for p, n in proc_counts.most_common(6)))
+        lines.append(
+            f"  distinct_users={len(users)} | sources={','.join(f'{s}:{n}' for s, n in src_counts.most_common(5)) or '-'}"
+        )
+        if timestamps:
+            timestamps.sort()
+            t0 = datetime.fromtimestamp(timestamps[0], tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            t1 = datetime.fromtimestamp(timestamps[-1], tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            span_s = max(0.0, timestamps[-1] - timestamps[0])
+            cadence_str = "single_event"
+            if len(timestamps) >= 2:
+                gaps = [timestamps[i + 1] - timestamps[i] for i in range(len(timestamps) - 1)]
+                med_gap = statistics.median(gaps)
+                if len(timestamps) >= 4 and med_gap >= 30.0:
+                    near_med = sum(1 for g in gaps if 0.5 * med_gap <= g <= 1.5 * med_gap)
+                    cadence = "periodic/scheduled-like" if (near_med / len(gaps)) >= 0.6 else "irregular/ad-hoc"
+                elif span_s <= 120.0:
+                    cadence = "short_burst"
+                else:
+                    cadence = "ad-hoc"
+                cadence_str = f"median_gap={med_gap:.1f}s ({cadence})"
+            lines.append(f"  time_span: {t0} .. {t1} ({span_s:.0f}s) | {cadence_str}")
+
+        if ip_q:
+            raw_hits = self.graph.ext_ip_total_hits.get(ip_q, 0)
+            ep_hosts = len(self.graph.ext_ip_hosts.get(ip_q, ()))
+            ep_procs = len(self.graph.ext_ip_procs.get(ip_q, ()))
+            rare_flag = self.graph.is_rare_ext_ip(ip_q)
+            lines.append(
+                f"  external_ip_stats: raw_hits={raw_hits}, endpoint_hosts={ep_hosts}, endpoint_procs={ep_procs}, rare_external={rare_flag}"
+            )
+        if dom_q:
+            raw_dom_hits = self.graph.ext_dom_total_hits.get(dom_q, 0)
+            ep_d_hosts = len(self.graph.ext_dom_hosts.get(dom_q, ()))
+            ep_d_procs = len(self.graph.ext_dom_procs.get(dom_q, ()))
+            rare_dom_flag = bool(self.graph.is_rare_ext_domain(dom_q))
+            lines.append(
+                f"  domain_stats: raw_hits={raw_dom_hits}, endpoint_hosts={ep_d_hosts}, endpoint_procs={ep_d_procs}, rare_external={rare_dom_flag}"
+            )
+
+        baseline = self.graph.baseline
+        if baseline is not None:
+            sc_name = self.graph.scenario_name
+            b_parts = [f"online_scenarios={baseline.num_online_scenarios}"]
+            if img_hashes:
+                top_ih = img_hashes.most_common(1)[0][0]
+                b_parts.append(
+                    f"image_online_df={baseline.online_image_df.get(top_ih, 0)}/{baseline.num_online_scenarios}"
+                )
+                b_parts.append(f"image_prior_df={baseline.prior_image_df.get(top_ih, 0)}")
+                fam_hint = next(iter(families), "")
+                b_parts.append(
+                    f"is_novel_image={baseline.is_novel_image(sc_name, top_ih, source_family=fam_hint)}"
+                )
+            elif tpl_hashes:
+                top_th = tpl_hashes.most_common(1)[0][0]
+                a_df, b_other = baseline.other_scenario_df(sc_name, top_th)
+                b_parts.append(f"top_template_other_online_df={b_other}/{max(0, baseline.num_online_scenarios - 1)}")
+                b_parts.append(f"top_template_prior_df={a_df}")
+            lines.append("  cross_scenario_baseline: " + ", ".join(b_parts))
+
+        if rule_counts:
+            lines.append("  rule_hits: " + ", ".join(f"{r}:{n}" for r, n in rule_counts.most_common(6)))
+        if related_cids:
+            lines.append("  related_clusters: " + ", ".join(related_cids[:8]))
+
+        new_c = self.basket.register_visible_clusters(related_cids[:6], is_initial=False)
+        return "\n".join(lines), new_c, 0
 
     def _canonical_cache_key(self, tool_name: str, raw_args: dict[str, Any]) -> str:
         norm_args: dict[str, Any] = {}
@@ -657,7 +866,13 @@ class ForensicToolbox:
                     for a in shown_aliases
                     if a in self.basket.alias_to_pid
                 }
-                shown_cids = {f"C{int(m):03d}" for m in _SHOWN_CLUSTER_RE.findall(shown_prefix)}
+                shown_cids: set[str] = set()
+                for groups in _SHOWN_CLUSTER_RE.findall(shown_prefix):
+                    for g in groups:
+                        if g:
+                            cand_cid = f"C{int(g):03d}"
+                            if cand_cid in self.graph.cluster_by_id:
+                                shown_cids.add(cand_cid)
                 for pid in list(self.basket.pid_to_alias.keys()):
                     if pid not in prev_pids and pid not in shown_pids:
                         alias = self.basket.pid_to_alias.pop(pid, None)
@@ -673,7 +888,14 @@ class ForensicToolbox:
                         if cid not in prev_vis_c:
                             self.basket.visible_cluster_ids.discard(cid)
                 for cid in list(self.basket.inspected_cluster_ids - prev_insp_c):
-                    self.basket.inspected_cluster_ids.discard(cid)
+                    c_obj = self.graph.get_cluster(cid)
+                    if c_obj is None:
+                        self.basket.inspected_cluster_ids.discard(cid)
+                        continue
+                    shown_cnt = len(shown_pids & set(c_obj.event_ids))
+                    min_needed = min(6, len(c_obj.event_ids))
+                    if c_obj.event_ids and shown_cnt < min_needed:
+                        self.basket.inspected_cluster_ids.discard(cid)
                 out_text = shown_prefix + "\n  ... [truncated at batch char limit]"
             else:
                 cache[cache_key] = out_text
@@ -728,9 +950,17 @@ class ForensicToolbox:
                 alias=str(args.get("alias") or args.get("event_alias") or ""),
                 limit=int(args.get("limit", 30) or 30),
             )
+        if tool_name == "get_entity_baseline":
+            return self.get_entity_baseline(
+                image_path=str(args.get("image_path") or ""),
+                target_path=str(args.get("target_path") or ""),
+                dst_ip=str(args.get("dst_ip") or ""),
+                domain=str(args.get("domain") or ""),
+                host=str(args.get("host") or ""),
+            )
         return (
             f"Unknown tool {tool_name!r}. Available tools: inspect_cluster, list_clusters, "
-            "search_indicator, search_host_timeline, trace_lateral_links, expand_event_context.",
+            "search_indicator, search_host_timeline, trace_lateral_links, expand_event_context, get_entity_baseline.",
             0,
             0,
         )

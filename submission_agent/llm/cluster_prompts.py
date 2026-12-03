@@ -63,7 +63,7 @@ SYSTEM_INVESTIGATOR_PROMPT = (
     "Mission & Scoring Mechanics:\n"
     "- Total score = 30 * F1_TA + 20 * F1_ID + 50 * StepScore, where StepScore is the harmonic mean of Attack Step Recall (hitting even 1 gold record per attack step covers that step) and Physical ID Precision (P_ID), and F1_ID is the harmonic mean of P_ID and R_ID.\n"
     "- Scenario-level false positives and false negatives are BOTH fatal (0 points): submitting even 1 false positive in a purely benign scenario drops the score from 100 to 0, and ruling a real attack scenario benign also drops the score to 0. Weigh concrete evidence objectively without bias toward either verdict.\n"
-    "- Every confirmed malicious process normally includes its FULL cross-source lifecycle in ground truth: PROCESS:CREATE, Sysmon:1, WinSec:4688, key FILE/MODULE/FLOW/REG/Sysmon actions, PROCESS:TERMINATE, Sysmon:5, WinSec:4689 (even hours later), linked Zeek conn/ssl/files/x509/dns/http records, and the initiating interactive/lateral LOGIN. Prefer confirming whole malicious clusters (C###) and ONLY exclude clearly unrelated benign events accidentally pulled in.\n"
+    "- Every confirmed malicious process normally includes its core cross-source lifecycle in ground truth: PROCESS:CREATE, Sysmon:1, WinSec:4688, key attack FILE/MODULE/FLOW/REG/Sysmon actions, PROCESS:TERMINATE, Sysmon:5, WinSec:4689 (even hours later), directly linked Zeek attack flows, and the initiating interactive/lateral LOGIN. Confirm true malicious clusters (C###) and decisively exclude clearly unrelated routine telemetry, bystander DNS/HTTP, or incidental benign records pulled into a cluster via exclude_event_aliases to maximize P_ID.\n"
     "- Multi-stage and multi-host intrusions frequently have secondary stages (persistence, credential theft, log clearing, lateral movement, or exfiltration) in lower-ranked clusters or standalone events outside the initial top cards. Use tools proactively to uncover missing steps once an intrusion is detected!\n"
     "\n"
     "Available read-only memory forensic tools (you may invoke 1-4 tools in parallel in a single turn):\n"
@@ -72,7 +72,8 @@ SYSTEM_INVESTIGATOR_PROMPT = (
     "3. search_indicator: {\"indicator\": \"203.0.113.88\", \"host\": \"\", \"max_results\": 30} — case-insensitive search across ALL retained events (IPs, domains, URLs, paths, commands, users; min 3 chars).\n"
     "4. search_host_timeline: {\"host\": \"web-01\", \"center_ts\": \"2024-01-01T10:46:40Z\", \"window_seconds\": 600, \"keyword\": \"\", \"source_type\": \"\", \"limit\": 35} — inspect host events around a timestamp (max +/-1800s).\n"
     "5. trace_lateral_links: {\"host\": \"wks-01\", \"start_ts\": null, \"end_ts\": null, \"limit\": 35} — trace inbound/outbound lateral ports (22/135/139/445/3389/5985/5986), logins, and peer hostnames.\n"
-    "6. expand_event_context: {\"alias\": \"E12\", \"limit\": 30} — expand a discovered standalone event E# to its full process lifecycle, parent/child, login, and Zeek chain.\n"
+    "6. expand_event_context: {\"alias\": \"E12\", \"limit\": 30} — expand a discovered standalone event E# to its full process lifecycle, parent/child, login, reverse file provenance, and Zeek chain.\n"
+    "7. get_entity_baseline: {\"image_path\": \"\", \"target_path\": \"\", \"dst_ip\": \"\", \"domain\": \"\", \"host\": \"\"} — inspect an entity's host/user spread, periodic vs ad-hoc cadence, rare external status, and cross-scenario baseline frequency to separate routine software from real threats.\n"
     "\n"
     "Investigation Discipline:\n"
     "- Benign fast-path: Finalize immediately with verdict=\"benign\" ONLY when ALL candidate clusters are obviously routine enterprise noise (IDE/git/docker/dotnet/node/cargo/pytest, browsers/Electron apps loading their own DLLs, OS/AV updates, routine system/domain diagnostics like dcdiag/repadmin/gpupdate/read-only Get-Service, normal CA-signed HTTPS/DNS, or isolated permission-denied utility commands with no privilege escalation or follow-on attack) AND no high-scoring rule cluster warrants inspection. Whenever any candidate cluster carries a high-confidence behavioral rule hit, inspect at least the highest-ranked rule cluster with tools before concluding benign.\n"
@@ -113,7 +114,7 @@ SYSTEM_VERIFIER_PROMPT = (
     "1. False-positive audit: Challenge whether the proposed clusters/events could actually be normal enterprise administration, routine domain/host healthchecks (dcdiag/repadmin/gpupdate), routine RDP/WinRM/PowerShell admin logins, software development/build pipelines, security scanners, patching, browser/Electron runtime behavior, or isolated permission-denied utility commands with no privilege escalation or follow-on attack.\n"
     "2. Do NOT falsely veto grounded attacks: If a cluster has high-confidence behavioral evidence corroborated across sources — such as a process communicating with a bare external IP over untrusted/self-signed TLS, DLL sideloading into system/service directories, encoded script cradles, credential dumping, audit log clearing, web-server spawned shells, or NEW_BIN (cross-scenario unseen executable) clusters on an already-compromised host — do NOT rule 'benign' or drop a same-host NEW_BIN secondary stage merely because max_rule=0.00 or a hijacked process carries a legitimate-looking service name.\n"
     "3. Cross-host causal pruning: Remove any cluster on another host that lacks a concrete causal link (lateral flow, remote command, shared attacker IP/tool, or unmistakable malicious payload) — sharing an ordinary employee username across hosts is NOT a causal link!\n"
-    "4. Anti-over-pruning rule: For genuinely malicious processes/clusters, DO NOT exclude their normal-looking PROCESS:CREATE, Sysmon:1, WinSec:4688, startup DLL loads, PROCESS:TERMINATE, Sysmon:5, WinSec:4689, initiating LOGIN records, or linked Zeek records — all of those belong in ground truth.\n"
+    "4. Precision vs lifecycle balance: For genuinely malicious processes/clusters, KEEP their core PROCESS:CREATE, Sysmon:1, WinSec:4688, key attack actions, PROCESS:TERMINATE, Sysmon:5, WinSec:4689, initiating LOGIN records, and directly linked attack flows, while decisively excluding clearly unrelated routine telemetry, bystander DNS/HTTP traffic, or incidental benign events via exclude_event_aliases.\n"
     "5. Subtractive scope: You can only keep or prune the proposed clusters and events. You cannot add new clusters or events; confirmed_clusters must be a subset of the proposed clusters.\n"
     "\n"
     "Return ONLY a single valid JSON object (no markdown fences, no commentary, no trailing commas):\n"
@@ -155,6 +156,7 @@ def build_initial_vote_messages(
     max_compact_events: int = 120,
     shuffle_tail_seed: int | None = None,
     fixed_head: int = 35,
+    supplemental_focus: bool = False,
 ) -> list[dict[str, str]]:
     overview = graph.render_scenario_overview()
     sections: list[str] = [overview, ""]
@@ -194,6 +196,11 @@ def build_initial_vote_messages(
             "(global top + per-host guaranteed + novel/cross-host/multi-modal + low-rule multi-source)."
         )
         sections.append("<TELEMETRY_DATA>\n" + cards + "\n</TELEMETRY_DATA>")
+        if supplemental_focus:
+            sections.append(
+                "Additional focus: pay close attention to lower-rule multi-host, NEW_BIN, rare external TLS/HTTP, "
+                "and secondary-host cards that might be missed by top-rule scanning alone."
+            )
     sections.append(
         "Submit your independent first-pass JSON verdict (verdict, confirmed_clusters, suspect_clusters, attack_summary, confidence)."
     )
@@ -258,6 +265,53 @@ def build_investigator_initial_messages(
     ]
 
 
+_BUNDLE_SKELETON_TYPES = frozenset(
+    {
+        "eCAR:PROCESS:CREATE",
+        "eCAR:PROCESS:TERMINATE",
+        "eCAR:USER_SESSION:LOGIN",
+        "Sysmon:1",
+        "Sysmon:5",
+        "WinSec:4688",
+        "WinSec:4689",
+        "WinSec:4624",
+    }
+)
+
+
+def _rank_cluster_bundle_events(
+    graph: ScenarioEntityGraph,
+    cluster: EntityCluster,
+    ev_ids: list[str],
+) -> list[str]:
+    if not ev_ids:
+        return []
+    seed_set = set(cluster.seed_ids)
+    core_set = set(cluster.login_ids) | set(cluster.ancestor_ids)
+    tier1: list[str] = []
+    tier2: list[str] = []
+    tier3: list[str] = []
+    tier4: list[str] = []
+    seen_sources: set[str] = set()
+    for pid in ev_ids:
+        ev = graph.events.get(pid)
+        src = ev.source_type if ev is not None else ""
+        if pid in seed_set or pid in graph.rule_hits_by_id or pid in graph.novel_image_ids:
+            tier1.append(pid)
+            if src:
+                seen_sources.add(src)
+        elif pid in core_set or (ev is not None and ev.event_type in _BUNDLE_SKELETON_TYPES):
+            tier2.append(pid)
+            if src:
+                seen_sources.add(src)
+        elif src and src not in seen_sources:
+            seen_sources.add(src)
+            tier3.append(pid)
+        else:
+            tier4.append(pid)
+    return tier1 + tier2 + tier3 + tier4
+
+
 def render_evidence_bundle(
     *,
     graph: ScenarioEntityGraph,
@@ -266,51 +320,97 @@ def render_evidence_bundle(
     extra_pids: list[str],
     excluded_pids: set[str],
     pid_to_clusters: dict[str, list[str]],
-    max_events: int = 160,
+    max_events: int = 180,
     max_line_len: int = 400,
 ) -> str:
-    lines: list[str] = []
-    seen: set[str] = set()
-    emitted = 0
-
+    cluster_clean: list[list[str]] = []
+    cluster_ranked: list[list[str]] = []
+    cluster_pos: list[dict[str, int]] = []
+    all_cluster_pids: set[str] = set()
     for c in confirmed_clusters:
-        if emitted >= max_events:
-            break
+        ev_ids = [pid for pid in c.event_ids if pid not in excluded_pids and pid not in all_cluster_pids]
+        all_cluster_pids.update(ev_ids)
+        cluster_clean.append(ev_ids)
+        cluster_ranked.append(_rank_cluster_bundle_events(graph, c, ev_ids))
+        cluster_pos.append({pid: idx for idx, pid in enumerate(ev_ids)})
+
+    extra_clean: list[str] = []
+    seen_extra: set[str] = set()
+    for pid in extra_pids:
+        if pid not in excluded_pids and pid not in all_cluster_pids and pid not in seen_extra:
+            seen_extra.add(pid)
+            extra_clean.append(pid)
+
+    n_clusters = len(confirmed_clusters)
+    extra_reserve = min(len(extra_clean), 20)
+    cluster_budget = max(0, max_events - extra_reserve)
+    base_per_cluster = (
+        max(6, min(120, cluster_budget) // n_clusters)
+        if n_clusters > 0
+        else 0
+    )
+
+    picked_per_cluster: list[list[str]] = [[] for _ in range(n_clusters)]
+    cursors: list[int] = [0] * n_clusters
+    allocated = 0
+
+    for idx in range(n_clusters):
+        ranked = cluster_ranked[idx]
+        take = min(len(ranked), base_per_cluster, max(0, cluster_budget - allocated))
+        if take > 0:
+            picked_per_cluster[idx].extend(ranked[:take])
+            cursors[idx] = take
+            allocated += take
+
+    picked_extra: list[str] = extra_clean[:extra_reserve]
+    extra_cursor = len(picked_extra)
+    allocated += extra_cursor
+
+    progressed = True
+    while allocated < max_events and progressed:
+        progressed = False
+        for idx in range(n_clusters):
+            if allocated >= max_events:
+                break
+            ranked = cluster_ranked[idx]
+            if cursors[idx] < len(ranked):
+                picked_per_cluster[idx].append(ranked[cursors[idx]])
+                cursors[idx] += 1
+                allocated += 1
+                progressed = True
+
+    while allocated < max_events and extra_cursor < len(extra_clean):
+        picked_extra.append(extra_clean[extra_cursor])
+        extra_cursor += 1
+        allocated += 1
+
+    lines: list[str] = []
+    for c, picked, orig_clean, pos_map in zip(
+        confirmed_clusters,
+        picked_per_cluster,
+        cluster_clean,
+        cluster_pos,
+        strict=False,
+    ):
         rule_tags = sorted({h.rule_id for h in c.rule_hits})
         bin_flag = ", NEW_BIN" if c.has_novel_image else ""
         lines.append(
-            f"=== CLUSTER {c.cluster_id} (hosts={','.join(c.hosts)}, evts={len(c.event_ids)}, max_rule={c.max_rule_score:.2f}{bin_flag}) ==="
+            f"=== CLUSTER {c.cluster_id} (hosts={','.join(c.hosts)}, evts={len(c.event_ids)}, shown={len(picked)}/{len(orig_clean)}, max_rule={c.max_rule_score:.2f}{bin_flag}) ==="
         )
         if rule_tags:
             lines.append(f"  Rules: {', '.join(rule_tags)}")
-        ev_ids = [pid for pid in c.event_ids if pid not in excluded_pids]
-        per_cluster_cap = max(20, max_events // max(1, len(confirmed_clusters)))
-        if len(ev_ids) > per_cluster_cap:
-            seed_set = set(c.seed_ids)
-            prio = [pid for pid in ev_ids if pid in seed_set or pid in graph.rule_hits_by_id]
-            rest = [pid for pid in ev_ids if pid not in set(prio)]
-            keep = set(prio[: per_cluster_cap - min(len(rest), per_cluster_cap // 3)] + rest[: per_cluster_cap // 3])
-            ev_ids = [pid for pid in ev_ids if pid in keep][:per_cluster_cap]
-        for pid in ev_ids:
-            if pid in seen or emitted >= max_events:
-                continue
-            seen.add(pid)
+        ordered_picked = sorted(picked, key=lambda pid: pos_map.get(pid, 0))
+        for pid in ordered_picked:
             line = basket.format_event_line(pid, max_len=max_line_len, is_discovery=False, pid_to_clusters=pid_to_clusters)
             if line:
                 lines.append("  " + line)
-                emitted += 1
 
-    extra_clean = [pid for pid in extra_pids if pid not in excluded_pids and pid not in seen]
-    if extra_clean and emitted < max_events:
-        lines.append(f"=== EXTRA INCLUDED EVENTS ({len(extra_clean)}) ===")
-        for pid in extra_clean:
-            if emitted >= max_events:
-                break
-            seen.add(pid)
+    if picked_extra:
+        lines.append(f"=== EXTRA INCLUDED EVENTS ({len(picked_extra)}/{len(extra_clean)}) ===")
+        for pid in picked_extra:
             line = basket.format_event_line(pid, max_len=max_line_len, is_discovery=False, pid_to_clusters=pid_to_clusters)
             if line:
                 lines.append("  " + line)
-                emitted += 1
 
     return "\n".join(lines)
 
@@ -333,7 +433,7 @@ def build_verifier_messages(
         extra_pids=extra_pids,
         excluded_pids=excluded_pids,
         pid_to_clusters=pid_to_clusters,
-        max_events=140,
+        max_events=180,
         max_line_len=400,
     )
     user_text = (
@@ -499,6 +599,7 @@ def build_ta_specialist_messages(
 
     sem_only_tas -= rule_anchored_tas
     cand_summary = (
+        f"Heuristic hints (NOT an exhaustive list — independently nominate any ATT&CK v19 tactic directly evidenced by a concrete E# event): "
         f"Rule-anchored candidate tactics: {sorted(rule_anchored_tas) or ['none']} | "
         f"Semantic-only candidate tactics (require strict direct evidence to accept): {sorted(sem_only_tas) or ['none']}"
     )

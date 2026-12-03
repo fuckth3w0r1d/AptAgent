@@ -7,33 +7,56 @@ from typing import Any
 
 from submission_agent.novelty.templates import ip_class
 from submission_agent.schema import CandidateHit, NormalizedEvent
-from submission_agent.validation import TACTIC_RE
+from submission_agent.validation import TACTIC_RE, VALID_ATTACK_V19_TACTICS
 
 _TA_ALIAS_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
+_CURL_UPLOAD_FLAG_RE = re.compile(r"(?i:\bcurl(?:\.exe)?\b).*(?:\s-T\s|\s--upload-file[\s=]|\s--data-binary[\s=]@)")
+_RCLONE_EXFIL_FLAG_RE = re.compile(r"\brclone(?:\.exe)?\b.*\b(?:copy|sync|move)\b", re.IGNORECASE)
+_SCP_EXT_IP_RE = re.compile(r"\bscp\b.*\b(\d{1,3}(?:\.\d{1,3}){3}):", re.IGNORECASE)
 
-HIGH_PRIOR_TACTICS = frozenset({"TA0002", "TA0005"})
-VALID_ATTACK_V19_TACTICS = frozenset(
-    {
-        "TA0043",
-        "TA0042",
-        "TA0001",
-        "TA0002",
-        "TA0003",
-        "TA0004",
-        "TA0005",
-        "TA0006",
-        "TA0007",
-        "TA0008",
-        "TA0009",
-        "TA0011",
-        "TA0010",
-        "TA0040",
-        "TA0112",
-    }
-)
+HIGH_PRIOR_TACTICS = frozenset({"TA0002"})
 _TERM_EVENT_TYPES = frozenset({"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"})
 _EXEC_EVENT_TYPES = frozenset({"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688", "WinPS:4104", "bash_history"})
 _LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
+_SECURITY_SVC_TOKENS = (
+    "auditd",
+    "rsyslog",
+    "syslog",
+    "ufw",
+    "firewalld",
+    "iptables",
+    "nftables",
+    "defender",
+    "windefend",
+    "falcon",
+    "crowdstrike",
+    "wazuh",
+    "ossec",
+    "apparmor",
+    "selinux",
+    "sysmon",
+    "edr",
+    "clamav",
+)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    text = str(value).strip()
+    if not text or text == "-":
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return int(float(text))
+        except ValueError:
+            return default
 
 
 def _step_bucket(ev: NormalizedEvent) -> tuple[str, str, int]:
@@ -92,6 +115,16 @@ def build_semantic_ta_pool(
         if (
             (src in {"web_access", "zeek_http"} and ip_class(ev.src_ip) == "ext")
             or (src == "zeek_smtp" and ip_class(ev.src_ip) == "ext")
+            or (
+                src == "zeek_files"
+                and str(ev.extra.get("source") or "").strip().lower() == "smtp"
+                and ip_class(ev.src_ip) == "ext"
+            )
+            or (
+                et == "WinSec:4624"
+                and str(ev.extra.get("LogonType") or "").strip() in {"10", "3"}
+                and ip_class(ev.src_ip) == "ext"
+            )
             or (
                 src == "syslog"
                 and ev.action.lower() == "sshd"
@@ -224,13 +257,22 @@ def build_semantic_ta_pool(
         ):
             _add("TA0008", pid)
 
-        if any(tok in cmd_low for tok in ("tar ", "zip ", "7z ", "compress-archive")):
+        if any(
+            tok in cmd_low
+            for tok in ("tar ", "zip ", "7z ", "compress-archive", "mysqldump", "pg_dump", "ntdsutil", "robocopy")
+        ):
             _add("TA0009", pid)
 
-        is_big_ext_upload = src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and int(ev.extra.get("orig_bytes") or 0) >= 5_000_000
+        is_big_ext_upload = src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and _safe_int(ev.extra.get("orig_bytes")) >= 5_000_000
+        raw_cmd = ev.command_line or ""
+        is_scp_ext = bool(
+            (m_scp := _SCP_EXT_IP_RE.search(raw_cmd)) is not None and ip_class(m_scp.group(1)) == "ext"
+        )
         if (
             is_big_ext_upload
-            or any(tok in cmd_low for tok in (" -t ", "--upload-file", "--data-binary", "rclone ", "scp "))
+            or bool(_CURL_UPLOAD_FLAG_RE.search(raw_cmd))
+            or bool(_RCLONE_EXFIL_FLAG_RE.search(raw_cmd))
+            or is_scp_ext
         ):
             _add("TA0010", pid)
 
@@ -250,15 +292,18 @@ def build_semantic_ta_pool(
         ):
             _add("TA0040", pid)
 
+        is_sec_svc_stop = (
+            ("systemctl stop" in cmd_low or "systemctl disable" in cmd_low)
+            and any(sec_tok in cmd_low for sec_tok in _SECURITY_SVC_TOKENS)
+        )
         if (
             et == "WinSec:1102"
+            or is_sec_svc_stop
             or any(
                 tok in cmd_low
                 for tok in (
                     "wevtutil cl",
                     "wevtutil clear-log",
-                    "systemctl stop",
-                    "systemctl disable",
                     "iptables -f",
                     "ufw disable",
                     "set-mppreference",
@@ -295,57 +340,63 @@ def select_diverse_evidence(
                 extras.append(pid)
                 if len(extras) >= max_extras:
                     break
+        if preferred_ids:
+            extras = [pid for pid in extras if pid in preferred_ids] + [
+                pid for pid in extras if pid not in preferred_ids
+            ]
 
-    if preferred_ids:
-        pref_primary = [pid for pid in primary if pid in preferred_ids]
-        other_primary = [pid for pid in primary if pid not in preferred_ids]
-        pref_extras = [pid for pid in extras if pid in preferred_ids]
-        other_extras = [pid for pid in extras if pid not in preferred_ids]
-        ordered = pref_primary + pref_extras + other_primary + other_extras
-    else:
-        ordered = primary + extras
-
-    if not ordered:
+    if not primary and not extras:
         return []
-    if len(ordered) <= limit:
-        return list(ordered)
+    if len(primary) + len(extras) <= limit:
+        return primary + extras
 
-    first = ordered[0]
-    selected = [first]
-    used_steps = {_step_bucket(events_by_id[first])}
-    used_sources = {events_by_id[first].source_type}
+    selected: list[str] = []
+    used_steps: set[tuple[str, str, int]] = set()
+    used_sources: set[str] = set()
     used_clusters: set[str] = set()
-    if pid_to_cluster and pid_to_cluster.get(first):
-        used_clusters.add(pid_to_cluster[first])
-    remaining = ordered[1:]
 
-    while len(selected) < limit and remaining:
-        best_idx = 0
-        best_gain = -1
-        for idx, pid in enumerate(remaining):
-            ev = events_by_id[pid]
-            gain = 0
-            if preferred_ids and pid in preferred_ids:
-                gain += 4
-            cid = pid_to_cluster.get(pid) if pid_to_cluster else None
-            if cid and cid not in used_clusters:
-                gain += 3
-            if _step_bucket(ev) not in used_steps:
-                gain += 3
-            if ev.source_type not in used_sources:
-                gain += 2
-            if ev.event_type not in _TERM_EVENT_TYPES:
-                gain += 1
-            if gain > best_gain:
-                best_gain = gain
-                best_idx = idx
-        chosen = remaining.pop(best_idx)
-        selected.append(chosen)
-        used_steps.add(_step_bucket(events_by_id[chosen]))
-        used_sources.add(events_by_id[chosen].source_type)
-        chosen_cid = pid_to_cluster.get(chosen) if pid_to_cluster else None
-        if chosen_cid:
-            used_clusters.add(chosen_cid)
+    def _record_pick(pid: str) -> None:
+        selected.append(pid)
+        ev = events_by_id[pid]
+        used_steps.add(_step_bucket(ev))
+        used_sources.add(ev.source_type)
+        cid = pid_to_cluster.get(pid) if pid_to_cluster else None
+        if cid:
+            used_clusters.add(cid)
+
+    def _fill_from(pool: list[str]) -> None:
+        remaining = list(pool)
+        while len(selected) < limit and remaining:
+            best_idx = 0
+            best_gain = -1.0
+            for idx, pid in enumerate(remaining):
+                ev = events_by_id[pid]
+                gain = 0.0
+                cid = pid_to_cluster.get(pid) if pid_to_cluster else None
+                if cid and cid not in used_clusters:
+                    gain += 3.0
+                if _step_bucket(ev) not in used_steps:
+                    gain += 3.0
+                if ev.source_type not in used_sources:
+                    gain += 2.0
+                if ev.event_type not in _TERM_EVENT_TYPES:
+                    gain += 1.0
+                if preferred_ids and pid in preferred_ids:
+                    gain += 0.5
+                gain += max(0.0, 0.35 - 0.04 * idx)
+                if gain > best_gain:
+                    best_gain = gain
+                    best_idx = idx
+            _record_pick(remaining.pop(best_idx))
+
+    if primary:
+        _record_pick(primary[0])
+        _fill_from(primary[1:])
+        if len(selected) < limit and extras:
+            _fill_from(extras)
+    else:
+        _record_pick(extras[0])
+        _fill_from(extras[1:])
 
     return selected
 
@@ -509,10 +560,12 @@ def calibrate_llm_tactics(
     ] or confirmed_ids
 
     out: dict[str, list[str]] = {}
+    has_exec_events = bool(semantic_pool.get("TA0002"))
     for ta, (conf, llm_cands) in parsed_map.items():
         has_primary_rule = ta in primary_rule_tactics
         has_sem_support = bool(semantic_pool.get(ta))
-        if ta in HIGH_PRIOR_TACTICS or has_primary_rule:
+        is_exec_high_prior = ta in HIGH_PRIOR_TACTICS and has_exec_events
+        if is_exec_high_prior or has_primary_rule:
             threshold = min_high_prior_conf
         elif has_sem_support or ta in rule_tactics:
             threshold = min_general_conf
@@ -526,12 +579,12 @@ def calibrate_llm_tactics(
                 merged_cands.append(rpid)
         sem_cands = semantic_pool.get(ta, [])
         if not merged_cands:
-            if ta in HIGH_PRIOR_TACTICS:
-                merged_cands = list(sem_cands[: ta_evidence_limit * 2]) or list(non_term_confirmed[: ta_evidence_limit * 2])
+            if is_exec_high_prior:
+                merged_cands = list(sem_cands[: ta_evidence_limit * 2])
             else:
                 continue
         fallback = list(sem_cands)
-        if ta in HIGH_PRIOR_TACTICS:
+        if is_exec_high_prior:
             fallback.extend(non_term_confirmed)
         pref_ids = set(rule_tactics.get(ta, ())) | set(sem_cands)
         picked = select_diverse_evidence(
@@ -619,9 +672,13 @@ def aggregate_voted_tactics(
 
     n_samples = len(sample_outputs)
     ta_votes: dict[str, int] = defaultdict(int)
+    ta_high_conf_votes: dict[str, int] = defaultdict(int)
+    ta_confs: dict[str, list[float]] = defaultdict(list)
     borda_scores: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     pid_mentions: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    non_term_pid_mentions: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     unanchored_conf = max(min_general_conf, min_unanchored_conf)
+    has_exec_events = bool(semantic_pool.get("TA0002"))
 
     for raw in sample_outputs:
         parsed_map = _parse_raw_tactics_entries(
@@ -632,22 +689,26 @@ def aggregate_voted_tactics(
         for ta, (conf, llm_cands) in parsed_map.items():
             has_primary_rule = ta in primary_rule_tactics
             has_rule_support = ta in rule_tactics
-            has_sem_support = bool(semantic_pool.get(ta))
-            if ta not in HIGH_PRIOR_TACTICS and not llm_cands and not has_rule_support:
+            is_exec_high_prior = ta in HIGH_PRIOR_TACTICS and has_exec_events
+            if not is_exec_high_prior and not llm_cands and not has_rule_support:
                 continue
-            if has_primary_rule or ta in HIGH_PRIOR_TACTICS:
+            if has_primary_rule or is_exec_high_prior:
                 min_vote_conf = min_high_prior_conf
-            elif has_rule_support or has_sem_support:
-                min_vote_conf = min_general_conf
             else:
-                min_vote_conf = unanchored_conf
+                min_vote_conf = min_general_conf
             if conf < min_vote_conf and not has_primary_rule:
                 continue
             ta_votes[ta] += 1
+            ta_confs[ta].append(conf)
+            if conf >= unanchored_conf:
+                ta_high_conf_votes[ta] += 1
             for rank, pid in enumerate(llm_cands):
                 weight = 3.0 if rank == 0 else (2.0 if rank == 1 else (1.0 if rank == 2 else 0.5))
                 borda_scores[ta][pid] += weight
                 pid_mentions[ta][pid] += 1
+                ev_obj = events_by_id.get(pid)
+                if ev_obj is not None and ev_obj.event_type not in _TERM_EVENT_TYPES:
+                    non_term_pid_mentions[ta][pid] += 1
 
     rule_vote_thresh = 1 if n_samples == 2 else max(2, math.ceil(n_samples * 0.4))
     general_vote_thresh = 2 if n_samples == 2 else math.ceil(n_samples * 0.6)
@@ -656,45 +717,55 @@ def aggregate_voted_tactics(
     out: dict[str, list[str]] = {}
     for ta, votes in sorted(ta_votes.items(), key=lambda item: (-item[1], item[0])):
         has_primary_rule = ta in primary_rule_tactics
-        has_exec_anchor = ta == "TA0002" and bool(semantic_pool.get("TA0002"))
-        has_support = ta in HIGH_PRIOR_TACTICS or ta in rule_tactics or bool(semantic_pool.get(ta))
+        has_exec_anchor = ta in HIGH_PRIOR_TACTICS and has_exec_events
+        has_support = has_exec_anchor or ta in rule_tactics or bool(semantic_pool.get(ta))
+        confs_list = ta_confs.get(ta, [])
+        avg_conf = sum(confs_list) / len(confs_list) if confs_list else 0.0
+        max_same_non_term = max(non_term_pid_mentions.get(ta, {}).values(), default=0)
+        has_focused_model_consensus = (
+            votes >= general_vote_thresh
+            and avg_conf >= 0.82
+            and max_same_non_term >= 2
+        )
         if has_primary_rule or has_exec_anchor:
-            required = rule_vote_thresh
+            passed = votes >= rule_vote_thresh
         elif has_support:
-            required = general_vote_thresh
+            passed = votes >= general_vote_thresh
+        elif has_focused_model_consensus:
+            passed = True
         else:
-            required = unanchored_vote_thresh
-        if votes < required:
+            passed = ta_high_conf_votes.get(ta, 0) >= unanchored_vote_thresh
+        if not passed:
             continue
         rule_set = set(rule_tactics.get(ta, ()))
         sem_cands = semantic_pool.get(ta, [])
-        pref_ids = rule_set | set(sem_cands)
+        sem_set = set(sem_cands)
+        pref_ids = rule_set | sem_set
         scores_map = borda_scores[ta]
         mentions_map = pid_mentions[ta]
         ranked_llm = sorted(
             scores_map.keys(),
             key=lambda pid: (
-                0 if (not pref_ids or pid in pref_ids) else 1,
-                -scores_map[pid],
                 -mentions_map[pid],
+                -scores_map[pid],
                 0 if pid in rule_set else 1,
+                0 if pid in sem_set else 1,
                 pid,
             ),
         )
-        merged_cands = list(ranked_llm)
-        for rpid in rule_tactics.get(ta, ()):
-            if rpid not in merged_cands:
-                merged_cands.append(rpid)
-        if not merged_cands:
-            if ta in HIGH_PRIOR_TACTICS:
-                merged_cands = list(sem_cands[: ta_evidence_limit * 2]) or list(non_term_confirmed[: ta_evidence_limit * 2])
+        primary_cands = list(ranked_llm)
+        fallback = list(rule_tactics.get(ta, ())) + list(sem_cands)
+        if not primary_cands:
+            primary_cands = list(rule_tactics.get(ta, ()))
+        if not primary_cands:
+            if has_exec_anchor:
+                primary_cands = list(sem_cands[: ta_evidence_limit * 2])
             else:
                 continue
-        fallback = list(sem_cands)
-        if ta in HIGH_PRIOR_TACTICS:
+        if has_exec_anchor:
             fallback.extend(non_term_confirmed)
         picked = select_diverse_evidence(
-            merged_cands,
+            primary_cands,
             events_by_id=events_by_id,
             fallback_pool=fallback,
             preferred_ids=pref_ids or None,

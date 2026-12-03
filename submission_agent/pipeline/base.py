@@ -31,6 +31,7 @@ class ScenarioRunContext:
     remaining_scenarios: int = 1
     prebuilt_graph: Any = None
     prebuilt_graph_seconds: float = 0.0
+    checkpoint_prediction: Any = None
 
 
 class BaseAnalyzer(ABC):

@@ -50,9 +50,16 @@ def extract_dir_host(filepath: str) -> str:
     return _short_host_name(parts[0])
 
 
+_GENERIC_NON_HOST_DIRS = frozenset({"logs", "log", "data", "events", "zeek", "collect", "raw"})
+
+
 def normalize_host(raw_host: str | None, fallback_filepath: str = "") -> str:
     dir_host = extract_dir_host(fallback_filepath)
     if dir_host:
+        if dir_host in _GENERIC_NON_HOST_DIRS:
+            rec_host = _short_host_name(raw_host or "")
+            if rec_host and rec_host not in {"localhost", "-", "unknown"}:
+                return rec_host
         return dir_host
     return _short_host_name(raw_host or "")
 

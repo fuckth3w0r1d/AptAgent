@@ -16,6 +16,12 @@ BASH_TIMESTAMP_RE = re.compile(r"^#\d+$")
 XML_EVENT_RE = re.compile(r"<Event\b.*?</Event>", flags=re.DOTALL)
 XML_EVENT_START_RE = re.compile(r"<Event(?=[^\w])")
 _XML_EVENT_END = "</Event>"
+_SYSLOG_BARE_NAMES = frozenset({"syslog", "messages", "auth", "secure"})
+
+
+def is_bash_history_path(filepath: str | Path) -> bool:
+    name = Path(filepath).name.lower()
+    return name == ".bash_history" or name.endswith(".bash_history")
 
 
 def _iter_xml_event_blocks(path: Path, *, chunk_size: int = 262144) -> Iterator[str]:
@@ -149,6 +155,7 @@ def iter_raw_records_grouped(
             1
             if (
                 "syslog" in fp.lower()
+                or Path(fp).name.lower() in _SYSLOG_BARE_NAMES
                 or (
                     fp.lower().endswith(".log")
                     and "web_access" not in fp.lower()
@@ -207,7 +214,7 @@ def iter_raw_records_grouped(
                     len(missing),
                 )
 
-        elif suffix == ".bash_history":
+        elif is_bash_history_path(data_path):
             try:
                 records = parse_bash_history_file(data_path)
             except OSError as err:

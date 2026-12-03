@@ -16,20 +16,29 @@
     "max_events_in_adjudicator": 120
   },
   "llm": {
-    "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash", "glm-5.3", "hy4"],
+    "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"],
     "reasoning_effort": "low",
     "timeout_seconds": 120,
     "high_effort_timeout_seconds": 210,
     "max_retries": 2,
-    "max_inflight_requests": 9,
+    "max_inflight_requests": 8,
     "max_tokens": 3072,
     "temperature": 0.0,
     "roles": {
-      "adjudicator": {
+      "triage": {
+        "max_tokens": 4096
+      },
+      "investigator": {
         "max_tokens": 4608
       },
+      "adjudicator": {
+        "max_tokens": 6144
+      },
+      "verifier": {
+        "max_tokens": 4096
+      },
       "ta_specialist": {
-        "max_tokens": 3584
+        "max_tokens": 5120
       }
     }
   },
@@ -37,7 +46,7 @@
     "ta_evidence_limit": 3,
     "min_high_prior_ta_confidence": 0.60,
     "min_general_ta_confidence": 0.72,
-    "min_unanchored_ta_confidence": 0.78,
+    "min_unanchored_ta_confidence": 0.80,
     "max_physical_ids": 260
   }
 }

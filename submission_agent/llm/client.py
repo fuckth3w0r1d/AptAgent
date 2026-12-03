@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import random
 import re
 import threading
@@ -105,7 +106,8 @@ class OpenAICompatClient:
         self._inflight_sem = threading.Semaphore(max(1, int(max_inflight_requests)))
         self.unavailable_models: set[str] = set()
         self._provider_cooldown_until: dict[str, float] = {}
-        self._stream_supported = True
+        self._no_stream_options_models: set[str] = set()
+        self._no_stream_models: set[str] = set()
 
     def is_model_unavailable(self, model_name: str) -> bool:
         key = model_name.strip().lower()
@@ -128,13 +130,20 @@ class OpenAICompatClient:
         with self._state_lock:
             self._provider_cooldown_until[grp] = time.monotonic() + seconds
 
-    def _get_stream_supported(self) -> bool:
+    def _model_stream_flags(self, model_key: str) -> tuple[bool, bool]:
         with self._state_lock:
-            return self._stream_supported
+            use_stream = model_key not in self._no_stream_models
+            use_stream_opts = use_stream and model_key not in self._no_stream_options_models
+            return use_stream, use_stream_opts
 
-    def _disable_stream_support(self) -> None:
+    def _disable_stream_options(self, model_key: str) -> None:
         with self._state_lock:
-            self._stream_supported = False
+            self._no_stream_options_models.add(model_key)
+
+    def _disable_stream_for_model(self, model_key: str) -> None:
+        with self._state_lock:
+            self._no_stream_models.add(model_key)
+            self._no_stream_options_models.add(model_key)
 
     def _endpoint(self) -> str:
         if self.base_url.endswith("/chat/completions"):
@@ -151,19 +160,23 @@ class OpenAICompatClient:
         temperature: float | None = 0.0,
         scenario_budget_remaining_cny: float | None = None,
         max_wait_seconds: float | None = None,
+        deadline: float | None = None,
+        scenario_name: str = "",
     ) -> CallOutcome:
         model_key = model.strip().lower()
         if self.is_model_unavailable(model_key):
             return CallOutcome(response=None, timed_out=False, error="model_unavailable")
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
 
-        approx_in_tokens = max(100, sum(len(m.get("content", "")) for m in messages) // 3)
+        utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
+        approx_in_tokens = max(100, math.ceil(utf8_bytes / 2.6) + 64)
         spec = get_model_spec(model)
-        if spec.output_cny_per_million >= 10.0:
+        if spec.output_cny_per_million >= 10.0 or safe_effort in {"high", "max"}:
             expected_out_tokens = max_tokens
+        elif safe_effort == "medium":
+            expected_out_tokens = min(max_tokens, 3600)
         else:
-            effort_out_cap = 5500 if safe_effort in {"high", "max"} else (2600 if safe_effort == "medium" else 2200)
-            expected_out_tokens = min(max_tokens, effort_out_cap)
+            expected_out_tokens = min(max_tokens, 2800)
         est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
 
         if scenario_budget_remaining_cny is not None and est_cost > scenario_budget_remaining_cny:
@@ -184,16 +197,12 @@ class OpenAICompatClient:
             )
             return CallOutcome(response=None, timed_out=False, error="global_budget_exhausted")
 
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "reasoning_effort": safe_effort,
-            "max_tokens": max_tokens,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        if temperature is not None and safe_effort == "none":
-            payload["temperature"] = temperature
+        hard_ceiling = self.budget.deadline_monotonic - 5.0
+        if deadline is not None:
+            hard_ceiling = min(hard_ceiling, float(deadline))
+        call_deadline = hard_ceiling
+        if max_wait_seconds is not None:
+            call_deadline = min(call_deadline, time.monotonic() + max(0.0, float(max_wait_seconds)))
 
         headers = {
             "Content-Type": "application/json",
@@ -201,27 +210,33 @@ class OpenAICompatClient:
         }
 
         last_err = ""
-        use_stream = self._get_stream_supported()
+        use_stream, use_stream_opts = self._model_stream_flags(model_key)
         include_effort = True
+        cur_effort = safe_effort
         retry_count = 0
         compat_switches = 0
         settled = False
 
         try:
-            while retry_count <= self.max_retries and compat_switches <= 2:
-                pre_cap = self.budget.remaining_seconds - 5.0
-                if max_wait_seconds is not None:
-                    pre_cap = min(pre_cap, max_wait_seconds)
-                if pre_cap <= 5.0:
-                    logger.warning("Skipping LLM call: insufficient remaining time (%.1fs).", pre_cap)
+            while retry_count <= self.max_retries and compat_switches <= 3:
+                pre_rem = min(call_deadline, self.budget.deadline_monotonic - 5.0) - time.monotonic()
+                if pre_rem <= 5.0:
+                    logger.warning("Skipping LLM call: insufficient remaining time (%.1fs).", pre_rem)
                     return CallOutcome(response=None, timed_out=False, error="insufficient_time")
 
-                req_payload = dict(payload)
-                if not use_stream:
-                    req_payload.pop("stream", None)
-                    req_payload.pop("stream_options", None)
-                if not include_effort:
-                    req_payload.pop("reasoning_effort", None)
+                req_payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                }
+                if include_effort:
+                    req_payload["reasoning_effort"] = cur_effort
+                if temperature is not None and cur_effort == "none":
+                    req_payload["temperature"] = temperature
+                if use_stream:
+                    req_payload["stream"] = True
+                    if use_stream_opts:
+                        req_payload["stream_options"] = {"include_usage": True}
                 body_bytes = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
 
                 request = urllib.request.Request(
@@ -231,37 +246,37 @@ class OpenAICompatClient:
                     method="POST",
                 )
 
-                sem_wait = max(1.0, pre_cap - 5.0)
+                sem_wait = max(1.0, pre_rem - 5.0)
                 if not self._inflight_sem.acquire(timeout=sem_wait):
                     logger.warning("Skipping LLM call: inflight semaphore wait exceeded %.1fs.", sem_wait)
                     return CallOutcome(response=None, timed_out=False, error="semaphore_timeout")
 
                 try:
-                    global_rem = self.budget.remaining_seconds - 5.0
-                    remaining_cap = global_rem
-                    if max_wait_seconds is not None:
-                        remaining_cap = min(remaining_cap, max_wait_seconds)
+                    effective_ceiling = min(hard_ceiling, self.budget.deadline_monotonic - 5.0)
+                    effective_call_deadline = min(call_deadline, effective_ceiling)
+                    remaining_after_queue = effective_call_deadline - time.monotonic()
                     base_timeout = (
                         self.high_effort_timeout_seconds
-                        if safe_effort in {"high", "max"}
+                        if cur_effort in {"high", "max"}
                         else self.timeout_seconds
                     )
-                    req_timeout = min(base_timeout, remaining_cap)
+                    req_timeout = min(base_timeout, remaining_after_queue)
                     if req_timeout <= 5.0:
-                        logger.warning("Skipping LLM call after queue wait: insufficient remaining time (%.1fs).", req_timeout)
+                        logger.warning(
+                            "Skipping LLM call after queue wait: insufficient remaining time (%.1fs).",
+                            req_timeout,
+                        )
                         return CallOutcome(response=None, timed_out=False, error="insufficient_time")
 
                     if use_stream:
-                        sock_timeout = (
-                            min(165.0, req_timeout)
-                            if safe_effort in {"high", "max"}
-                            else min(75.0, req_timeout)
-                        )
+                        sock_cap = 165.0 if cur_effort in {"high", "max"} else (110.0 if cur_effort == "medium" else 75.0)
+                        sock_timeout = min(sock_cap, req_timeout)
                     else:
                         sock_timeout = req_timeout
                     req_start = time.monotonic()
-                    deadline = req_start + req_timeout
-                    content_grace = min(15.0, max(0.0, global_rem - req_timeout))
+                    req_deadline = min(effective_call_deadline, req_start + req_timeout)
+                    content_grace = min(15.0, max(0.0, effective_ceiling - req_deadline))
+                    empty_reason_cap = max(24000, int(max_tokens * 5.2)) if cur_effort != "none" else None
 
                     with urllib.request.urlopen(request, timeout=sock_timeout) as resp:
                         ctype = ""
@@ -271,9 +286,10 @@ class OpenAICompatClient:
                         if use_stream and "text/event-stream" in ctype:
                             content, reasoning_chars, usage = _read_sse_stream(
                                 resp,
-                                deadline=deadline,
+                                deadline=req_deadline,
                                 content_grace_seconds=content_grace,
-                                max_empty_reasoning_chars=11000 if safe_effort == "low" else None,
+                                max_empty_reasoning_chars=empty_reason_cap,
+                                empty_deadline_reserve_seconds=4.0,
                             )
                         else:
                             raw_text = resp.read().decode("utf-8", errors="replace")
@@ -294,15 +310,21 @@ class OpenAICompatClient:
                         usage=usage,
                         content=content,
                         reasoning_chars=reasoning_chars,
-                        effort=safe_effort,
+                        effort=cur_effort,
                     )
                     latency_s = time.monotonic() - req_start
-                    cost_cny = self.budget.settle(reserved, model, prompt_tokens, completion_tokens)
+                    cost_cny = self.budget.settle(
+                        reserved,
+                        model,
+                        prompt_tokens,
+                        completion_tokens,
+                        scenario_name=scenario_name,
+                    )
                     settled = True
                     logger.info(
                         "LLM ok: model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
                         model,
-                        safe_effort,
+                        cur_effort,
                         prompt_tokens,
                         completion_tokens,
                         reasoning_chars,
@@ -313,7 +335,7 @@ class OpenAICompatClient:
                     llm_resp = LLMResponse(
                         content=content,
                         model=model,
-                        reasoning_effort=safe_effort,
+                        reasoning_effort=cur_effort,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                         cost_cny=cost_cny,
@@ -330,19 +352,28 @@ class OpenAICompatClient:
                     except Exception:
                         detail = ""
                     last_err = f"HTTP {status}" + (f" ({detail})" if detail else "")
-                    if (
-                        use_stream
-                        and status in (400, 422)
-                        and ("stream" in detail.lower() or "include_usage" in detail.lower())
-                    ):
-                        use_stream = False
-                        self._disable_stream_support()
+                    detail_low = detail.lower()
+                    if use_stream and status in (400, 422) and ("stream" in detail_low or "include_usage" in detail_low):
+                        if use_stream_opts:
+                            use_stream_opts = False
+                            self._disable_stream_options(model_key)
+                        else:
+                            use_stream = False
+                            self._disable_stream_for_model(model_key)
                         compat_switches += 1
                         continue
-                    if include_effort and status in (400, 422) and "reasoning_effort" in detail.lower():
-                        include_effort = False
-                        compat_switches += 1
-                        continue
+                    if include_effort and status in (400, 422) and not _is_unsupported_model_error(status, detail):
+                        if "reasoning_effort" in detail_low or "reasoning" in detail_low:
+                            if cur_effort in {"medium", "high", "max"}:
+                                cur_effort = "low"
+                            else:
+                                include_effort = False
+                            compat_switches += 1
+                            continue
+                        if cur_effort in {"medium", "high", "max"}:
+                            cur_effort = "low"
+                            compat_switches += 1
+                            continue
                     if 400 <= status < 500 and status != 429:
                         if _is_unsupported_model_error(status, detail):
                             self.mark_model_unavailable(model_key)
@@ -356,27 +387,45 @@ class OpenAICompatClient:
                                 "LLM request failed with non-retryable %s (model=%s, effort=%s)",
                                 last_err,
                                 model,
-                                safe_effort,
+                                cur_effort,
                             )
                         return CallOutcome(response=None, timed_out=False, error=last_err)
                 except _SSEDeadlineError as err:
                     last_err = f"TimeoutError: {err} (r_chars={err.reasoning_chars}, c_chars={err.content_chars})"
                     obs_tokens = (err.reasoning_chars + err.content_chars) // 3
                     charged_out = max(400, obs_tokens) if obs_tokens > 0 else expected_out_tokens
-                    charged = self.budget.settle(reserved, model, approx_in_tokens, charged_out)
+                    charged = self.budget.settle(
+                        reserved,
+                        model,
+                        approx_in_tokens,
+                        charged_out,
+                        scenario_name=scenario_name,
+                    )
                     settled = True
                     logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
                     return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except TimeoutError as err:
                     last_err = f"{type(err).__name__}: {err}"
-                    charged = self.budget.settle(reserved, model, approx_in_tokens, expected_out_tokens)
+                    charged = self.budget.settle(
+                        reserved,
+                        model,
+                        approx_in_tokens,
+                        expected_out_tokens,
+                        scenario_name=scenario_name,
+                    )
                     settled = True
                     logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
                     return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except (urllib.error.URLError, json.JSONDecodeError, OSError, http.client.HTTPException) as err:
                     last_err = f"{type(err).__name__}: {err}"
                     if isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError):
-                        charged = self.budget.settle(reserved, model, approx_in_tokens, expected_out_tokens)
+                        charged = self.budget.settle(
+                            reserved,
+                            model,
+                            approx_in_tokens,
+                            expected_out_tokens,
+                            scenario_name=scenario_name,
+                        )
                         settled = True
                         logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
                         return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
@@ -384,7 +433,14 @@ class OpenAICompatClient:
                     self._inflight_sem.release()
 
                 if retry_count < self.max_retries:
+                    if self.budget.is_hard_fused():
+                        logger.warning("Aborting LLM retry: global hard fuse reached.")
+                        break
                     backoff = min(12.0, 1.8 * (2**retry_count) + random.uniform(0.2, 1.1))
+                    rem_before_sleep = min(call_deadline, self.budget.deadline_monotonic - 5.0) - time.monotonic()
+                    if rem_before_sleep <= backoff + 6.0:
+                        logger.warning("Aborting LLM retry: insufficient remaining time (%.1fs).", rem_before_sleep)
+                        break
                     logger.info("Retrying LLM call (%d/%d) after %s", retry_count + 1, self.max_retries, last_err)
                     time.sleep(backoff)
                 retry_count += 1
@@ -461,14 +517,16 @@ def _read_sse_stream(
     deadline: float,
     content_grace_seconds: float = 30.0,
     max_empty_reasoning_chars: int | None = None,
+    empty_deadline_reserve_seconds: float = 0.0,
 ) -> tuple[str, int, dict[str, Any]]:
     parts: list[str] = []
     reasoning_chars = 0
     content_chars = 0
     usage: dict[str, Any] = {}
     for raw_line in resp:
+        now = time.monotonic()
         effective_deadline = deadline + content_grace_seconds if content_chars > 0 else deadline
-        if time.monotonic() > effective_deadline:
+        if now > effective_deadline:
             raise _SSEDeadlineError(
                 "SSE stream exceeded request deadline",
                 reasoning_chars=reasoning_chars,
@@ -491,16 +549,23 @@ def _read_sse_stream(
             parts.append(text)
             content_chars += len(text)
         reasoning_chars += r_len
-        if (
-            max_empty_reasoning_chars is not None
-            and content_chars == 0
-            and reasoning_chars >= max_empty_reasoning_chars
-        ):
-            raise _SSEDeadlineError(
-                "SSE stream exceeded empty reasoning cap",
-                reasoning_chars=reasoning_chars,
-                content_chars=content_chars,
-            )
+        if content_chars == 0:
+            if max_empty_reasoning_chars is not None and reasoning_chars >= max_empty_reasoning_chars:
+                raise _SSEDeadlineError(
+                    "SSE stream exceeded empty reasoning cap",
+                    reasoning_chars=reasoning_chars,
+                    content_chars=content_chars,
+                )
+            if (
+                empty_deadline_reserve_seconds > 0.0
+                and reasoning_chars >= 6000
+                and (deadline - time.monotonic()) < empty_deadline_reserve_seconds
+            ):
+                raise _SSEDeadlineError(
+                    "SSE stream reached empty-content deadline guard",
+                    reasoning_chars=reasoning_chars,
+                    content_chars=content_chars,
+                )
     return "".join(parts), reasoning_chars, usage
 
 

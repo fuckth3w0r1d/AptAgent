@@ -299,16 +299,18 @@ class TestV9Phase2(unittest.TestCase):
             online_df=Counter(
                 {
                     "shared_attack_8": 8,
-                    "burst_attack_5": 5,
+                    "burst_attack_3": 3,
+                    "burst_bg_5": 5,
                     "pervasive_bg_16": 16,
                     "frequent_bg_12": 12,
                 }
             ),
-            online_image_df=Counter({"shared_implant_5": 5, "common_tool_15": 15}),
+            online_image_df=Counter({"shared_implant_4": 4, "common_tool_15": 15}),
             online_total=Counter(
                 {
                     "shared_attack_8": 12,
-                    "burst_attack_5": 22,
+                    "burst_attack_3": 16,
+                    "burst_bg_5": 22,
                     "pervasive_bg_16": 400,
                     "frequent_bg_12": 120,
                 }
@@ -316,19 +318,21 @@ class TestV9Phase2(unittest.TestCase):
             per_scenario_counts={
                 "s1": {
                     "shared_attack_8": 2,
-                    "burst_attack_5": 12,
+                    "burst_attack_3": 12,
+                    "burst_bg_5": 12,
                     "pervasive_bg_16": 25,
                     "frequent_bg_12": 10,
                     "certified_bg": 1,
                 }
             },
-            per_scenario_images={"s1": {"shared_implant_5", "common_tool_15", "known_sys_img"}},
+            per_scenario_images={"s1": {"shared_implant_4", "common_tool_15", "known_sys_img"}},
         )
         self.assertFalse(b.should_suppress_rule("s1", "shared_attack_8"))
-        self.assertFalse(b.should_suppress_rule("s1", "burst_attack_5"))
+        self.assertFalse(b.should_suppress_rule("s1", "burst_attack_3"))
         self.assertGreater(b.novelty_score("s1", "shared_attack_8"), 0.0)
-        self.assertGreater(b.novelty_score("s1", "burst_attack_5"), 0.0)
-        self.assertTrue(b.is_novel_image("s1", "shared_implant_5"))
+        self.assertGreater(b.novelty_score("s1", "burst_attack_3"), 0.0)
+        self.assertEqual(b.novelty_score("s1", "burst_bg_5"), 0.0)
+        self.assertTrue(b.is_novel_image("s1", "shared_implant_4"))
 
         self.assertTrue(b.should_suppress_rule("s1", "certified_bg"))
         self.assertTrue(b.should_suppress_rule("s1", "pervasive_bg_16"))
@@ -388,8 +392,10 @@ class TestV9Phase2(unittest.TestCase):
         self.assertIsNotNone(pred)
         self.assertIn("deepseek-v4.1-flash", models_by_stage["vote"])
         self.assertIn("glm-5.3-flash", models_by_stage["vote"])
-        self.assertEqual(set(models_by_stage["ver"]), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
-        self.assertTrue({"deepseek-v4.1-flash", "glm-5.3", "hy4", "glm-5.3-flash"}.issubset(set(models_by_stage["ta"])))
+        self.assertEqual(set(models_by_stage["ver"]), {"deepseek-v4.1-flash", "glm-5.3"})
+        self.assertEqual(models_by_stage["ver"].count("deepseek-v4.1-flash"), 2)
+        self.assertEqual(set(models_by_stage["ta"]), {"deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash"})
+        self.assertEqual(models_by_stage["ta"].count("deepseek-v4.1-flash"), 3)
 
 
 class TestV9Phase3And4(unittest.TestCase):
@@ -577,12 +583,14 @@ class TestV9Phase3And4(unittest.TestCase):
             scenario_deadline=time.monotonic() + 300.0,
         )
         vote_calls = 0
-        loop1_models: list[str] = []
+        loop1_calls: list[tuple[str, str]] = []
+        blind_models: list[str] = []
         lock = threading.Lock()
 
         def _dispatch(**kwargs: object) -> CallOutcome:
             nonlocal vote_calls
             model = str(kwargs.get("model", ""))
+            effort = str(kwargs.get("reasoning_effort", ""))
             msgs = kwargs.get("messages")
             sys_txt = str(msgs[0]["content"]) if isinstance(msgs, list) and msgs else ""
             with lock:
@@ -593,22 +601,24 @@ class TestV9Phase3And4(unittest.TestCase):
                     else:
                         d = {"verdict": "benign", "confirmed_clusters": [], "confidence": 0.85}
                 elif "adversarial DFIR precision reviewer" in sys_txt:
+                    blind_models.append(model)
                     d = {"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9}
                 elif "tactic classification specialist" in sys_txt:
                     d = {"tactics": [{"ta": "TA0011", "confidence": 0.95, "evidence_aliases": ["E1"]}]}
                 else:
-                    loop1_models.append(model)
+                    loop1_calls.append((model, effort))
                     if isinstance(msgs, list) and len(msgs) == 2:
                         d = {"action": "query", "calls": [{"tool": "inspect_cluster", "args": {"cluster_id": "C001"}}]}
                     else:
                         d = {"action": "finalize", "verdict": "benign", "confirmed_clusters": [], "confidence": 0.8}
-            return CallOutcome(response=LLMResponse(json.dumps(d), model, "low", 200, 40, 0.005, d))
+            return CallOutcome(response=LLMResponse(json.dumps(d), model, effort or "low", 200, 40, 0.005, d))
 
         with mock.patch.object(client, "chat_completion_outcome", side_effect=_dispatch):
             pred, _, _ = runner.run()
         self.assertIsNotNone(pred)
         assert pred is not None
-        self.assertIn("glm-5.3", loop1_models)
+        self.assertIn(("deepseek-v4.1-flash", "high"), loop1_calls)
+        self.assertIn("glm-5.3", blind_models)
         self.assertEqual(pred.physical_id_set, ["pr-001"])
         self.assertTrue(pred.metadata.get("loop1_benign_disputed"))
 
@@ -625,17 +635,27 @@ class TestV9Phase3And4(unittest.TestCase):
         rule_hits = {"p3": [CandidateHit("p3", "u", "C2_SELF_SIGNED_IP_CERT", 0.90, ("TA0011",))]}
         alias_to_pid = {f"E{i}": f"p{i}" for i in range(1, 6)}
         pid_to_cluster = {"p1": "C001", "p2": "C001", "p3": "C001", "p4": "C002", "p5": "C002"}
-        sample_with_fp_ta3 = [
+        sample_dispersed_ta3_a = [
             {"ta": "TA0011", "confidence": 0.95, "evidence_aliases": ["E3", "E2"]},
             {"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1", "E2", "E3"]},
-            {"ta": "TA0003", "confidence": 0.85, "evidence_aliases": ["E4"]},
+            {"ta": "TA0003", "confidence": 0.80, "evidence_aliases": ["E4"]},
+        ]
+        sample_dispersed_ta3_b = [
+            {"ta": "TA0011", "confidence": 0.95, "evidence_aliases": ["E3", "E2"]},
+            {"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1", "E2", "E3"]},
+            {"ta": "TA0003", "confidence": 0.80, "evidence_aliases": ["E5"]},
+        ]
+        sample_dispersed_ta3_c = [
+            {"ta": "TA0011", "confidence": 0.95, "evidence_aliases": ["E3", "E2"]},
+            {"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1", "E2", "E3"]},
+            {"ta": "TA0003", "confidence": 0.80, "evidence_aliases": ["E1"]},
         ]
         sample_clean = [
             {"ta": "TA0011", "confidence": 0.95, "evidence_aliases": ["E3", "E2"]},
             {"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1", "E2", "E3"]},
         ]
         voted = aggregate_voted_tactics(
-            [sample_with_fp_ta3, sample_with_fp_ta3, sample_with_fp_ta3, sample_clean, sample_clean],
+            [sample_dispersed_ta3_a, sample_dispersed_ta3_b, sample_dispersed_ta3_c, sample_clean, sample_clean],
             alias_to_pid=alias_to_pid,
             confirmed_ids=["p1", "p2", "p3", "p4", "p5"],
             events_by_id=events,
@@ -646,19 +666,22 @@ class TestV9Phase3And4(unittest.TestCase):
         self.assertIn("TA0002", voted)
         self.assertNotIn("TA0003", voted)
         self.assertEqual(voted["TA0002"][0], "p1")
-        self.assertIn("p4", voted["TA0002"])
-        self.assertNotIn("p2", voted["TA0002"])
-        self.assertNotIn("p3", voted["TA0002"])
+        self.assertEqual(set(voted["TA0002"]), {"p1", "p2", "p3"})
 
-        voted_super = aggregate_voted_tactics(
-            [sample_with_fp_ta3, sample_with_fp_ta3, sample_with_fp_ta3, sample_with_fp_ta3, sample_clean],
+        sample_focused_ta3 = [
+            {"ta": "TA0011", "confidence": 0.95, "evidence_aliases": ["E3", "E2"]},
+            {"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1", "E2", "E3"]},
+            {"ta": "TA0003", "confidence": 0.86, "evidence_aliases": ["E4"]},
+        ]
+        voted_focused = aggregate_voted_tactics(
+            [sample_focused_ta3, sample_focused_ta3, sample_focused_ta3, sample_clean, sample_clean],
             alias_to_pid=alias_to_pid,
             confirmed_ids=["p1", "p2", "p3", "p4", "p5"],
             events_by_id=events,
             rule_hits_by_id=rule_hits,
             pid_to_cluster=pid_to_cluster,
         )
-        self.assertIn("TA0003", voted_super)
+        self.assertIn("TA0003", voted_focused)
 
         graph = _make_graph(n=1)
         graph.events = {"p1": events["p1"]}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 from submission_agent.llm.catalog import estimate_cost_cny
@@ -24,14 +25,32 @@ class BudgetTracker:
         max_budget_cny: float = 3.0,
         total_time_limit_seconds: float = 3300.0,
         safety_margin_ratio: float = 0.92,
+        effective_budget_override: float | None = None,
+        hard_fuse_cny: float | None = None,
     ) -> None:
         self.max_budget_cny = max(0.0, float(max_budget_cny))
         self.safety_margin_ratio = max(0.5, min(1.0, float(safety_margin_ratio)))
-        self.effective_budget_cny = self.max_budget_cny * self.safety_margin_ratio
+        default_eff = self.max_budget_cny * self.safety_margin_ratio
+        self.effective_budget_cny = (
+            max(0.0, min(self.max_budget_cny, float(effective_budget_override)))
+            if effective_budget_override is not None
+            else default_eff
+        )
+        default_fuse = min(self.max_budget_cny, max(self.effective_budget_cny, self.max_budget_cny * 0.975))
+        self.hard_fuse_cny = (
+            max(self.effective_budget_cny, min(self.max_budget_cny, float(hard_fuse_cny)))
+            if hard_fuse_cny is not None
+            else default_fuse
+        )
         self.total_time_limit_seconds = max(1.0, float(total_time_limit_seconds))
         self._start_monotonic = time.monotonic()
         self._lock = threading.Lock()
         self._usage = UsageSummary()
+        self._scenario_spent: dict[str, float] = defaultdict(float)
+
+    @property
+    def deadline_monotonic(self) -> float:
+        return self._start_monotonic + self.total_time_limit_seconds
 
     @property
     def elapsed_seconds(self) -> float:
@@ -57,6 +76,16 @@ class BudgetTracker:
             committed = self._usage.spent_cny + self._usage.reserved_cny
             return max(0.0, self.effective_budget_cny - committed)
 
+    def scenario_spent_cny(self, scenario_name: str) -> float:
+        if not scenario_name:
+            return 0.0
+        with self._lock:
+            return self._scenario_spent.get(scenario_name, 0.0)
+
+    def is_hard_fused(self) -> bool:
+        with self._lock:
+            return (self._usage.spent_cny + self._usage.reserved_cny) >= self.hard_fuse_cny
+
     def reserve(
         self,
         estimated_cny: float,
@@ -67,7 +96,8 @@ class BudgetTracker:
             return None
         est = max(0.0, float(estimated_cny))
         with self._lock:
-            if (self._usage.spent_cny + self._usage.reserved_cny + est) > self.effective_budget_cny:
+            committed = self._usage.spent_cny + self._usage.reserved_cny
+            if committed >= self.hard_fuse_cny or (committed + est) > self.effective_budget_cny:
                 return None
             self._usage.reserved_cny += est
             return est
@@ -85,6 +115,8 @@ class BudgetTracker:
         model_name: str,
         prompt_tokens: int,
         completion_tokens: int,
+        *,
+        scenario_name: str = "",
     ) -> float:
         cost = estimate_cost_cny(model_name, prompt_tokens, completion_tokens)
         rel = max(0.0, float(reserved_cny))
@@ -94,6 +126,8 @@ class BudgetTracker:
             self._usage.prompt_tokens += max(0, prompt_tokens)
             self._usage.completion_tokens += max(0, completion_tokens)
             self._usage.spent_cny += cost
+            if scenario_name:
+                self._scenario_spent[scenario_name] += cost
             self._usage.per_model_calls[model_name] = (
                 self._usage.per_model_calls.get(model_name, 0) + 1
             )
@@ -104,8 +138,8 @@ class BudgetTracker:
         remaining_scenarios: int,
         *,
         default_per_scenario_cny: float = 1.0,
-        tail_reserve_per_scenario: float = 0.12,
-        max_per_scenario_cny: float = 1.35,
+        tail_reserve_per_scenario: float = 0.18,
+        max_per_scenario_cny: float = 1.45,
         available_pool_cny: float | None = None,
         scenario_workers: int = 1,
     ) -> float:

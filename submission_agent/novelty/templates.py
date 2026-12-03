@@ -334,6 +334,25 @@ def _norm_ua(ua: str) -> str:
     return normalize_text(low, max_len=60)
 
 
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    text = str(value).strip()
+    if not text or text == "-":
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return int(float(text))
+        except ValueError:
+            return default
+
+
 def build_template_key(
     event: NormalizedEvent,
     *,
@@ -416,7 +435,7 @@ def build_template_key(
         stream = src[5:]
         if stream == "conn":
             dcls = ip_class(event.dst_ip)
-            orig_b = int(event.extra.get("orig_bytes") or 0)
+            orig_b = _safe_int(event.extra.get("orig_bytes"))
             dp = event.dst_port
             if dcls == "ext" and (orig_b >= 500_000 or dp not in {"80", "443", "53", "123", "25", "587"}):
                 size_b = "big" if orig_b >= 500_000 else "std"

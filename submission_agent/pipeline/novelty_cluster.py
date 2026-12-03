@@ -90,7 +90,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
 
         if not graph.clusters:
             extra_graph_s = ctx.prebuilt_graph_seconds if ctx.prebuilt_graph is not None else 0.0
-            return ScenarioPrediction(
+            empty_pred = ScenarioPrediction(
                 ta_physical_ids={},
                 physical_id_set=[],
                 metadata={
@@ -102,6 +102,15 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                     "elapsed_seconds": round(time.monotonic() - t0 + extra_graph_s, 2),
                 },
             )
+            ctx.checkpoint_prediction = empty_pred
+            return empty_pred
+
+        checkpoint_prediction = self._emit_deterministic(
+            graph=graph,
+            ta_limit=ta_limit,
+            max_physical_ids=max_physical_ids,
+        )
+        ctx.checkpoint_prediction = checkpoint_prediction
 
         workers = max(1, int(ctx.config.scenario_workers))
         tier = ctx.budget.execution_tier(ctx.remaining_scenarios, scenario_workers=workers)
@@ -157,11 +166,7 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
                 logger.info("[%s] Harness attempt %d produced no result; retrying", ctx.scenario_name, attempt + 1)
 
         if prediction is None:
-            prediction = self._emit_deterministic(
-                graph=graph,
-                ta_limit=ta_limit,
-                max_physical_ids=max_physical_ids,
-            )
+            prediction = checkpoint_prediction
 
         extra_graph_s = ctx.prebuilt_graph_seconds if ctx.prebuilt_graph is not None else 0.0
         prediction.metadata.update(
@@ -187,37 +192,26 @@ class NoveltyClusterAnalyzer(BaseAnalyzer):
         max_physical_ids: int,
         note: str,
     ) -> ScenarioPrediction:
-        all_ids: list[str] = []
-        seen: set[str] = set()
         pid_to_cluster: dict[str, str] = {}
         for c in clusters:
             for pid in c.event_ids:
-                if pid not in seen:
-                    seen.add(pid)
-                    all_ids.append(pid)
+                if pid not in pid_to_cluster:
                     pid_to_cluster[pid] = c.cluster_id
-        ta_map = build_deterministic_tactics(
-            all_ids,
-            events_by_id=graph.events,
-            rule_hits_by_id=graph.rule_hits_by_id,
-            ta_evidence_limit=ta_limit,
-            pid_to_cluster=pid_to_cluster,
-        )
-        ta_must_keep = [pid for pids in ta_map.values() for pid in pids]
         final_ids = cap_physical_ids(
             graph=graph,
             clusters=clusters,
             excluded_pids=set(),
             extra_ids=[],
-            must_keep_ids=ta_must_keep,
+            must_keep_ids=[],
             max_physical_ids=max_physical_ids,
         )
-        final_set = set(final_ids)
-        ta_map = {
-            ta: [pid for pid in pids if pid in final_set]
-            for ta, pids in ta_map.items()
-        }
-        ta_map = {ta: pids for ta, pids in ta_map.items() if pids}
+        ta_map = build_deterministic_tactics(
+            final_ids,
+            events_by_id=graph.events,
+            rule_hits_by_id=graph.rule_hits_by_id,
+            ta_evidence_limit=ta_limit,
+            pid_to_cluster=pid_to_cluster,
+        )
         return ScenarioPrediction(
             ta_physical_ids=ta_map,
             physical_id_set=final_ids,

@@ -71,6 +71,58 @@ def write_prediction_atomic(path: Path, prediction: dict[str, Any]) -> None:
         raise
 
 
+def _cleanup_stale_outputs(answer_root: Path) -> None:
+    answer_root.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        (answer_root / "done.txt").unlink(missing_ok=True)
+    for tmp_file in answer_root.rglob("*.tmp"):
+        if tmp_file.is_file():
+            with contextlib.suppress(OSError):
+                tmp_file.unlink(missing_ok=True)
+
+
+def _verify_and_repair_predictions(
+    *,
+    scenarios: list[tuple[str, Path, Path]],
+    answer_root: Path,
+    checkpoints: dict[str, dict[str, Any]],
+    ta_limit: int,
+) -> bool:
+    all_ok = True
+    for name, index_path, _ in scenarios:
+        pred_path = answer_root / name / "predict.json"
+        valid_ids: set[str] | None = None
+        with contextlib.suppress(Exception):
+            valid_ids = load_valid_id_set(index_path)
+
+        needs_repair = False
+        try:
+            loaded = json.loads(pred_path.read_text(encoding="utf-8"))
+            validate_prediction(loaded, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
+        except Exception as err:
+            logger.warning("场景 %s 磁盘回读校验失败，执行修复: %s", name, err)
+            needs_repair = True
+
+        if not needs_repair:
+            continue
+
+        repaired: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
+        ckpt = checkpoints.get(name)
+        if isinstance(ckpt, dict):
+            with contextlib.suppress(Exception):
+                cand = sanitize_prediction(ckpt, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
+                validate_prediction(cand, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
+                repaired = cand
+        try:
+            write_prediction_atomic(pred_path, repaired)
+            reloaded = json.loads(pred_path.read_text(encoding="utf-8"))
+            validate_prediction(reloaded, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
+        except Exception as err:
+            logger.error("场景 %s 磁盘修复回读仍失败: %s", name, err)
+            all_ok = False
+    return all_ok
+
+
 def mark_done(answer_root: Path) -> None:
     try:
         answer_root.mkdir(parents=True, exist_ok=True)
@@ -142,6 +194,7 @@ def run_scenarios(
     env = runtime_env or RuntimeEnv.from_environ()
     cfg = config or PipelineConfig.load()
 
+    _cleanup_stale_outputs(answer_root)
     all_scenarios = discover_scenarios(data_root)
     scenarios = (
         [s for s in all_scenarios if s[0] in scenario_filter]
@@ -151,16 +204,16 @@ def run_scenarios(
 
     if not scenarios:
         logger.error("未在 DATA_PATH 下发现场景: %s", data_root)
-        mark_done(answer_root)
         return 1, {}
 
-    answer_root.mkdir(parents=True, exist_ok=True)
     total = len(scenarios)
-    effective_max_budget = cfg.effective_max_budget_cny(total)
+    effective_max_budget, admission_budget, hard_fuse_budget = cfg.effective_budget_bounds(total)
     budget = BudgetTracker(
         max_budget_cny=effective_max_budget,
         total_time_limit_seconds=cfg.total_time_limit_seconds,
         safety_margin_ratio=cfg.budget_safety_margin,
+        effective_budget_override=admission_budget,
+        hard_fuse_cny=hard_fuse_budget,
     )
     llm_client: OpenAICompatClient | None = None
     if cfg.enable_llm and env.llm_configured:
@@ -171,13 +224,14 @@ def run_scenarios(
             timeout_seconds=float(cfg.llm.get("timeout_seconds", 120.0)),
             high_effort_timeout_seconds=float(cfg.llm.get("high_effort_timeout_seconds", 210.0)),
             max_retries=int(cfg.llm.get("max_retries", 2)),
-            max_inflight_requests=int(cfg.llm.get("max_inflight_requests", 4)),
+            max_inflight_requests=int(cfg.llm.get("max_inflight_requests", 8)),
         )
         logger.info(
-            "LLM enabled: models=%s max_budget=%.2f CNY (effective=%.2f) scenarios=%d workers=%d",
+            "LLM enabled: models=%s max_budget=%.2f CNY (effective=%.2f hard=%.2f) scenarios=%d workers=%d",
             env.openai_models,
             effective_max_budget,
             budget.effective_budget_cny,
+            budget.hard_fuse_cny,
             total,
             min(cfg.scenario_workers, total),
         )
@@ -239,6 +293,7 @@ def run_scenarios(
     unstarted_counter = total
     completed_spent_cny = 0.0
     active_allocs: dict[str, float] = {}
+    checkpoints: dict[str, dict[str, Any]] = {}
     failures = 0
     run_meta: dict[str, dict[str, Any]] = {}
 
@@ -246,6 +301,7 @@ def run_scenarios(
         nonlocal remaining_counter, unstarted_counter, completed_spent_cny
         target_dir = answer_root / name
         scenario_spent_reported = 0.0
+        ctx: ScenarioRunContext | None = None
         with state_lock:
             remaining = max(1, remaining_counter)
             unstarted = max(1, unstarted_counter)
@@ -316,6 +372,9 @@ def run_scenarios(
                 scenario_spent_reported = max(0.0, float(result.metadata.get("scenario_spent_cny", 0.0)))
             except (TypeError, ValueError):
                 scenario_spent_reported = 0.0
+            if ctx.checkpoint_prediction is not None:
+                with state_lock:
+                    checkpoints[name] = ctx.checkpoint_prediction.to_submission_dict()
             if result.metadata.get("mode") == "graph_build_failed":
                 empty_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
                 write_prediction_atomic(target_dir / "predict.json", empty_pred)
@@ -330,8 +389,10 @@ def run_scenarios(
                 valid_ids=valid_ids,
                 ta_evidence_limit=ta_limit,
             )
-            validate_prediction(cleaned, valid_ids=valid_ids)
+            validate_prediction(cleaned, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
             write_prediction_atomic(target_dir / "predict.json", cleaned)
+            with state_lock:
+                checkpoints[name] = cleaned
             meta = {
                 **result.metadata,
                 "submitted_ta": len(cleaned["ta_physical_ids"]),
@@ -341,29 +402,44 @@ def run_scenarios(
         except Exception as err:
             logger.error("场景 %s 运行失败:\n%s", name, traceback.format_exc())
             fallback_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
-            can_retry = not isinstance(err, (ValueError, json.JSONDecodeError, OSError))
-            if can_retry and budget.remaining_seconds >= max(20.0, 4.0 * remaining):
+            if ctx is not None and ctx.checkpoint_prediction is not None:
                 with contextlib.suppress(Exception):
-                    fallback_pred = _fallback_deterministic(
-                        scenario_name=name,
-                        index_path=index_path,
-                        data_dir=data_dir,
-                        config=cfg,
-                        runtime_env=env,
-                        budget=budget,
-                        baseline=baseline,
-                        ta_limit=ta_limit,
+                    valid_ids = load_valid_id_set(index_path)
+                    cand = sanitize_prediction(
+                        ctx.checkpoint_prediction.to_submission_dict(),
+                        valid_ids=valid_ids,
+                        ta_evidence_limit=ta_limit,
                     )
+                    validate_prediction(cand, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
+                    fallback_pred = cand
+            else:
+                can_retry = not isinstance(err, (ValueError, json.JSONDecodeError, OSError))
+                if can_retry and budget.remaining_seconds >= max(20.0, 4.0 * remaining):
+                    with contextlib.suppress(Exception):
+                        fallback_pred = _fallback_deterministic(
+                            scenario_name=name,
+                            index_path=index_path,
+                            data_dir=data_dir,
+                            config=cfg,
+                            runtime_env=env,
+                            budget=budget,
+                            baseline=baseline,
+                            ta_limit=ta_limit,
+                        )
+            with state_lock:
+                checkpoints[name] = fallback_pred
             with contextlib.suppress(Exception):
                 write_prediction_atomic(target_dir / "predict.json", fallback_pred)
             return name, True, {
                 "error": True,
+                "scenario_spent_cny": round(max(scenario_spent_reported, budget.scenario_spent_cny(name)), 6),
                 "fallback_ids": len(fallback_pred.get("physical_id_set", [])),
             }
         finally:
+            actual_spent = max(scenario_spent_reported, budget.scenario_spent_cny(name))
             with state_lock:
                 active_allocs.pop(name, None)
-                completed_spent_cny += scenario_spent_reported
+                completed_spent_cny += actual_spent
                 remaining_counter = max(0, remaining_counter - 1)
 
     try:
@@ -388,8 +464,17 @@ def run_scenarios(
         if graph_pool is not None:
             graph_pool.shutdown(wait=True, cancel_futures=False)
 
-    mark_done(answer_root)
-    logger.info("Finished all scenarios. Budget snapshot: %s", budget.snapshot())
+    verified_all = _verify_and_repair_predictions(
+        scenarios=scenarios,
+        answer_root=answer_root,
+        checkpoints=checkpoints,
+        ta_limit=ta_limit,
+    )
+    if verified_all:
+        mark_done(answer_root)
+    else:
+        failures += 1
+    logger.info("Finished all scenarios. verified=%s Budget snapshot: %s", verified_all, budget.snapshot())
     return (1 if failures else 0), run_meta
 
 
@@ -401,13 +486,11 @@ def main() -> int:
     answer_root = Path(env.answer_path)
     if not env.data_path:
         print("[runner] DATA_PATH 未设置", file=sys.stderr)
-        mark_done(answer_root)
         return 1
     data_root = Path(env.data_path)
     try:
         if not data_root.is_dir():
             print(f"[runner] DATA_PATH 不是目录: {data_root}", file=sys.stderr)
-            mark_done(answer_root)
             return 1
         exit_code, _ = run_scenarios(data_root=data_root, answer_root=answer_root, runtime_env=env)
         return exit_code
@@ -419,8 +502,6 @@ def main() -> int:
             sep="\n",
             file=sys.stderr,
         )
-        with contextlib.suppress(Exception):
-            mark_done(answer_root)
         return 1
 
 

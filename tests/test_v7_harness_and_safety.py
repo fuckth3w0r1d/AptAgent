@@ -26,8 +26,8 @@ class TestV7HarnessAndSafety(unittest.TestCase):
     def test_adaptive_budget_tiers_and_atomic_concurrency(self) -> None:
         cfg = PipelineConfig.load(profile="default", environ={})
         self.assertAlmostEqual(cfg.effective_max_budget_cny(3), 3.0)
-        self.assertAlmostEqual(cfg.effective_max_budget_cny(21), 21.0)
-        self.assertAlmostEqual(cfg.effective_max_budget_cny(30), 21.0)
+        self.assertAlmostEqual(cfg.effective_max_budget_cny(21), 20.0)
+        self.assertAlmostEqual(cfg.effective_max_budget_cny(30), 20.0)
 
         cfg_explicit = PipelineConfig.load(profile="default", environ={"AGENT_BUDGET_CNY": "5.5"})
         self.assertAlmostEqual(cfg_explicit.effective_max_budget_cny(21), 5.5)

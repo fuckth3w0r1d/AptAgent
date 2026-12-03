@@ -7,15 +7,19 @@ from datetime import UTC, datetime
 from typing import Any
 
 _PS_ENCODED_CMD_RE = re.compile(
-    r"powershell(?:\.exe)?\b.*?-e(?:c|nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{16,})",
+    r"(?:powershell|pwsh)(?:\.exe)?\b.*?(?:^|\s)[-/]e(?:c|nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{16,})",
+    re.IGNORECASE,
+)
+_PS_FLAG_ENCODED_RE = re.compile(
+    r"(?:^|\s)[-/](?:enc(?:odedcommand)?|ec)\s+([A-Za-z0-9+/=]{16,})",
     re.IGNORECASE,
 )
 
 
 def decode_ps_encoded_command(text: str) -> str:
-    if not text or "powershell" not in text.lower():
+    if not text:
         return ""
-    m = _PS_ENCODED_CMD_RE.search(text)
+    m = _PS_ENCODED_CMD_RE.search(text) or _PS_FLAG_ENCODED_RE.search(text)
     if not m:
         return ""
     padded = m.group(1).strip()
