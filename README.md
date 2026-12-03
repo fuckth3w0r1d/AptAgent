@@ -49,15 +49,15 @@ uv run --env-file .env python scripts/evaluate_all.py \
   --data-dir train --output-dir .local-output/train_online \
   --profile default --patch configs/profiles/leave_one_out.json
 
-# 构建并评测完整背景留出集（6 场景）与高难度非饱和压测集（12 场景）
-uv run python scripts/build_holdout_eval.py
-uv run python scripts/build_hard_b_eval.py
-make eval DATA_DIR=data/holdout_fullbg PROFILE=default
-make eval DATA_DIR=data/eval_hard_b PROFILE=rule_only
+# 构建并校验 21 场景权威基准（严格官方 6 类日志格式、零 A 榜背景重叠）
+# 拆分为 data/bench_dev（14 场景调试集）与 data/bench_blind（7 场景黑盒锁死验收集）
+uv run python scripts/build_authoritative_bench.py
+make eval DATA_DIR=data/bench_dev PROFILE=rule_only
+make eval DATA_DIR=data/bench_blind PROFILE=rule_only
 
 # 运行 Oracle 反事实消融，定量拆分检出率、误报与 TA 归因瓶颈
 uv run python scripts/oracle_ablation.py \
-  --data-dir data/eval_hard_b --pred-dir .local-output/hard_b_online
+  --data-dir data/bench_dev --pred-dir .local-output/bench_dev_rule_only
 
 # 构建并导出线上提交镜像（{IMAGE_NAME}_{TAG}.tar）
 make package IMAGE_NAME=apt-agent TAG=v11 TARGET_PLATFORM=linux/amd64

@@ -177,9 +177,11 @@ class ModelRouter:
         if effort_override:
             desired = effort_override.strip().lower()
         else:
+            canonical = get_model_spec(model).name
             desired = (
                 role_cfg.model_reasoning_effort.get(model.strip().lower())
                 or role_cfg.model_reasoning_effort.get(base)
+                or role_cfg.model_reasoning_effort.get(canonical)
                 or role_cfg.reasoning_effort
                 or "low"
             )
