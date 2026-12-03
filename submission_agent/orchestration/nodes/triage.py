@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+import math
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
+from submission_agent.context.assembler import build_triage_messages
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, model_family
+from submission_agent.llm.structured import normalize_verdict
+from submission_agent.orchestration.state import InvestigationState, TriageOutcome
+from submission_agent.utils.logging_utils import get_logger
+
+logger = get_logger("aptagent.orchestration.triage")
+
+
+def _select_triage_k(state: InvestigationState) -> int:
+    rem_s = state.remaining_seconds()
+    rem_b = state.remaining_budget()
+    if state.is_compact and state.graph is not None and len(state.graph.clusters) <= 4:
+        return 3 if (rem_s > 90.0 and rem_b >= 0.08) else 1
+    if state.tier == 1 and rem_s > 140.0 and rem_b >= 0.16:
+        return 4
+    if rem_s > 85.0 and rem_b >= 0.08:
+        return 3
+    return 1
+
+
+def triage_node(state: InvestigationState) -> InvestigationState:
+    graph = state.graph
+    basket = state.basket
+    toolbox = state.toolbox
+    router = state.router
+    if graph is None or basket is None or toolbox is None or router is None or not state.can_use_llm:
+        return state
+    if not state.initial_clusters:
+        state.triage = TriageOutcome(status="empty_clusters")
+        return state
+
+    k = _select_triage_k(state)
+    message_batches: list[list[dict[str, str]]] = []
+    for sample_idx in range(k):
+        use_supp = (k >= 4 and sample_idx in {1, 2}) or (k == 3 and sample_idx == 1)
+        msgs = build_triage_messages(
+            graph=graph,
+            basket=basket,
+            initial_clusters=state.initial_clusters,
+            is_compact=state.is_compact,
+            pid_to_clusters=toolbox.pid_to_clusters,
+            max_compact_events=state.max_events,
+            shuffle_tail_seed=None if sample_idx == 0 else (17 + sample_idx * 31),
+            fixed_head=35,
+            supplemental_focus=use_supp,
+        )
+        message_batches.append(msgs)
+
+    fam_seq = (
+        [FAMILY_DEEPSEEK, FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
+        if k >= 4
+        else [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
+    )
+    panel = router.pick_diverse_panel("triage", count=k, strong_tier=False, family_sequence=fam_seq)
+    stage_deadline = min(
+        state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
+        time.monotonic() + 75.0,
+    )
+    valid_cids = set(basket.visible_cluster_ids)
+
+    def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
+        mdl = panel[slot_idx] if slot_idx < len(panel) else None
+        fam = model_family(mdl or "")
+        eff = "none" if (fam == FAMILY_DEEPSEEK and slot_idx == 1) else "low"
+        res = router.call_structured(
+            role="triage",
+            messages=message_batches[slot_idx],
+            model=mdl,
+            effort_override=eff,
+            max_tokens_override=2048 if eff == "none" else 4096,
+            scenario_budget_remaining_cny=state.remaining_budget(),
+            max_wait_seconds=65.0,
+            deadline=stage_deadline,
+            scenario_name=graph.scenario_name,
+            valid_clusters=valid_cids,
+            allow_fallback=True,
+            allow_repair=True,
+        )
+        state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
+        return res.ok, res.data, res.cost_cny
+
+    raw_results: list[tuple[bool, dict[str, object], float]] = []
+    if len(message_batches) == 1:
+        raw_results.append(_run_slot(0))
+    else:
+        with ThreadPoolExecutor(max_workers=len(message_batches)) as pool:
+            futs = [pool.submit(_run_slot, i) for i in range(len(message_batches))]
+            for fut in futs:
+                try:
+                    raw_results.append(fut.result())
+                except Exception:
+                    raw_results.append((False, {}, 0.0))
+
+    attack_votes = 0
+    benign_votes = 0
+    confirm_votes: Counter[str] = Counter()
+    suspect_votes: Counter[str] = Counter()
+    attack_summaries: list[tuple[float, str]] = []
+    benign_confs: list[float] = []
+
+    for ok, data, _ in raw_results:
+        if not ok or not isinstance(data, dict):
+            continue
+        verdict = normalize_verdict(data.get("verdict"))
+        if verdict not in {"attack", "benign"}:
+            continue
+        try:
+            conf = float(data.get("confidence", 0.85))
+        except (TypeError, ValueError):
+            conf = 0.85
+        summary = str(data.get("attack_summary") or data.get("attack_chain_summary") or "").strip()
+        if verdict == "benign":
+            benign_votes += 1
+            benign_confs.append(conf)
+            continue
+        raw_conf = data.get("confirmed_clusters") or data.get("selected_clusters") or []
+        raw_susp = data.get("suspect_clusters") or data.get("borderline_clusters") or []
+        conf_clusters, _ = basket.resolve_clusters(raw_conf)
+        susp_clusters, _ = basket.resolve_clusters(raw_susp)
+        if not conf_clusters and not susp_clusters:
+            continue
+        attack_votes += 1
+        if summary:
+            attack_summaries.append((conf, summary))
+        for c in conf_clusters:
+            confirm_votes[c.cluster_id] += 1
+        for c in susp_clusters:
+            suspect_votes[c.cluster_id] += 1
+
+    total_valid = attack_votes + benign_votes
+    if total_valid == 0:
+        state.triage = TriageOutcome(status="failed")
+        return state
+
+    is_attack = attack_votes >= 2 if total_valid >= 2 else attack_votes >= 1
+    if not is_attack:
+        all_leads = [
+            cid
+            for cid, _ in sorted(
+                (confirm_votes + suspect_votes).items(),
+                key=lambda item: (-item[1], item[0]),
+            )
+        ]
+        avg_b = sum(benign_confs) / len(benign_confs) if benign_confs else 0.85
+        min_valid_fast = min(k, 3)
+        if state.strong_signal_clusters or attack_votes >= 1 or total_valid < min_valid_fast:
+            state.triage = TriageOutcome(
+                status="benign_strong_check",
+                attack_votes=attack_votes,
+                benign_votes=benign_votes,
+                total_valid=total_valid,
+                lead_cluster_ids=all_leads,
+                confidence=avg_b,
+            )
+        else:
+            state.triage = TriageOutcome(
+                status="benign",
+                attack_votes=attack_votes,
+                benign_votes=benign_votes,
+                total_valid=total_valid,
+                lead_cluster_ids=all_leads,
+                confidence=avg_b,
+            )
+    else:
+        cluster_thresh = max(2, math.ceil(attack_votes / 2)) if attack_votes >= 2 else 1
+        ranked_confirm = sorted(confirm_votes.items(), key=lambda item: (-item[1], item[0]))
+        consensus_ids = [cid for cid, cnt in ranked_confirm if cnt >= cluster_thresh]
+        if not consensus_ids:
+            ranked_any = sorted((confirm_votes + suspect_votes).items(), key=lambda item: (-item[1], item[0]))
+            consensus_ids = [cid for cid, _ in ranked_any[:2]]
+        consensus_set = set(consensus_ids)
+        consensus_clusters = [c for cid in consensus_ids if (c := graph.get_cluster(cid)) is not None]
+        lead_ids = [
+            cid
+            for cid, _ in sorted((confirm_votes + suspect_votes).items(), key=lambda item: (-item[1], item[0]))
+            if cid not in consensus_set
+        ]
+        attack_summaries.sort(key=lambda item: -item[0])
+        state.triage = TriageOutcome(
+            status="attack",
+            attack_votes=attack_votes,
+            benign_votes=benign_votes,
+            total_valid=total_valid,
+            consensus_clusters=consensus_clusters,
+            lead_cluster_ids=lead_ids,
+            summary=attack_summaries[0][1] if attack_summaries else "",
+            confidence=sum(c for c, _ in attack_summaries) / len(attack_summaries) if attack_summaries else 0.85,
+        )
+
+    logger.info(
+        "[%s] Triage status=%s attack=%d/%d consensus=%s leads=%s",
+        graph.scenario_name,
+        state.triage.status,
+        state.triage.attack_votes,
+        state.triage.total_valid,
+        [c.cluster_id for c in state.triage.consensus_clusters],
+        state.triage.lead_cluster_ids[:6],
+    )
+    return state

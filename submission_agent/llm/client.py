@@ -38,16 +38,14 @@ _EXPECTED_JSON_KEYS = frozenset(
 )
 _UNSUPPORTED_MODEL_RE = re.compile(
     r"model.*(?:not\s+found|does\s+not\s+exist|unsupported|not\s+supported|unavailable|invalid)"
-    r"|(?:supported\s+api\s+model\s+names|unknown\s+model|model_not_found)",
+    r"|(?:supported\s+api\s+model\s+names|unknown\s+model|model_not_found|model_not_in_group|不提供模型)",
     re.IGNORECASE,
 )
+_CONCURRENT_LIMIT_RE = re.compile(r"limit\s+of\s+(\d+)\s+concurrent", re.IGNORECASE)
 
 
 def _model_provider_group(model_name: str) -> str:
-    base = model_name.strip().lower().rsplit("/", 1)[-1]
-    if base.startswith("hy"):
-        return "tencent"
-    return "cloudrouter"
+    return model_name.strip().lower().rsplit("/", 1)[-1]
 
 
 def _is_unsupported_model_error(status: int, detail: str) -> bool:
@@ -103,11 +101,39 @@ class OpenAICompatClient:
         self.high_effort_timeout_seconds = max(self.timeout_seconds, float(high_effort_timeout_seconds))
         self.max_retries = max(0, int(max_retries))
         self._state_lock = threading.Lock()
-        self._inflight_sem = threading.Semaphore(max(1, int(max_inflight_requests)))
+        self._inflight_cond = threading.Condition()
+        self._max_inflight = max(1, int(max_inflight_requests))
+        self._inflight_count = 0
         self.unavailable_models: set[str] = set()
         self._provider_cooldown_until: dict[str, float] = {}
         self._no_stream_options_models: set[str] = set()
         self._no_stream_models: set[str] = set()
+
+    def _acquire_inflight_slot(self, timeout: float) -> bool:
+        end = time.monotonic() + max(0.0, timeout)
+        with self._inflight_cond:
+            while self._inflight_count >= self._max_inflight:
+                rem = end - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._inflight_cond.wait(timeout=rem)
+            self._inflight_count += 1
+            return True
+
+    def _release_inflight_slot(self) -> None:
+        with self._inflight_cond:
+            self._inflight_count = max(0, self._inflight_count - 1)
+            self._inflight_cond.notify()
+
+    def _shrink_inflight_limit(self, detail: str) -> None:
+        m = _CONCURRENT_LIMIT_RE.search(detail)
+        parsed_limit = int(m.group(1)) if m else 0
+        with self._inflight_cond:
+            prev = self._max_inflight
+            new_lim = max(1, min(prev, parsed_limit)) if parsed_limit >= 1 else max(2, prev // 2)
+            if new_lim < prev:
+                self._max_inflight = new_lim
+                logger.info("Adaptive LLM concurrency reduced: %d -> %d", prev, new_lim)
 
     def is_model_unavailable(self, model_name: str) -> bool:
         key = model_name.strip().lower()
@@ -247,8 +273,8 @@ class OpenAICompatClient:
                 )
 
                 sem_wait = max(1.0, pre_rem - 5.0)
-                if not self._inflight_sem.acquire(timeout=sem_wait):
-                    logger.warning("Skipping LLM call: inflight semaphore wait exceeded %.1fs.", sem_wait)
+                if not self._acquire_inflight_slot(sem_wait):
+                    logger.warning("Skipping LLM call: inflight slot wait exceeded %.1fs.", sem_wait)
                     return CallOutcome(response=None, timed_out=False, error="semaphore_timeout")
 
                 try:
@@ -374,6 +400,8 @@ class OpenAICompatClient:
                             cur_effort = "low"
                             compat_switches += 1
                             continue
+                    if status == 429 and "concurrent" in detail_low:
+                        self._shrink_inflight_limit(detail)
                     if 400 <= status < 500 and status != 429:
                         if _is_unsupported_model_error(status, detail):
                             self.mark_model_unavailable(model_key)
@@ -430,7 +458,7 @@ class OpenAICompatClient:
                         logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
                         return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 finally:
-                    self._inflight_sem.release()
+                    self._release_inflight_slot()
 
                 if retry_count < self.max_retries:
                     if self.budget.is_hard_fused():

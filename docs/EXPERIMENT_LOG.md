@@ -226,3 +226,57 @@ v10 针对实战 B 榜 21 场景大规模未知环境与历史波动根因实施
 - **断网只读冒烟测试（`--network none` + `/data:ro`）**：
   - `train/`（3 场景）：`verified=True`，输出目录仅含各场景 `predict.json` 与 0 字节 `done.txt`，官方评分器 `scoring/score_predictions_v2.py` 全量 `status=ok`，离线兜底均分 **95.00**（`apt28` 100.00 / `apt29-adfs` 100.00 / `uat4356` 85.00，75/75 TP、0 FP、23/23 步骤）。
   - `data/external/v4_blind_sim/`（4 场景）：`verified=True`，输出目录严格纯净，全量 `status=ok`，离线兜底均分 **71.16**（`blind-pure-benign-enterprise` 100.00、`blind-web-rce-lateral-dc` 100.00、`blind-delayed-task-multistage` 84.63；零规则纯 LOTL 场景 `blind-zero-p0-smtp-lotl` 离线保守为 0.00，联机 3 轮均为 100.00）。
+
+
+## 8. AptAgent v11 完整版（五层解耦架构 + 全量无损存储 + 显式状态机编排 + 盲区审计与红蓝对抗）评测记录
+
+AptAgent v11 完成五层单向无环架构构建（`app/`、`orchestration/`、`context/`、`env/`、`parsers/`、`detectors/`、`tools/`、`llm/`），集成异构多源解析（新增 `auditd` 序列聚合、IIS W3C 动态列头、Suricata/Wazuh 告警、Apache/Nginx 错误日志及增强型 Windows XML URL/IP 提取）、全量无损 `ScenarioTelemetryStore`、软先验跨场景基线与实体稀缺度/周期节律识别、三类有状态序列检测器、五类跨源因果桥、Core Witness 与 Ambient 证据分离、`ToolSpec`/`ToolRegistry` 八工具体系、`StateGraph` 八节点状态机（含 `BlindspotRawAuditNode` 与 `ChallengeNode`）、渐进式 DFIR 领域知识、账本优先上下文压缩、三家族官方 5 模型路由与全量语义 TA 池多样化 Borda 选证。
+
+本地测试使用非饱和高难度基准 `data/eval_hard_b/`（12 个完整背景压测场景，含 3 个强抗干扰纯良性场景、2 个零规则纯 LOTL 场景、2 个共享 C2 模板场景、慢速 3 跳横向、非标准通道与多簇旁观干扰），在线联机评测统一手动注入 `OPENAI_MODEL='["deepseek-v4.1-flash","glm-5.3","glm-5.3-flash"]'` 模拟赛事平台多家族组合（`deepseek-v4.1-flash` 为主力，`glm-5.3` 与 `glm-5.3-flash` 为辅助）。
+
+### 8.1 单元测试、静态检查与外部异构场景兼容性
+
+- **静态检查与单元测试**：`make lint`（`ruff check`）零告警；`make test` 按架构层级组织的 7 套测试集共 **31/31** 项全部通过（耗时 `0.06s`）。
+- **外部 50 场景解析与存储覆盖校验**：遍历 `data/external/` 全部 50 个外部场景实现 **0 崩溃**；全部 8 个异构真实攻击场景（`ext-cc002` 至 `ext-cc020`，涵盖 `auditd`、Nikto Web、勒索软件、SSH 爆破、Python PTY、Systemd 持久化与 `WinPS:4104` Shellcode）在 `ScenarioTelemetryStore` 中实现 **100% 金标覆盖（`37/37`）**。
+- **单场景存储内存实测**：`train/uat4356`（409,495 条原始日志）全量入库 `ScenarioTelemetryStore` 常驻内存增量为 **126.0 MB**（低于 180 MB 控制门禁）。
+
+### 8.2 全量离线与在线基准汇总（对比冻结 v10 基线）
+
+| 评测基准集 | 场景数 | 冻结 v10 离线 (`rule_only`) | v11 离线 (`rule_only`) | **v11 在线联机** | 在线 F1_ID (TP/FP/FN) | 在线步骤覆盖 | 在线墙钟 (s) | 在线费用 (元) |
+| --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| A 榜 `train/`（`leave_one_out`） | 3 | 95.00 | **95.00** | **95.00** | **75 / 0 / 0** | **23/23 (100%)** | 209.3 | 1.6946 |
+| 完整背景留出集 `data/holdout_fullbg/`（`default`） | 6 | 94.10 | **97.63** (+3.53) | **98.64** | **80 / 0 / 0** | **24/24 (100%)** | 288.3 | 2.0836 |
+| 盲测仿真集 `data/external/v4_blind_sim/`（`leave_one_out`） | 4 | — | **70.48** | **100.00** | **18 / 0 / 0** | **13/13 (100%)** | 129.3 | 0.3313 |
+| 高难度非饱和压测集 `data/eval_hard_b/`（`leave_one_out`） | 12 | 57.96 | **88.68** (+30.72) | **98.48** (+40.52) | **68 / 0 / 1** | **37/37 (100%)** | 612.4 | 2.6186 |
+| **全部 25 场景在线合计** | **25** | — | — | **98.37（加权）** | **241 / 0 / 1（0 FP）** | **97/97 (100%)** | **1239.3** | **6.7281** |
+
+### 8.3 高难度非饱和基准 `data/eval_hard_b/`（12 场景 LOO）明细与 Oracle 消融
+
+| 场景名称 | 冻结 v10 离线 | v11 离线 | **v11 在线** | 在线 F1_TA (h/s/g) | 在线 F1_ID (TP/FP/FN) | 在线步骤 | 在线费用 (元) |
+| --- | ---: | ---: | ---: | --- | --- | --- | ---: |
+| `hb-benign-admin-ps-winrm`（纯良性） | 0.00 | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 0.1097 |
+| `hb-benign-vendor-mail-diag`（纯良性） | 100.00 | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 0.0495 |
+| `hb-benign-vuln-scan-patch`（纯良性） | 100.00 | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 0.2373 |
+| `hb-multi-cluster-bystander` | 90.00 | 90.00 | **100.00** | 1.000 (4/4/4) | 1.000 (5/0/0) | 3/3 | 0.2874 |
+| `hb-noisy-host-process-hijack` | 29.88 | 100.00 | **98.67** | 1.000 (4/4/4) | 0.933 (7/0/1) | 4/4 | 0.2994 |
+| `hb-persist-service-wmi-smb` | 73.11 | 96.22 | **100.00** | 1.000 (6/6/6) | 1.000 (10/0/0) | 5/5 | 0.3280 |
+| `hb-shared-c2-pattern-a` | 92.50 | 92.50 | **92.50** | 0.750 (3/3/5) | 1.000 (7/0/0) | 4/4 | 0.2352 |
+| `hb-shared-c2-pattern-b` | 92.50 | 92.50 | **96.67** | 0.889 (4/4/5) | 1.000 (7/0/0) | 4/4 | 0.2722 |
+| `hb-slow-lateral-3hop` | 94.00 | 97.27 | **97.27** | 0.909 (5/5/6) | 1.000 (7/0/0) | 4/4 | 0.2238 |
+| `hb-stealth-linux-lotl`（零规则纯 LOTL） | 0.00 | 0.00 | **96.67** | 0.889 (4/4/5) | 1.000 (10/0/0) | 4/4 | 0.2092 |
+| `hb-stealth-nonstd-channel` | 0.00 | 100.00 | **100.00** | 1.000 (5/5/5) | 1.000 (9/0/0) | 4/4 | 0.1782 |
+| `hb-stealth-win-living-off-land` | 23.51 | 95.71 | **100.00** | 1.000 (4/4/4) | 1.000 (6/0/0) | 4/4 | 0.1887 |
+| **MEAN（12 场景）** | **57.96** | **88.68** | **98.48** | — | **68 / 0 / 1** | **37/37** | **2.6186** |
+
+- **Oracle 反事实消融对比**：在 `data/eval_hard_b/` 离线预测上，v11 的误报扣分 `O2-NoFP` 从 v10 的显著损失降至 **+0.00（零误报）**，剩余差距全部集中在零规则纯 LOTL 场景（`O1-Bin = +5.42`）与次级战术归因（`O5-TAId = +5.40`）；开启在线多代理编排后，`hb-stealth-linux-lotl` 跃升至 `96.67`（`10/0/0`），次级 TA 归因全面补齐，推动总分从 `88.68` 净增 `+9.80` 至 **`98.48`**。
+
+### 8.4 21 场景合并压力测试与 Docker 官方契约验收
+
+- **21 场景合并离线压力测试**（`train/` 3 景 + `data/holdout_fullbg/` 6 景 + `data/eval_hard_b/` 12 景，合计约 640 万条原始日志，去先验 `leave_one_out`）：
+  - 21 场景均分 **`92.14`**（零模型调用），全部 4 个纯良性场景均为 **`100.00`**，21 场景累计 **`0 FP`**；
+  - `hb-shared-c2-pattern-a` 与 `hb-shared-c2-pattern-b` 在 21 场景大池中均稳定保持 `92.50`（`7/0/0`），未出现跨场景模板互相抵消；
+  - 总墙钟耗时 **`364.68s`**（约 6 分钟，留足 49 分钟在线推理裕度），3 并发进程树峰值 RSS **`1.30 GB`**、`Swaps: 0`。
+- **Docker 容器官方契约验收**：
+  - 成功构建 `linux/amd64` 镜像 `apt-agent:v11`（构建上下文 `1.93 MB`，耗时 `3.5s`）；
+  - 元数据与镜像纯净度核查通过：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`，`/opt/contest` 仅含 `configs/` 与 `submission_agent/`，无任何 `.env` 或调试文件泄露；
+  - 断网只读冒烟测试（`--network none` + `/data:ro` 挂载 `v4_blind_sim/`）：退出码 `0`、`verified=True`，`ANSWER_PATH` 仅包含各场景 `predict.json` 与 0 字节 `done.txt`，全部通过官方评分器 `scoring/score_predictions_v2.py` 校验。

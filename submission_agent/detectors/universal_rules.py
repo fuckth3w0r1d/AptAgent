@@ -4,8 +4,12 @@ import re
 from dataclasses import dataclass
 from urllib.parse import unquote_plus
 
-from submission_agent.novelty.templates import ip_class
-from submission_agent.schema import CandidateHit, NormalizedEvent, decode_ps_encoded_command
+from submission_agent.schema import (
+    CandidateHit,
+    NormalizedEvent,
+    decode_ps_encoded_command,
+    ip_class,
+)
 
 _PS_SUSPICIOUS_DECODED_RE = re.compile(
     r"(?:downloadstring|downloadfile|invoke-expression|\biex\b|invoke-webrequest|\biwr\b|"
@@ -37,6 +41,7 @@ _SUSPICIOUS_DLL_PATH_RE = re.compile(
     r"(?:\\users\\|\\temp\\|\\appdata\\|\\programdata\\|\\public\\|\\downloads\\).*\.dll$",
     re.IGNORECASE,
 )
+_JNA_TEMP_DLL_RE = re.compile(r"/appdata/local/temp/jna-\d+/jna\d+\.dll$", re.IGNORECASE)
 _SUSPICIOUS_LINUX_EXEC_PATH_RE = re.compile(
     r"^(?:/dev/shm/|/tmp/|/var/tmp/)",
     re.IGNORECASE,
@@ -173,6 +178,7 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "PERSIST_RARE_WIN_SERVICE",
         "COLLECT_ARCHIVE_SENSITIVE",
         "C2_DNS_TUNNEL_SUSPICIOUS",
+        "C2_BITS_EXTERNAL_TRANSFER",
         "RECON_WEB_SCAN_BURST",
     }
 )
@@ -327,11 +333,20 @@ def _is_same_appdata_bundle(image_path: str, dll_path: str) -> bool:
     dll = dll_path.replace("\\", "/").lower()
     if any(tok in dll for tok in ("/temp/", "/tmp/", "/downloads/", "/public/")):
         return False
-    if "/appdata/" not in img or "/appdata/" not in dll:
+    if "/appdata/" not in dll:
         return False
-    img_parts = [p for p in img.split("/appdata/", 1)[1].split("/") if p]
     dll_parts = [p for p in dll.split("/appdata/", 1)[1].split("/") if p]
-    return len(img_parts) >= 3 and len(dll_parts) >= 3 and img_parts[:2] == dll_parts[:2]
+    if len(dll_parts) < 3:
+        return False
+    if "/appdata/" in img:
+        img_parts = [p for p in img.split("/appdata/", 1)[1].split("/") if p]
+        return len(img_parts) >= 3 and img_parts[:2] == dll_parts[:2]
+    for pfx in ("/program files/", "/program files (x86)/"):
+        if pfx in img:
+            pf_parts = [p for p in img.split(pfx, 1)[1].split("/") if p]
+            if pf_parts and pf_parts[0] == dll_parts[1]:
+                return True
+    return False
 
 
 def _has_external_ip(text: str) -> bool:
@@ -547,6 +562,8 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         patterns=_rx(
             r"\b(?:tar|zip|7z|rar)\b.*(?:/tmp/|/dev/shm/|/var/tmp/|\\temp\\|\\public\\).*(?:/etc/|/home/|/var/www/|shadow|finance|secret|backup|\.sql\b|users\\)",
             r"\bcompress-archive\b.*(?:\\temp\\|\\public\\|\\appdata\\)",
+            r"\bmakecab(?:\.exe)?\b.*(?:\\temp\\|\\public\\|\\programdata\\)",
+            r"\b(?:mysqldump|pg_dump)(?:\.exe)?\b.*(?:\\temp\\|\\public\\|/tmp/|/dev/shm/)",
         ),
     ),
     UniversalRule(
@@ -569,6 +586,10 @@ _CMD_EVENT_TYPES = frozenset(
         "WinSec:4688",
         "WinPS:4104",
         "bash_history",
+        "auditd:SYSCALL",
+        "auditd:EXECVE",
+        "auditd:PROCTITLE",
+        "auditd:USER_CMD",
     }
 )
 
@@ -646,7 +667,7 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
             )
         return hits
 
-    if et in {"Sysmon:19", "Sysmon:20", "Sysmon:21"}:
+    if et in {"Sysmon:19", "Sysmon:20", "Sysmon:21", "WinWMI:5861"}:
         hits.append(
             CandidateHit(
                 physical_id=event.physical_id,
@@ -657,6 +678,53 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 reason=f"WMI permanent event subscription activity ({et})",
             )
         )
+        return hits
+
+    if et in {"WinApp:1040", "WinApp:1042"}:
+        msi_text = f"{event.url} {event.target_path} {event.command_line}"
+        if _has_external_url_or_ip(msi_text):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="INIT_REMOTE_MSI_INSTALL",
+                    score=0.91 if _has_external_ip(msi_text) else 0.88,
+                    tactics=("TA0001", "TA0002"),
+                    reason=f"Remote MSI package installation via MsiInstaller: {msi_text[:120]}",
+                )
+            )
+        return hits
+
+    if et == "WinBits:59":
+        bits_text = f"{event.url} {event.target_path} {event.command_line}"
+        if _has_external_url_or_ip(bits_text):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="C2_BITS_EXTERNAL_TRANSFER",
+                    score=0.82,
+                    tactics=("TA0011",),
+                    reason=f"External BITS transfer job: {bits_text[:120]}",
+                )
+            )
+        return hits
+
+    if et == "WinSec:5145":
+        tgt_low = (event.target_path or "").lower()
+        if any(sh in tgt_low for sh in ("\\admin$", "\\c$")) and any(
+            tgt_low.endswith(ext) for ext in (".exe", ".dll", ".ps1", ".bat", ".vbs", ".msi")
+        ):
+            hits.append(
+                CandidateHit(
+                    physical_id=event.physical_id,
+                    detector="universal_rules",
+                    rule_id="LATERAL_SMB_ADMIN_SHARE",
+                    score=0.88,
+                    tactics=("TA0008",),
+                    reason=f"Executable/script accessed over administrative SMB share (5145): {event.target_path[:120]}",
+                )
+            )
         return hits
 
     if et == "WinSec:4768":
@@ -946,12 +1014,19 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                         reason=f"Web script dropped into web root: {event.target_path[:120]}",
                     )
                 )
-            img_base = event.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            img_norm = event.image_path.replace("\\", "/").lower()
+            img_base = img_norm.rsplit("/", 1)[-1]
+            is_pf_app_sys_dll_write = (
+                et in {"eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}
+                and img_norm.startswith(("c:/program files/", "c:/program files (x86)/"))
+                and tgt_norm.startswith(("c:/windows/system32/", "c:/windows/syswow64/"))
+            )
             if (
                 tgt_norm.startswith("c:/windows/")
                 and not tgt_norm.startswith(_BENIGN_SYS_WRITE_PREFIXES)
                 and tgt_norm.endswith((".dll", ".exe"))
                 and img_base not in _SYS_BIN_OS_WRITERS
+                and not is_pf_app_sys_dll_write
             ):
                 hits.append(
                     CandidateHit(
@@ -985,9 +1060,15 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
 
     if et in {"eCAR:MODULE:LOAD", "Sysmon:7"}:
         tgt_low = event.target_path.replace("/", "\\").lower()
+        tgt_slash = event.target_path.replace("\\", "/").lower()
+        img_slash = event.image_path.replace("\\", "/").lower()
+        is_pf_jna = img_slash.startswith(("c:/program files/", "c:/program files (x86)/")) and bool(
+            _JNA_TEMP_DLL_RE.search(tgt_slash)
+        )
         if (
             _SUSPICIOUS_DLL_PATH_RE.search(event.target_path)
             and "\\programdata\\microsoft\\windows defender\\" not in tgt_low
+            and not is_pf_jna
             and not _is_same_appdata_bundle(
                 event.image_path,
                 event.target_path,

@@ -1,0 +1,542 @@
+from __future__ import annotations
+
+import array
+import bisect
+import re
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from submission_agent.parsers.index_loader import (
+    _iter_xml_event_blocks,
+    is_bash_history_path,
+    parse_bash_history_file,
+    resolve_data_path,
+)
+from submission_agent.parsers.registry import load_events_by_ids
+from submission_agent.schema import NormalizedEvent, decode_ps_encoded_command
+
+_TOKEN_RE = re.compile(r"[a-z0-9_.:/-]{3,}")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_STOP_TOKENS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "windows",
+        "system32",
+        "program",
+        "files",
+        "users",
+        "microsoft",
+        "local",
+        "example",
+        "ecar",
+        "sysmon",
+        "winsec",
+        "zeek",
+        "process",
+        "create",
+        "terminate",
+        "file",
+        "read",
+        "write",
+        "open",
+        "load",
+        "module",
+        "flow",
+        "connect",
+        "tcp",
+        "udp",
+        "http",
+        "https",
+        "true",
+        "false",
+        "null",
+        "none",
+        "root",
+        "system",
+        "nt",
+        "authority",
+        "exe",
+        "dll",
+        "com",
+        "org",
+        "net",
+    }
+)
+_MAX_POSTING_LEN = 2400
+_PERSIST_TYPES = frozenset(
+    {
+        "WinSec:4698",
+        "WinSec:4697",
+        "WinSys:7045",
+        "Sysmon:12",
+        "Sysmon:13",
+        "Sysmon:14",
+        "Sysmon:19",
+        "Sysmon:20",
+        "Sysmon:21",
+        "WinWMI:5861",
+        "WinSec:4720",
+        "WinSec:4728",
+        "WinSec:4732",
+        "WinSec:4756",
+        "WinSec:1102",
+        "WinSec:4662",
+    }
+)
+_EXEC_TYPES = frozenset(
+    {
+        "eCAR:PROCESS:CREATE",
+        "Sysmon:1",
+        "WinSec:4688",
+        "WinPS:4104",
+        "bash_history",
+        "auditd:SYSCALL",
+        "auditd:EXECVE",
+        "WinApp:1040",
+        "WinApp:1042",
+    }
+)
+
+
+def _extract_index_tokens(ev: NormalizedEvent) -> set[str]:
+    tokens: set[str] = set()
+    for ip in (ev.src_ip, ev.dst_ip):
+        if ip:
+            tokens.add(ip.lower())
+    if ev.domain:
+        dom = ev.domain.strip().lower().rstrip(".")
+        if len(dom) >= 3:
+            tokens.add(dom)
+            parts = dom.split(".")
+            if len(parts) >= 2:
+                tokens.add(".".join(parts[-2:]))
+    if ev.user:
+        u = ev.user.strip().lower()
+        if "\\" in u:
+            u = u.rsplit("\\", 1)[-1]
+        if len(u) >= 3 and u not in _STOP_TOKENS:
+            tokens.add(u)
+    if ev.dst_port:
+        tokens.add(f"p:{ev.dst_port}")
+    for path_val in (ev.image_path, ev.target_path):
+        if path_val:
+            norm = path_val.replace("\\", "/").strip().lower()
+            base = norm.rsplit("/", 1)[-1]
+            if len(base) >= 3 and base not in _STOP_TOKENS:
+                tokens.add(base)
+            segs = [s for s in norm.split("/") if len(s) >= 3 and s not in _STOP_TOKENS]
+            for seg in segs[-2:]:
+                tokens.add(seg)
+    text_blob = " ".join(
+        p
+        for p in (
+            ev.command_line[:240],
+            ev.url[:160],
+            str(ev.extra.get("TaskName") or ""),
+            str(ev.extra.get("ServiceName") or ""),
+            str(ev.extra.get("mailfrom") or ""),
+            str(ev.extra.get("OriginalFileName") or ""),
+        )
+        if p
+    ).lower()
+    if ev.command_line and ("-enc" in text_blob or "/enc" in text_blob or " -ec " in text_blob):
+        decoded = decode_ps_encoded_command(ev.command_line)
+        if decoded:
+            text_blob = f"{text_blob} {decoded[:200].lower()}"
+    if text_blob:
+        for tok in _TOKEN_RE.findall(text_blob):
+            if tok in _STOP_TOKENS:
+                continue
+            if "/" in tok:
+                tail = tok.rsplit("/", 1)[-1]
+                if len(tail) >= 3 and tail not in _STOP_TOKENS:
+                    tokens.add(tail)
+            if len(tok) <= 64:
+                tokens.add(tok)
+            if len(tokens) >= 24:
+                break
+    return tokens
+
+
+def _compact_search_text(ev: NormalizedEvent) -> str:
+    parts: list[str] = []
+    if ev.command_line:
+        parts.append(f"cmd={ev.command_line[:180]}")
+        if "powershell" in ev.command_line.lower() or " -enc" in ev.command_line.lower() or " -ec " in ev.command_line.lower():
+            dec = decode_ps_encoded_command(ev.command_line)
+            if dec:
+                parts.append(f"dec={dec[:100]}")
+    if ev.image_path:
+        parts.append(f"img={ev.image_path[:100]}")
+    if ev.target_path:
+        parts.append(f"tgt={ev.target_path[:120]}")
+    if ev.src_ip or ev.dst_ip or ev.domain:
+        net = ""
+        if ev.src_ip:
+            net += f"{ev.src_ip}->"
+        if ev.domain:
+            net += ev.domain
+        if ev.dst_ip:
+            net += f"({ev.dst_ip})" if ev.domain and ev.domain != ev.dst_ip else ev.dst_ip
+        if ev.dst_port:
+            net += f":{ev.dst_port}"
+        parts.append(net)
+    if ev.url:
+        parts.append(f"url={ev.url[:120]}")
+    if ev.user:
+        parts.append(f"u={ev.user[:40]}")
+    if not parts and ev.summary:
+        parts.append(ev.summary[:180])
+    return " | ".join(parts)[:280]
+
+
+class ScenarioTelemetryStore:
+    def __init__(
+        self,
+        *,
+        scenario_name: str,
+        index_path: Path | None = None,
+        data_dir: Path | None = None,
+    ) -> None:
+        self.scenario_name = scenario_name
+        self.index_path = index_path
+        self.data_dir = data_dir
+
+        self.pids: list[str] = []
+        self.pid_to_slot: dict[str, int] = {}
+        self.timestamps: array.array[float] = array.array("d")
+        self.host_ids: array.array[int] = array.array("H")
+        self.source_ids: array.array[int] = array.array("B")
+        self.etype_ids: array.array[int] = array.array("H")
+        self.fp_ids: array.array[int] = array.array("H")
+        self.linenumbers: array.array[int] = array.array("I")
+        self.compact_lines: list[str] = []
+
+        self.hosts: list[str] = []
+        self._host_to_id: dict[str, int] = {}
+        self.sources: list[str] = []
+        self._source_to_id: dict[str, int] = {}
+        self.etypes: list[str] = []
+        self._etype_to_id: dict[str, int] = {}
+        self.filepaths: list[str] = []
+        self._fp_to_id: dict[str, int] = {}
+
+        self.inverted: dict[str, array.array[int]] = {}
+        self.overflow_tokens: set[str] = set()
+        self.host_time_slots: dict[int, tuple[list[float], array.array[int]]] = {}
+        self._pending_host_rows: dict[int, list[tuple[float, int]]] = defaultdict(list)
+
+        self.image_counts: Counter[str] = Counter()
+        self.image_sample_slot: dict[str, int] = {}
+        self.cmd_counts: Counter[str] = Counter()
+        self.cmd_sample_slot: dict[str, int] = {}
+        self.ext_entity_counts: Counter[str] = Counter()
+        self.ext_entity_sample_slot: dict[str, int] = {}
+        self.persist_slots: list[int] = []
+        self._finalized = False
+
+    def __len__(self) -> int:
+        return len(self.pids)
+
+    def _intern_table(self, table: list[str], mapping: dict[str, int], raw: str, max_cap: int) -> int:
+        key = sys.intern(raw)
+        idx = mapping.get(key)
+        if idx is not None:
+            return idx
+        if len(table) >= max_cap:
+            return 0
+        idx = len(table)
+        table.append(key)
+        mapping[key] = idx
+        return idx
+
+    def add_event(self, ev: NormalizedEvent) -> int:
+        existing = self.pid_to_slot.get(ev.physical_id)
+        if existing is not None:
+            return existing
+        slot = len(self.pids)
+        self.pids.append(ev.physical_id)
+        self.pid_to_slot[ev.physical_id] = slot
+        ts = float(ev.timestamp) if ev.timestamp is not None else 0.0
+        self.timestamps.append(ts)
+
+        hid = self._intern_table(self.hosts, self._host_to_id, (ev.host or "").lower(), 65535)
+        sid = self._intern_table(self.sources, self._source_to_id, (ev.source_type or "").lower(), 255)
+        eid = self._intern_table(self.etypes, self._etype_to_id, ev.event_type or ev.source_type or "", 65535)
+        fid = self._intern_table(self.filepaths, self._fp_to_id, ev.filepath or "", 65535)
+        self.host_ids.append(hid)
+        self.source_ids.append(sid)
+        self.etype_ids.append(eid)
+        self.fp_ids.append(fid)
+        self.linenumbers.append(max(0, int(ev.linenumber)))
+
+        cline = _compact_search_text(ev)
+        self.compact_lines.append(cline)
+        self._pending_host_rows[hid].append((ts, slot))
+
+        for tok in _extract_index_tokens(ev):
+            if tok in self.overflow_tokens:
+                continue
+            arr = self.inverted.get(tok)
+            if arr is None:
+                arr = array.array("I", [slot])
+                self.inverted[tok] = arr
+            elif len(arr) >= _MAX_POSTING_LEN:
+                del self.inverted[tok]
+                self.overflow_tokens.add(tok)
+            else:
+                arr.append(slot)
+
+        if ev.event_type in _EXEC_TYPES:
+            if ev.image_path:
+                img_k = ev.image_path.replace("\\", "/").strip().lower()
+                self.image_counts[img_k] += 1
+                self.image_sample_slot.setdefault(img_k, slot)
+            if ev.command_line:
+                cmd_k = " ".join(ev.command_line.strip().split())[:160]
+                if len(cmd_k) >= 6:
+                    self.cmd_counts[cmd_k] += 1
+                    self.cmd_sample_slot.setdefault(cmd_k, slot)
+
+        if ev.event_type in _PERSIST_TYPES and len(self.persist_slots) < 400:
+            self.persist_slots.append(slot)
+
+        if ev.dst_ip and not ev.dst_ip.startswith(("10.", "127.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.3", "::1", "fe80")):
+            ent = ev.domain.lower() if ev.domain else ev.dst_ip
+            self.ext_entity_counts[ent] += 1
+            self.ext_entity_sample_slot.setdefault(ent, slot)
+
+        self._finalized = False
+        return slot
+
+    def finalize(self) -> None:
+        if self._finalized:
+            return
+        self.host_time_slots.clear()
+        for hid, rows in self._pending_host_rows.items():
+            rows.sort(key=lambda item: (item[0], item[1]))
+            self.host_time_slots[hid] = (
+                [r[0] for r in rows],
+                array.array("I", (r[1] for r in rows)),
+            )
+        self._pending_host_rows.clear()
+        self._finalized = True
+
+    def has_pid(self, pid: str) -> bool:
+        return pid in self.pid_to_slot
+
+    def format_slot_line(self, slot: int, *, alias: str | None = None) -> str:
+        pid = self.pids[slot]
+        ts = self.timestamps[slot]
+        if ts > 0.0:
+            try:
+                ts_s = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except (OverflowError, OSError, ValueError):
+                ts_s = "-"
+        else:
+            ts_s = "-"
+        host = self.hosts[self.host_ids[slot]] or "-"
+        etype = self.etypes[self.etype_ids[slot]] or "-"
+        label = alias if alias is not None else f"id={pid}"
+        body = self.compact_lines[slot]
+        return f"{label} | {etype} | {host} | {ts_s} | {body}" if body else f"{label} | {etype} | {host} | {ts_s}"
+
+    def _resolve_host_ids(self, host_query: str) -> set[int]:
+        q = (host_query or "").strip().lower().split(".", 1)[0]
+        if not q:
+            return set()
+        exact = self._host_to_id.get(q)
+        if exact is not None:
+            return {exact}
+        return {hid for hid, h in enumerate(self.hosts) if q in h}
+
+    def search_indicator(
+        self,
+        indicator: str,
+        *,
+        host: str = "",
+        limit: int = 35,
+    ) -> tuple[list[int], int]:
+        if not self._finalized:
+            self.finalize()
+        q = (indicator or "").strip().lower()
+        if len(q) < 3:
+            return [], 0
+        allowed_hids = self._resolve_host_ids(host) if host else None
+        if host and not allowed_hids:
+            return [], 0
+
+        cand_slots: Iterable[int] | None = None
+        if q in self.inverted:
+            cand_slots = self.inverted[q]
+        else:
+            sub_toks = [t for t in _TOKEN_RE.findall(q) if t in self.inverted]
+            if sub_toks:
+                sub_toks.sort(key=lambda t: len(self.inverted[t]))
+                cand_slots = self.inverted[sub_toks[0]]
+
+        matched: list[int] = []
+        if cand_slots is not None:
+            for slot in cand_slots:
+                if allowed_hids is not None and self.host_ids[slot] not in allowed_hids:
+                    continue
+                if q in self.compact_lines[slot].lower() or q in self.etypes[self.etype_ids[slot]].lower():
+                    matched.append(slot)
+        if not matched:
+            scan_iter: Iterable[int]
+            if allowed_hids is not None:
+                scan_iter = (
+                    slot
+                    for hid in allowed_hids
+                    for slot in self.host_time_slots.get(hid, ([], array.array("I")))[1]
+                )
+            else:
+                scan_iter = range(len(self.pids))
+            for slot in scan_iter:
+                if q in self.compact_lines[slot].lower() or q in self.etypes[self.etype_ids[slot]].lower():
+                    matched.append(slot)
+
+        total = len(matched)
+        if total <= limit:
+            matched.sort(key=lambda s: (self.timestamps[s], s))
+            return matched, total
+        matched.sort(key=lambda s: (self.timestamps[s], s))
+        return matched[:limit], total
+
+    def search_host_timeline(
+        self,
+        *,
+        host: str,
+        center_ts: float,
+        window_seconds: int = 600,
+        keyword: str = "",
+        source_type: str = "",
+        limit: int = 35,
+    ) -> tuple[list[int], int]:
+        if not self._finalized:
+            self.finalize()
+        hids = self._resolve_host_ids(host)
+        if not hids:
+            return [], 0
+        win = max(10, min(3600, int(window_seconds)))
+        k_q = (keyword or "").strip().lower()
+        s_q = (source_type or "").strip().lower()
+
+        matched: list[int] = []
+        for hid in hids:
+            pair = self.host_time_slots.get(hid)
+            if pair is None:
+                continue
+            ts_list, slots = pair
+            lo = bisect.bisect_left(ts_list, center_ts - win)
+            hi = bisect.bisect_right(ts_list, center_ts + win)
+            for idx in range(lo, hi):
+                slot = slots[idx]
+                if s_q and s_q not in self.sources[self.source_ids[slot]]:
+                    continue
+                if k_q and k_q not in self.compact_lines[slot].lower() and k_q not in self.etypes[self.etype_ids[slot]].lower():
+                    continue
+                matched.append(slot)
+
+        total = len(matched)
+        matched.sort(key=lambda s: (abs(self.timestamps[s] - center_ts), self.timestamps[s], s))
+        chosen = sorted(matched[:limit], key=lambda s: (self.timestamps[s], s))
+        return chosen, total
+
+    def get_top_rare_entities(self, *, limit: int = 20) -> dict[str, list[dict[str, Any]]]:
+        per_cat = max(4, limit // 4)
+        rare_cmds = [
+            {
+                "value": cmd,
+                "count": cnt,
+                "slot": self.cmd_sample_slot[cmd],
+                "pid": self.pids[self.cmd_sample_slot[cmd]],
+                "line": self.format_slot_line(self.cmd_sample_slot[cmd]),
+            }
+            for cmd, cnt in sorted(self.cmd_counts.items(), key=lambda x: (x[1], -len(x[0]), x[0]))[:per_cat]
+        ]
+        rare_imgs = [
+            {
+                "value": img,
+                "count": cnt,
+                "slot": self.image_sample_slot[img],
+                "pid": self.pids[self.image_sample_slot[img]],
+                "line": self.format_slot_line(self.image_sample_slot[img]),
+            }
+            for img, cnt in sorted(self.image_counts.items(), key=lambda x: (x[1], x[0]))[:per_cat]
+        ]
+        rare_ext = [
+            {
+                "value": ent,
+                "count": cnt,
+                "slot": self.ext_entity_sample_slot[ent],
+                "pid": self.pids[self.ext_entity_sample_slot[ent]],
+                "line": self.format_slot_line(self.ext_entity_sample_slot[ent]),
+            }
+            for ent, cnt in sorted(self.ext_entity_counts.items(), key=lambda x: (x[1], x[0]))[:per_cat]
+        ]
+        persist_items = [
+            {
+                "value": self.etypes[self.etype_ids[s]],
+                "count": 1,
+                "slot": s,
+                "pid": self.pids[s],
+                "line": self.format_slot_line(s),
+            }
+            for s in self.persist_slots[:per_cat]
+        ]
+        return {
+            "rare_commands": rare_cmds,
+            "rare_images": rare_imgs,
+            "rare_external": rare_ext,
+            "persistence_and_auth": persist_items,
+        }
+
+    def hydrate_events(self, target_pids: Iterable[str]) -> dict[str, NormalizedEvent]:
+        want = {pid for pid in target_pids if pid in self.pid_to_slot}
+        if not want or self.index_path is None or self.data_dir is None:
+            return {}
+        if not self.index_path.is_file() or not self.data_dir.is_dir():
+            return {}
+        return load_events_by_ids(self.index_path, self.data_dir, want)
+
+    def read_raw_record(self, pid: str, *, max_chars: int = 4000) -> str:
+        slot = self.pid_to_slot.get(pid)
+        if slot is None:
+            return ""
+        if self.data_dir is None or not self.data_dir.is_dir():
+            return self.format_slot_line(slot)
+        rel_fp = self.filepaths[self.fp_ids[slot]]
+        ln = int(self.linenumbers[slot])
+        if not rel_fp or ln < 1:
+            return self.format_slot_line(slot)
+        try:
+            path = resolve_data_path(rel_fp, self.data_dir)
+            if not path.is_file():
+                return self.format_slot_line(slot)
+            suffix = path.suffix.lower()
+            if suffix == ".xml":
+                for idx, block in enumerate(_iter_xml_event_blocks(path), start=1):
+                    if idx == ln:
+                        return block[:max_chars]
+            elif is_bash_history_path(path):
+                recs = parse_bash_history_file(path)
+                if ln <= len(recs):
+                    rec = recs[ln - 1]
+                    return f"#{rec['timestamp']}\n" + "\n".join(rec["command_lines"])[:max_chars]
+            else:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    for idx, line in enumerate(handle, start=1):
+                        if idx == ln:
+                            return line.rstrip("\r\n")[:max_chars]
+        except Exception:
+            return self.format_slot_line(slot)
+        return self.format_slot_line(slot)

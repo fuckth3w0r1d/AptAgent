@@ -103,6 +103,87 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
             self.assertIn("deepseek-v4.1-flash", client.unavailable_models)
             self.assertEqual(mocked.call_count, 1)
 
+    def test_per_model_cooling_isolation_and_three_family_router(self) -> None:
+        from submission_agent.config import PipelineConfig
+        from submission_agent.llm import (
+            FAMILY_DEEPSEEK,
+            FAMILY_GLM,
+            FAMILY_HY4,
+            CallOutcome,
+            LLMResponse,
+            ModelRouter,
+            calibrate_max_tokens,
+            validate_role_output,
+        )
+
+        budget = BudgetTracker(max_budget_cny=3.0, total_time_limit_seconds=600.0)
+        client = OpenAICompatClient(
+            base_url="http://localhost:9999/v1",
+            api_key="dummy",
+            budget=budget,
+            max_retries=0,
+        )
+        client._mark_provider_cooling("deepseek-v4.1-flash", seconds=30.0)
+        self.assertTrue(client.is_provider_cooling("deepseek-v4.1-flash"))
+        self.assertFalse(client.is_provider_cooling("glm-5.3-flash"))
+        self.assertFalse(client.is_provider_cooling("hy4-flash"))
+
+        cfg = PipelineConfig.load()
+        router = ModelRouter(
+            client=client,
+            config=cfg,
+            available_models=["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"],
+        )
+        self.assertEqual(router.pick_model("triage"), "glm-5.3-flash")
+        self.assertGreaterEqual(calibrate_max_tokens("medium", 3072), 6144)
+
+        client._provider_cooldown_until.clear()
+        panel = router.pick_diverse_panel(
+            "adjudicator",
+            count=3,
+            strong_tier=True,
+            family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
+        )
+        self.assertEqual(panel, ["deepseek-v4.1-flash", "glm-5.3", "hy4"])
+
+        bad_val = validate_role_output("triage", {"verdict": "attack", "confirmed_clusters": []})
+        self.assertFalse(bad_val.ok)
+
+        bad_resp = LLMResponse(
+            content='{"verdict": "attack", "confirmed_clusters": []}',
+            model="deepseek-v4.1-flash",
+            reasoning_effort="none",
+            prompt_tokens=100,
+            completion_tokens=20,
+            cost_cny=0.001,
+            raw_json={"verdict": "attack", "confirmed_clusters": []},
+        )
+        ok_resp = LLMResponse(
+            content='{"verdict": "attack", "confirmed_clusters": ["C001"]}',
+            model="deepseek-v4.1-flash",
+            reasoning_effort="low",
+            prompt_tokens=120,
+            completion_tokens=20,
+            cost_cny=0.001,
+            raw_json={"verdict": "attack", "confirmed_clusters": ["C001"]},
+        )
+        with mock.patch.object(
+            client,
+            "chat_completion_outcome",
+            side_effect=[
+                CallOutcome(response=bad_resp, charged_cny=0.001),
+                CallOutcome(response=ok_resp, charged_cny=0.001),
+            ],
+        ):
+            res = router.call_structured(
+                role="triage",
+                messages=[{"role": "user", "content": "triage"}],
+                valid_clusters={"C001"},
+            )
+            self.assertTrue(res.ok)
+            self.assertTrue(res.repaired)
+            self.assertEqual(res.data["confirmed_clusters"], ["C001"])
+
 
 if __name__ == "__main__":
     unittest.main()

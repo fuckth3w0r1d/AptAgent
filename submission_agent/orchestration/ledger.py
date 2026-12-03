@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(slots=True)
+class StepHypothesis:
+    step_id: str
+    summary: str
+    core_aliases: list[str] = field(default_factory=list)
+    cluster_ids: list[str] = field(default_factory=list)
+    tactics: list[str] = field(default_factory=list)
+    causal_key: str = ""
+    confidence: float = 0.85
+
+
+@dataclass(slots=True)
+class CounterEvidence:
+    target: str
+    verdict: str
+    reason: str
+    exclude_aliases: list[str] = field(default_factory=list)
+    baseline_facts: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class CausalLinkClaim:
+    src_host: str
+    dst_host: str
+    link_type: str
+    indicator: str
+    evidence_alias: str = ""
+
+
+class InvestigationLedger:
+    def __init__(self) -> None:
+        self.hypotheses: list[StepHypothesis] = []
+        self.counter_evidence: list[CounterEvidence] = []
+        self.causal_links: list[CausalLinkClaim] = []
+        self.entity_baselines: dict[str, str] = {}
+        self.blindspot_findings: list[str] = []
+        self.notes: list[str] = []
+
+    def add_hypothesis(self, hypothesis: StepHypothesis) -> None:
+        self.hypotheses.append(hypothesis)
+
+    def add_counter_evidence(self, item: CounterEvidence) -> None:
+        self.counter_evidence.append(item)
+
+    def add_causal_link(self, link: CausalLinkClaim) -> None:
+        src = (link.src_host or "").strip().lower().split(".", 1)[0]
+        dst = (link.dst_host or "").strip().lower().split(".", 1)[0]
+        if not src or not dst or src == dst:
+            return
+        self.causal_links.append(
+            CausalLinkClaim(
+                src_host=src,
+                dst_host=dst,
+                link_type=link.link_type.strip(),
+                indicator=link.indicator.strip(),
+                evidence_alias=link.evidence_alias.strip(),
+            )
+        )
+
+    def record_entity_baseline(self, key: str, summary: str) -> None:
+        if key and summary:
+            self.entity_baselines[key] = summary
+
+    def add_blindspot_finding(self, finding: str) -> None:
+        if finding:
+            self.blindspot_findings.append(finding)
+
+    def add_note(self, note: str) -> None:
+        if note:
+            self.notes.append(note)
+
+    def cited_aliases(self) -> set[str]:
+        aliases: set[str] = set()
+        for h in self.hypotheses:
+            aliases.update(a.strip().upper() for a in h.core_aliases if a and a.strip())
+        for c in self.counter_evidence:
+            aliases.update(a.strip().upper() for a in c.exclude_aliases if a and a.strip())
+        for lk in self.causal_links:
+            if lk.evidence_alias:
+                aliases.add(lk.evidence_alias.strip().upper())
+        return aliases
+
+    def linked_host_pairs(self) -> set[tuple[str, str]]:
+        pairs: set[tuple[str, str]] = set()
+        for lk in self.causal_links:
+            pairs.add((lk.src_host, lk.dst_host))
+            pairs.add((lk.dst_host, lk.src_host))
+        return pairs
+
+    def all_core_aliases(self) -> list[str]:
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for h in self.hypotheses:
+            for a in h.core_aliases:
+                norm = a.strip().upper()
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    ordered.append(norm)
+        return ordered
+
+    def render_compact_summary(self, *, max_items: int = 12) -> str:
+        lines: list[str] = []
+        if self.hypotheses:
+            lines.append("Ledger step hypotheses:")
+            for h in self.hypotheses[-max_items:]:
+                tas = ",".join(h.tactics[:3]) if h.tactics else "-"
+                al = ",".join(h.core_aliases[:6]) if h.core_aliases else "-"
+                ck = f" link={h.causal_key}" if h.causal_key else ""
+                lines.append(
+                    f"  - [{h.step_id}] {h.summary[:160]} (clusters={','.join(h.cluster_ids[:4]) or '-'}, core={al}, ta={tas}{ck})"
+                )
+        if self.causal_links:
+            lines.append("Ledger cross-host causal links:")
+            for lk in self.causal_links[-max_items:]:
+                lines.append(
+                    f"  - {lk.src_host} -> {lk.dst_host} ({lk.link_type}: {lk.indicator}) [{lk.evidence_alias or '-'}]"
+                )
+        if self.counter_evidence:
+            lines.append("Ledger counter-evidence:")
+            for c in self.counter_evidence[-max_items:]:
+                lines.append(
+                    f"  - target={c.target} verdict={c.verdict} excl={c.exclude_aliases[:6]} reason={c.reason[:140]}"
+                )
+        if self.blindspot_findings:
+            lines.append("Blindspot audit findings: " + "; ".join(self.blindspot_findings[-4:]))
+        return "\n".join(lines)
+
+    def to_trace_dict(self) -> dict[str, Any]:
+        return {
+            "hypotheses": [
+                {
+                    "step_id": h.step_id,
+                    "summary": h.summary,
+                    "core_aliases": h.core_aliases,
+                    "cluster_ids": h.cluster_ids,
+                    "tactics": h.tactics,
+                    "causal_key": h.causal_key,
+                    "confidence": h.confidence,
+                }
+                for h in self.hypotheses
+            ],
+            "causal_links": [
+                {
+                    "src_host": lk.src_host,
+                    "dst_host": lk.dst_host,
+                    "link_type": lk.link_type,
+                    "indicator": lk.indicator,
+                    "evidence_alias": lk.evidence_alias,
+                }
+                for lk in self.causal_links
+            ],
+            "counter_evidence": [
+                {
+                    "target": c.target,
+                    "verdict": c.verdict,
+                    "reason": c.reason,
+                    "exclude_aliases": c.exclude_aliases,
+                }
+                for c in self.counter_evidence
+            ],
+            "blindspot_findings": list(self.blindspot_findings),
+        }

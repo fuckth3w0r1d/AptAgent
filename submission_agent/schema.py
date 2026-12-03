@@ -1,10 +1,45 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+
+_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def ip_class(ip: str) -> str:
+    text = (ip or "").strip()
+    if not text or text == "-":
+        return "none"
+    if text.lower().startswith("::ffff:"):
+        text = text[7:]
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return "other"
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return "local"
+    if any(addr in net for net in _PRIVATE_NETWORKS):
+        return "int"
+    return "ext"
+
+
+def short_user(user: str) -> str:
+    low = (user or "").strip().lower()
+    if "\\" in low:
+        low = low.rsplit("\\", 1)[-1]
+    if "@" in low:
+        low = low.split("@", 1)[0]
+    return low
 
 _PS_ENCODED_CMD_RE = re.compile(
     r"(?:powershell|pwsh)(?:\.exe)?\b.*?(?:^|\s)[-/]e(?:c|nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{16,})",
@@ -114,7 +149,7 @@ class NormalizedEvent:
         ]
         evt_low = evt.lower()
         if self.source_type and not evt_low.startswith(
-            ("ecar", "sysmon", "winsec", "winps", "winsys", "zeek:", "syslog", "web:", "web_access", "bash_history", "text")
+            ("ecar", "sysmon", "winsec", "winps", "winsys", "winapp", "winwmi", "winbits", "wints", "zeek:", "syslog", "auditd", "suricata", "wazuh", "web:", "web_access", "bash_history", "text")
         ):
             fields.append(f"src={self.source_type}")
 
@@ -243,6 +278,14 @@ class CandidateHit:
     tactics: tuple[str, ...] = ()
     reason: str = ""
     tags: tuple[str, ...] = ()
+
+    @property
+    def primary_tactic(self) -> str:
+        return self.tactics[0] if self.tactics else ""
+
+    @property
+    def secondary_tactics(self) -> tuple[str, ...]:
+        return self.tactics[1:] if len(self.tactics) > 1 else ()
 
 
 @dataclass(slots=True)

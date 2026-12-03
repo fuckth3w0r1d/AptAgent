@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from submission_agent.context.assembler import build_investigator_initial_messages
+from submission_agent.context.compactor import compact_messages
+from submission_agent.env.graph_builder import EntityCluster
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
+from submission_agent.llm.structured import normalize_verdict
+from submission_agent.orchestration.ledger import CausalLinkClaim, StepHypothesis
+from submission_agent.orchestration.state import InvestigationProposal, InvestigationState
+from submission_agent.utils.logging_utils import get_logger
+
+logger = get_logger("aptagent.orchestration.investigate")
+
+
+def _find_companion_clusters(
+    state: InvestigationState,
+    selected_clusters: list[EntityCluster],
+) -> list[EntityCluster]:
+    graph = state.graph
+    if graph is None:
+        return []
+    compromised_hosts = {
+        h for c in selected_clusters for h in c.hosts if h and not graph.is_sensor_host(h)
+    }
+    if not compromised_hosts:
+        return []
+    used_cids = {c.cluster_id for c in selected_clusters}
+    companions: list[EntityCluster] = []
+    for cand in graph.clusters[:60]:
+        if cand.cluster_id in used_cids:
+            continue
+        if cand.cadence_tag == "PERIODIC_BG" and cand.max_rule_score < 0.90:
+            continue
+        if len(cand.core_witness_ids or cand.event_ids) > 60:
+            continue
+        if not any(h in compromised_hosts for h in cand.hosts):
+            continue
+        if (
+            cand.max_rule_score >= 0.82
+            or (
+                cand.has_novel_image
+                and (len(cand.process_keys) >= 2 or len(cand.modalities) >= 2 or cand.score >= 3.5)
+            )
+        ):
+            companions.append(cand)
+            used_cids.add(cand.cluster_id)
+            if len(companions) >= 2:
+                break
+    return companions
+
+
+def _record_ledger_claims(state: InvestigationState, data: dict[str, Any]) -> None:
+    raw_links = data.get("causal_links")
+    if isinstance(raw_links, list):
+        for item in raw_links:
+            if not isinstance(item, dict):
+                continue
+            state.ledger.add_causal_link(
+                CausalLinkClaim(
+                    src_host=str(item.get("src_host") or ""),
+                    dst_host=str(item.get("dst_host") or ""),
+                    link_type=str(item.get("type") or item.get("link_type") or "causal"),
+                    indicator=str(item.get("indicator") or ""),
+                    evidence_alias=str(item.get("evidence_alias") or ""),
+                )
+            )
+    summary = str(data.get("attack_chain_summary") or data.get("attack_summary") or "").strip()
+    cids = [str(c) for c in (data.get("confirmed_clusters") or []) if c]
+    aliases = [str(a) for a in (data.get("include_event_aliases") or []) if a]
+    draft_tas = [
+        str(d.get("ta"))
+        for d in (data.get("draft_tactics") or [])
+        if isinstance(d, dict) and d.get("ta")
+    ]
+    if summary and (cids or aliases):
+        state.ledger.add_hypothesis(
+            StepHypothesis(
+                step_id=f"H{len(state.ledger.hypotheses) + 1}",
+                summary=summary[:240],
+                core_aliases=aliases[:12],
+                cluster_ids=cids[:8],
+                tactics=draft_tas[:8],
+            )
+        )
+
+
+def _serialize_turn(data: dict[str, Any]) -> str:
+    dumped = json.dumps(data, ensure_ascii=False)
+    if len(dumped) <= 4500:
+        return dumped
+    compact: dict[str, Any] = {}
+    for k in (
+        "action",
+        "verdict",
+        "confirmed_clusters",
+        "include_event_aliases",
+        "exclude_event_aliases",
+        "causal_links",
+        "calls",
+        "draft_tactics",
+        "confidence",
+    ):
+        if k in data:
+            compact[k] = data[k]
+    for sk in ("attack_chain_summary", "attack_summary", "thought_summary"):
+        if sk in data:
+            compact[sk] = str(data[sk])[:500]
+    return json.dumps(compact, ensure_ascii=False)
+
+
+def investigate_node(state: InvestigationState) -> InvestigationState:
+    graph = state.graph
+    basket = state.basket
+    toolbox = state.toolbox
+    router = state.router
+    if graph is None or basket is None or toolbox is None or router is None or not state.can_use_llm:
+        return state
+
+    vote_guidance = ""
+    initial_best_attack: InvestigationProposal | None = None
+    require_tool_before_benign = False
+
+    if state.blindspot_escalated:
+        lead_cids = [c.cluster_id for c in state.blindspot_lead_clusters]
+        lead_aliases = [
+            basket.pid_to_alias[pid]
+            for pid in state.blindspot_lead_pids
+            if pid in basket.pid_to_alias
+        ]
+        vote_guidance = (
+            f"Raw-log blindspot audit escalated potential stealth/LOTL leads: clusters={lead_cids}, aliases={lead_aliases[:10]}. "
+            f"Audit note: {state.blindspot_summary or '-'} "
+            "Verify these leads thoroughly with tools (including get_entity_baseline and read_event_detail), "
+            "expand any missing steps on the compromised host(s), or rule benign if they turn out to be routine enterprise ops."
+        )
+        if state.blindspot_lead_clusters or state.blindspot_lead_pids:
+            initial_best_attack = InvestigationProposal(
+                verdict="attack",
+                confirmed_clusters=list(state.blindspot_lead_clusters),
+                extra_pids=list(state.blindspot_lead_pids),
+                attack_summary=state.blindspot_summary,
+                confidence=0.80,
+            )
+        require_tool_before_benign = True
+    elif state.triage.status == "attack":
+        consensus_ids = [c.cluster_id for c in state.triage.consensus_clusters]
+        lead_note = (
+            f" Secondary leads to inspect: {state.triage.lead_cluster_ids[:8]}."
+            if state.triage.lead_cluster_ids
+            else ""
+        )
+        vote_guidance = (
+            f"First-pass triage ({state.triage.attack_votes}/{state.triage.total_valid} votes detected attack): "
+            f"candidate clusters={consensus_ids}.{lead_note} "
+            f"Summary: {state.triage.summary or '-'} "
+            "Verify each candidate with forensic tools, drop routine admin/periodic noise or unrelated hosts, "
+            "and uncover missing attack stages on compromised hosts."
+        )
+        if state.triage.consensus_clusters:
+            initial_best_attack = InvestigationProposal(
+                verdict="attack",
+                confirmed_clusters=list(state.triage.consensus_clusters),
+                attack_summary=state.triage.summary,
+                confidence=state.triage.confidence,
+            )
+        require_tool_before_benign = state.triage.attack_votes >= 2
+    elif state.triage.status == "benign_strong_check":
+        strong_ids = [c.cluster_id for c in state.strong_signal_clusters[:5]]
+        extra_leads = [cid for cid in state.triage.lead_cluster_ids if cid not in strong_ids][:4]
+        targets = strong_ids + extra_leads
+        vote_guidance = (
+            f"First-pass triage flagged cluster(s) requiring tool verification: {targets or ['none']}. "
+            "Inspect their raw events and entity baselines objectively before deciding whether this is an attack or benign noise."
+        )
+        require_tool_before_benign = bool(targets)
+
+    messages = build_investigator_initial_messages(
+        graph=graph,
+        basket=basket,
+        initial_clusters=state.initial_clusters,
+        is_compact=state.is_compact,
+        pid_to_clusters=toolbox.pid_to_clusters,
+        max_compact_events=state.max_events,
+        vote_guidance=vote_guidance,
+        ledger=state.ledger,
+    )
+
+    max_tool_turns = 3 if state.tier == 1 else (1 if state.tier == 2 else 0)
+    tool_turns = 0
+    did_companion_expand = False
+    did_benign_nudge = False
+    best_attack = initial_best_attack
+    is_finalizing_turn = False
+
+    lead_model = router.pick_diverse_panel(
+        "investigator",
+        count=1,
+        strong_tier=False,
+        family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
+    )
+    primary_model = lead_model[0] if lead_model else None
+
+    for _ in range(max_tool_turns + 4):
+        rem_s = state.remaining_seconds()
+        if rem_s <= 16.0 or state.remaining_budget() < 0.01:
+            break
+        effort = "low"
+        max_toks = 6144 if is_finalizing_turn else 4096
+        timeout_s = 85.0 if is_finalizing_turn else 70.0
+
+        res = router.call_structured(
+            role="investigator",
+            messages=messages,
+            model=primary_model,
+            effort_override=effort,
+            max_tokens_override=max_toks,
+            scenario_budget_remaining_cny=state.remaining_budget(),
+            max_wait_seconds=timeout_s,
+            deadline=state.scenario_deadline,
+            scenario_name=graph.scenario_name,
+            valid_clusters=set(basket.visible_cluster_ids),
+            valid_aliases=set(basket.alias_to_pid.keys()),
+            allow_fallback=True,
+            allow_repair=True,
+        )
+        state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
+        if not res.ok or not res.data:
+            logger.warning("[%s] Investigator turn failed: %s", graph.scenario_name, res.error)
+            break
+
+        data = res.data
+        action = str(data.get("action") or "").strip().lower()
+        calls = data.get("calls")
+
+        if action == "query" and isinstance(calls, list) and calls:
+            tool_min_rem = min(70.0, max(35.0, (state.ctx.scenario_time_limit_seconds or 300.0) * 0.22))
+            if tool_turns >= max_tool_turns or state.remaining_seconds() < tool_min_rem:
+                messages.append({"role": "assistant", "content": _serialize_turn(data)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": 'Tool query budget reached. Submit your final grounded JSON with action="finalize" now.',
+                    }
+                )
+                is_finalizing_turn = True
+                continue
+
+            batch = toolbox.execute_batch(calls, max_calls=4, max_total_chars=12000)
+            tool_turns += 1
+            messages.append({"role": "assistant", "content": _serialize_turn(data)})
+            if batch.executed_calls == 0 and batch.cached_calls > 0:
+                turn_note = 'All queries were duplicates of earlier turns. Query a genuinely new lead or submit action="finalize".'
+            else:
+                rem_t = max_tool_turns - tool_turns
+                turn_note = (
+                    f'Remaining query turns: {rem_t}. Continue verifying missing stages/baselines or submit action="finalize".'
+                    if rem_t > 0
+                    else 'Last tool turn completed. Submit your final grounded decision with action="finalize".'
+                )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n{turn_note}",
+                }
+            )
+            messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
+            if tool_turns >= max_tool_turns:
+                is_finalizing_turn = True
+            continue
+
+        verdict = normalize_verdict(data.get("verdict"))
+        try:
+            conf = float(data.get("confidence", 0.85))
+        except (TypeError, ValueError):
+            conf = 0.85
+        summary = str(data.get("attack_chain_summary") or data.get("attack_summary") or "").strip()
+
+        if verdict == "benign":
+            if (
+                require_tool_before_benign
+                and tool_turns == 0
+                and not state.is_compact
+                and not did_benign_nudge
+                and max_tool_turns > 0
+            ):
+                did_benign_nudge = True
+                target_cids = (
+                    [c.cluster_id for c in initial_best_attack.confirmed_clusters[:3]]
+                    if initial_best_attack and initial_best_attack.confirmed_clusters
+                    else (
+                        [c.cluster_id for c in state.strong_signal_clusters[:3]]
+                        or list(state.triage.lead_cluster_ids[:3])
+                    )
+                )
+                if target_cids:
+                    auto_calls = [
+                        {"tool": "inspect_cluster", "args": {"cluster_id": cid, "offset": 0, "limit": 28}}
+                        for cid in target_cids
+                    ]
+                    batch = toolbox.execute_batch(auto_calls, max_calls=len(auto_calls), max_total_chars=12000)
+                    tool_turns += 1
+                    messages.append({"role": "assistant", "content": _serialize_turn(data)})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n"
+                                f"Candidate cluster(s) {target_cids} were auto-expanded before allowing benign exit. "
+                                'Inspect objectively and submit action="finalize".'
+                            ),
+                        }
+                    )
+                    messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
+                    is_finalizing_turn = True
+                    continue
+            state.proposal = InvestigationProposal(
+                verdict="benign",
+                attack_summary=summary,
+                confidence=conf,
+                tool_turns=tool_turns,
+            )
+            logger.info("[%s] Investigate verdict=benign tools=%d conf=%.2f", graph.scenario_name, tool_turns, conf)
+            return state
+
+        confirmed_clusters, _ = basket.resolve_clusters(
+            data.get("confirmed_clusters") or data.get("selected_clusters") or []
+        )
+        excluded_pids = set(basket.resolve_aliases(data.get("exclude_event_aliases")))
+        extra_pids = basket.resolve_aliases(
+            data.get("include_event_aliases") or data.get("core_event_aliases"),
+            exclude=excluded_pids,
+        )
+        if not confirmed_clusters and not extra_pids:
+            break
+
+        raw_draft = data.get("draft_tactics") or data.get("tactics") or []
+        draft_tactics = [item for item in raw_draft if isinstance(item, dict)] if isinstance(raw_draft, list) else []
+        _record_ledger_claims(state, data)
+
+        best_attack = InvestigationProposal(
+            verdict="attack",
+            confirmed_clusters=confirmed_clusters,
+            extra_pids=extra_pids,
+            excluded_pids=excluded_pids,
+            attack_summary=summary,
+            confidence=conf,
+            draft_tactics=draft_tactics,
+            tool_turns=tool_turns,
+        )
+
+        if not state.is_compact and not did_companion_expand and state.remaining_seconds() >= 45.0:
+            uninspected = [c for c in confirmed_clusters if c.cluster_id not in basket.inspected_cluster_ids]
+            companions = _find_companion_clusters(state, confirmed_clusters)
+            if uninspected or companions:
+                did_companion_expand = True
+                expand_targets = uninspected[:4] + companions[:2]
+                per_limit = max(12, min(40, 84 // max(1, len(expand_targets))))
+                expand_calls = [
+                    {"tool": "inspect_cluster", "args": {"cluster_id": c.cluster_id, "offset": 0, "limit": per_limit}}
+                    for c in expand_targets
+                ]
+                batch = toolbox.execute_batch(expand_calls, max_calls=len(expand_calls), max_total_chars=12000)
+                shown_comp = [cc.cluster_id for cc in companions[:2] if cc.cluster_id in basket.visible_cluster_ids]
+                comp_note = (
+                    f" Note: {shown_comp} are additional same-host cluster(s) (include ONLY if part of the attack)."
+                    if shown_comp
+                    else ""
+                )
+                messages.append({"role": "assistant", "content": _serialize_turn(data)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n"
+                            f"Review the expanded core witness events above.{comp_note} "
+                            'Confirm true attack clusters/events, exclude unrelated aliases, and submit action="finalize".'
+                        ),
+                    }
+                )
+                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
+                is_finalizing_turn = True
+                continue
+
+        state.proposal = best_attack
+        logger.info(
+            "[%s] Investigate verdict=attack clusters=%s extra=%d excl=%d tools=%d conf=%.2f",
+            graph.scenario_name,
+            [c.cluster_id for c in best_attack.confirmed_clusters],
+            len(best_attack.extra_pids),
+            len(best_attack.excluded_pids),
+            tool_turns,
+            conf,
+        )
+        return state
+
+    state.proposal = best_attack
+    return state

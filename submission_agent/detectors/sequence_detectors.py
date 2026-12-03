@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import re
+from collections import Counter, defaultdict
+
+from submission_agent.schema import CandidateHit, NormalizedEvent, ip_class, short_user
+
+_DYNAMIC_WEB_EXT_RE = re.compile(
+    r"\.(?:php|jsp|jspx|asp|aspx|cgi|ashx|do|action)(?:$|\?)|/(?:api|admin|console|portal|shell|upload|cmd|exec)",
+    re.IGNORECASE,
+)
+_PERSIST_INSTALL_SYS_WRITERS = frozenset(
+    {
+        "trustedinstaller.exe",
+        "tiworker.exe",
+        "msiexec.exe",
+        "dismhost.exe",
+        "wuauclt.exe",
+        "usoclient.exe",
+        "services.exe",
+        "dpkg",
+        "apt",
+        "apt-get",
+        "yum",
+        "dnf",
+        "rpm",
+        "pacman",
+    }
+)
+
+
+class AuthBruteToCompromiseDetector:
+    def __init__(self, *, window_seconds: float = 600.0) -> None:
+        self.window_seconds = window_seconds
+        self._failures_by_pair: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
+        self._success_by_pair: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
+
+    def observe(self, ev: NormalizedEvent) -> None:
+        if ev.timestamp is None or not ev.host or not ev.src_ip:
+            return
+        if ip_class(ev.src_ip) not in {"int", "ext"}:
+            return
+        h = ev.host.lower()
+        su = short_user(ev.user)
+        if ev.event_type == "WinSec:4625" or (
+            ev.source_type == "syslog"
+            and ev.action.lower() == "sshd"
+            and ev.extra.get("auth_outcome") == "failed"
+        ):
+            self._failures_by_pair[(h, ev.src_ip)].append((ev.timestamp, su, ev.physical_id))
+        elif ev.event_type == "WinSec:4624" or (
+            ev.source_type == "syslog"
+            and ev.action.lower() == "sshd"
+            and ev.extra.get("auth_outcome") == "accepted"
+        ):
+            self._success_by_pair[(h, ev.src_ip)].append((ev.timestamp, su, ev.physical_id))
+
+    def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
+        hits: list[CandidateHit] = []
+        emitted_pairs: set[tuple[str, str]] = set()
+        for (host, src_ip), fails in self._failures_by_pair.items():
+            if len(fails) < 5:
+                continue
+            fails.sort(key=lambda x: (x[0], x[2]))
+            succs = sorted(self._success_by_pair.get((host, src_ip), ()), key=lambda x: (x[0], x[2]))
+            if succs:
+                matched_chain = False
+                for s_ts, s_user, s_pid in succs:
+                    prior_fails = [
+                        (fts, fu, fpid)
+                        for fts, fu, fpid in fails
+                        if 0.0 <= (s_ts - fts) <= self.window_seconds
+                    ]
+                    same_user_fails = [item for item in prior_fails if s_user and item[1] == s_user]
+                    pool = same_user_fails if len(same_user_fails) >= 5 else prior_fails
+                    if len(pool) >= 5:
+                        matched_chain = True
+                        emitted_pairs.add((host, src_ip))
+                        rep_pids = [pool[0][2], pool[-1][2], s_pid]
+                        seen_r: set[str] = set()
+                        for rpid in rep_pids:
+                            if rpid in seen_r or rpid not in valid_pids:
+                                continue
+                            seen_r.add(rpid)
+                            hits.append(
+                                CandidateHit(
+                                    physical_id=rpid,
+                                    detector="sequence_detectors",
+                                    rule_id="CRED_BRUTE_TO_COMPROMISE",
+                                    score=0.90,
+                                    tactics=("TA0006", "TA0001") if ip_class(src_ip) == "ext" else ("TA0006", "TA0008"),
+                                    reason=f"Brute-force ({len(pool)} failures) followed by successful login from {src_ip} on {host}",
+                                )
+                            )
+                        break
+                if matched_chain:
+                    continue
+
+            thresh = 5 if ip_class(src_ip) == "ext" else 8
+            if len(fails) < thresh or (host, src_ip) in emitted_pairs:
+                continue
+            best_window: list[tuple[float, str, str]] = []
+            left = 0
+            for right in range(len(fails)):
+                while fails[right][0] - fails[left][0] > 120.0:
+                    left += 1
+                if (right - left + 1) >= thresh and (right - left + 1) > len(best_window):
+                    best_window = fails[left : right + 1]
+            if not best_window:
+                continue
+            for _, _, rpid in (best_window[0], best_window[-1]):
+                if rpid in valid_pids:
+                    hits.append(
+                        CandidateHit(
+                            physical_id=rpid,
+                            detector="sequence_detectors",
+                            rule_id="CRED_AUTH_BRUTEFORCE",
+                            score=0.83,
+                            tactics=("TA0006",),
+                            reason=f"Authentication brute-force burst ({len(best_window)} failures in 120s) on {host} from {src_ip}",
+                        )
+                    )
+        return hits
+
+
+class WebScanToExploitDetector:
+    def __init__(self, *, window_seconds: float = 300.0) -> None:
+        self.window_seconds = window_seconds
+        self._errs_by_pair: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
+        self._ok_by_pair: dict[tuple[str, str], list[tuple[float, str, str, str]]] = defaultdict(list)
+
+    def observe(self, ev: NormalizedEvent) -> None:
+        if ev.source_type not in {"web_access", "zeek_http"}:
+            return
+        if ev.timestamp is None or not ev.src_ip or ip_class(ev.src_ip) != "ext":
+            return
+        status = str(ev.extra.get("status_code") or ev.action or "").strip()
+        key = (ev.host.lower(), ev.src_ip)
+        path_only = (ev.url or "").split("?", 1)[0][:120]
+        if status in {"400", "403", "404", "405"}:
+            self._errs_by_pair[key].append((ev.timestamp, path_only, ev.physical_id))
+        elif status in {"200", "302", "500"} and ev.url and _DYNAMIC_WEB_EXT_RE.search(ev.url):
+            self._ok_by_pair[key].append((ev.timestamp, ev.url[:160], status, ev.physical_id))
+
+    def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
+        hits: list[CandidateHit] = []
+        for (host, src_ip), errs in self._errs_by_pair.items():
+            if len(errs) < 12:
+                continue
+            errs.sort(key=lambda x: (x[0], x[2]))
+            best_window: list[tuple[float, str, str]] = []
+            left = 0
+            path_counts: Counter[str] = Counter()
+            for right in range(len(errs)):
+                path_counts[errs[right][1]] += 1
+                while errs[right][0] - errs[left][0] > 120.0:
+                    old_p = errs[left][1]
+                    path_counts[old_p] -= 1
+                    if path_counts[old_p] <= 0:
+                        del path_counts[old_p]
+                    left += 1
+                wlen = right - left + 1
+                if wlen >= 12 and len(path_counts) >= 8 and wlen > len(best_window):
+                    best_window = errs[left : right + 1]
+            if not best_window:
+                continue
+
+            win_start = best_window[0][0]
+            win_end = best_window[-1][0]
+            breakthroughs = [
+                (ts, url, st, pid)
+                for ts, url, st, pid in self._ok_by_pair.get((host, src_ip), ())
+                if (win_start - 30.0) <= ts <= (win_end + self.window_seconds) and pid in valid_pids
+            ]
+            if breakthroughs:
+                breakthroughs.sort(key=lambda x: (x[0], x[3]))
+                for _, url, st, pid in breakthroughs[:6]:
+                    hits.append(
+                        CandidateHit(
+                            physical_id=pid,
+                            detector="sequence_detectors",
+                            rule_id="INIT_WEB_SCAN_TO_EXPLOIT",
+                            score=0.89,
+                            tactics=("TA0001", "TA0043"),
+                            reason=f"Web scan followed by status={st} dynamic endpoint hit {url[:100]} from {src_ip}",
+                        )
+                    )
+            else:
+                for _, _, pid in (best_window[0], best_window[len(best_window) // 2], best_window[-1]):
+                    if pid in valid_pids:
+                        hits.append(
+                            CandidateHit(
+                                physical_id=pid,
+                                detector="sequence_detectors",
+                                rule_id="RECON_WEB_SCAN_BURST",
+                                score=0.82,
+                                tactics=("TA0043",),
+                                reason=f"Web path scanning burst ({len(best_window)} error requests in 120s) on {host} from {src_ip}",
+                            )
+                        )
+        return hits
+
+
+class PersistenceInstallSequenceDetector:
+    def __init__(self) -> None:
+        self._candidates: list[tuple[str, str, str]] = []
+
+    def observe(self, ev: NormalizedEvent) -> None:
+        img_base = (ev.image_path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if img_base in _PERSIST_INSTALL_SYS_WRITERS:
+            return
+        et = ev.event_type
+        tgt = (ev.target_path or "").replace("\\", "/").lower()
+        cmd = (ev.command_line or "").lower()
+        if et in {"WinWMI:5861", "Sysmon:19", "Sysmon:20", "Sysmon:21"}:
+            self._candidates.append((ev.physical_id, "PERSIST_WMI_SUBSCRIPTION", f"WMI persistence event {et}: {tgt or cmd[:100]}"))
+        elif (
+            et in {"eCAR:FILE:WRITE", "eCAR:FILE:CREATE", "eCAR:FILE:MODIFY", "Sysmon:11"}
+            and tgt
+            and (
+                tgt.endswith(("/.bashrc", "/.bash_profile", "/.profile", "/.zshrc"))
+                or "/etc/profile.d/" in tgt
+            )
+        ):
+            self._candidates.append((ev.physical_id, "PERSIST_SHELL_PROFILE", f"Shell profile persistence write: {ev.target_path[:120]}"))
+
+    def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
+        hits: list[CandidateHit] = []
+        seen: set[tuple[str, str]] = set()
+        for pid, rule_id, reason in self._candidates:
+            if pid not in valid_pids or (pid, rule_id) in seen:
+                continue
+            seen.add((pid, rule_id))
+            hits.append(
+                CandidateHit(
+                    physical_id=pid,
+                    detector="sequence_detectors",
+                    rule_id=rule_id,
+                    score=0.86 if rule_id == "PERSIST_WMI_SUBSCRIPTION" else 0.82,
+                    tactics=("TA0003",),
+                    reason=reason,
+                )
+            )
+        return hits

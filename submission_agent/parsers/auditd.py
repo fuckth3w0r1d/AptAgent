@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+import re
+from collections import OrderedDict
+from collections.abc import Iterator
+from typing import Any
+
+from submission_agent.parsers.common import clean_str, normalize_host, normalize_ip
+from submission_agent.schema import IndexedRef, NormalizedEvent
+
+_AUDIT_HEADER_RE = re.compile(
+    r"^type=([A-Z0-9_]+)\s+msg=audit\((\d+(?:\.\d+)?):(\d+)\):\s*(.*)$"
+)
+_AUDIT_KV_RE = re.compile(r'([A-Za-z0-9_]+)=("([^"]*)"|([^\s\x1d]+))')
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{4,}$")
+_AUDIT_EXEC_TYPES = frozenset({"SYSCALL", "EXECVE", "PROCTITLE", "PATH", "CWD", "SOCKADDR", "USER_CMD"})
+
+
+def is_auditd_line(line: str) -> bool:
+    return bool(_AUDIT_HEADER_RE.match(line.strip()))
+
+
+def decode_audit_hex(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text or len(text) % 2 != 0 or not _HEX_RE.fullmatch(text):
+        return text
+    try:
+        decoded_bytes = bytes.fromhex(text)
+    except ValueError:
+        return text
+    parts = [p.decode("utf-8", errors="replace") for p in decoded_bytes.split(b"\x00") if p]
+    joined = " ".join(p.strip() for p in parts if p.strip())
+    if not joined:
+        return text
+    printable = sum(1 for c in joined if c.isprintable() or c.isspace())
+    if printable / len(joined) >= 0.85:
+        return joined
+    return text
+
+
+def _extract_audit_kv(body: str) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    for match in _AUDIT_KV_RE.finditer(body):
+        key = match.group(1)
+        val = match.group(3) if match.group(3) is not None else (match.group(4) or "")
+        kv[key] = val
+    return kv
+
+
+def _decode_saddr_ipv4(hex_saddr: str) -> tuple[str, str]:
+    raw = (hex_saddr or "").strip()
+    if len(raw) < 16 or not _HEX_RE.fullmatch(raw):
+        return "", ""
+    try:
+        data = bytes.fromhex(raw)
+    except ValueError:
+        return "", ""
+    if len(data) < 8:
+        return "", ""
+    family = int.from_bytes(data[0:2], "little")
+    if family != 2:
+        return "", ""
+    port = int.from_bytes(data[2:4], "big")
+    ip = ".".join(str(b) for b in data[4:8])
+    return normalize_ip(ip), str(port) if port > 0 else ""
+
+
+def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
+    line = str(raw.get("raw_text", "")).strip()
+    host = normalize_host("", ref.filepath)
+    m = _AUDIT_HEADER_RE.match(line)
+    if not m:
+        return NormalizedEvent(
+            physical_id=ref.physical_id,
+            filepath=ref.filepath,
+            linenumber=ref.linenumber,
+            source_type="auditd",
+            host=host,
+            event_type="auditd",
+            summary=line[:320],
+        )
+
+    rec_type, ts_str, seq, body = m.groups()
+    try:
+        timestamp: float | None = float(ts_str)
+    except ValueError:
+        timestamp = None
+
+    kv = _extract_audit_kv(body)
+    pid = clean_str(kv.get("pid"))
+    ppid = clean_str(kv.get("ppid"))
+    user = clean_str(kv.get("UID") or kv.get("EUID") or kv.get("acct") or kv.get("uid"))
+    image_path = clean_str(kv.get("exe"))
+    comm = clean_str(kv.get("comm"))
+    syscall_name = clean_str(kv.get("SYSCALL") or kv.get("syscall"))
+    target_path = ""
+    command_line = ""
+    dst_ip = ""
+    dst_port = ""
+    src_ip = normalize_ip(kv.get("addr"))
+
+    if rec_type == "EXECVE":
+        argc_raw = kv.get("argc", "0")
+        try:
+            argc = min(32, max(0, int(argc_raw)))
+        except ValueError:
+            argc = 0
+        argv: list[str] = []
+        for idx in range(argc):
+            key = f"a{idx}"
+            if key in kv:
+                argv.append(decode_audit_hex(kv[key]))
+        command_line = " ".join(a for a in argv if a).strip()
+    elif rec_type == "PROCTITLE":
+        command_line = decode_audit_hex(kv.get("proctitle", ""))
+    elif rec_type == "USER_CMD":
+        command_line = decode_audit_hex(kv.get("cmd", ""))
+    elif rec_type == "PATH":
+        target_path = decode_audit_hex(kv.get("name", ""))
+    elif rec_type == "CWD":
+        target_path = decode_audit_hex(kv.get("cwd", ""))
+    elif rec_type == "SOCKADDR":
+        dst_ip, dst_port = _decode_saddr_ipv4(kv.get("saddr", ""))
+
+    extra: dict[str, Any] = {"audit_type": rec_type, "audit_seq": seq}
+    for key in ("key", "success", "exit", "ses", "tty", "auid", "AUID", "comm", "nametype"):
+        if kv.get(key):
+            extra[key] = kv[key]
+    if syscall_name:
+        extra["syscall"] = syscall_name
+    if comm and not image_path:
+        image_path = comm
+
+    detail = command_line or target_path or (f"{dst_ip}:{dst_port}" if dst_ip else "") or body[:220]
+    summary_parts = [p for p in (f"auditd:{rec_type}", image_path, detail) if p]
+
+    return NormalizedEvent(
+        physical_id=ref.physical_id,
+        filepath=ref.filepath,
+        linenumber=ref.linenumber,
+        source_type="auditd",
+        timestamp=timestamp,
+        host=host,
+        event_type=f"auditd:{rec_type}",
+        action=syscall_name or rec_type,
+        user=user,
+        pid=pid,
+        ppid=ppid,
+        session_id=clean_str(kv.get("ses")),
+        image_path=image_path,
+        command_line=command_line,
+        target_path=target_path,
+        src_ip=src_ip,
+        dst_ip=dst_ip,
+        dst_port=dst_port,
+        uid=f"audit:{seq}",
+        summary=" | ".join(summary_parts)[:360],
+        extra=extra,
+    )
+
+
+class AuditdSequenceAssembler:
+    def __init__(self, *, max_pending: int = 64) -> None:
+        self._max_pending = max(8, int(max_pending))
+        self._groups: OrderedDict[tuple[str, str], list[NormalizedEvent]] = OrderedDict()
+
+    def push(self, event: NormalizedEvent) -> Iterator[NormalizedEvent]:
+        seq = str(event.extra.get("audit_seq") or "")
+        if event.source_type != "auditd" or not seq:
+            yield event
+            return
+        key = (event.host, seq)
+        if key in self._groups:
+            self._groups.move_to_end(key)
+            self._groups[key].append(event)
+        else:
+            self._groups[key] = [event]
+        while len(self._groups) > self._max_pending:
+            _, oldest = self._groups.popitem(last=False)
+            yield from self._emit_group(oldest)
+
+    def flush(self) -> Iterator[NormalizedEvent]:
+        while self._groups:
+            _, items = self._groups.popitem(last=False)
+            yield from self._emit_group(items)
+
+    def _emit_group(self, items: list[NormalizedEvent]) -> Iterator[NormalizedEvent]:
+        if len(items) == 1:
+            yield items[0]
+            return
+
+        syscall_ev: NormalizedEvent | None = None
+        execve_cmd = ""
+        proctitle_cmd = ""
+        cwd = ""
+        paths: list[str] = []
+        dst_ip = ""
+        dst_port = ""
+        for ev in items:
+            atype = str(ev.extra.get("audit_type") or "")
+            if atype == "SYSCALL" and syscall_ev is None:
+                syscall_ev = ev
+            elif atype == "EXECVE" and ev.command_line:
+                execve_cmd = ev.command_line
+            elif atype == "PROCTITLE" and ev.command_line:
+                proctitle_cmd = ev.command_line
+            elif atype == "CWD" and ev.target_path:
+                cwd = ev.target_path
+            elif atype == "PATH" and ev.target_path and ev.target_path not in paths:
+                paths.append(ev.target_path)
+            elif atype == "SOCKADDR" and ev.dst_ip:
+                dst_ip, dst_port = ev.dst_ip, ev.dst_port
+
+        full_cmd = execve_cmd or proctitle_cmd
+        primary_path = next(
+            (p for p in paths if not p.startswith(("/lib/", "/usr/lib/", "/etc/ld.so"))),
+            paths[0] if paths else "",
+        )
+        host_img = syscall_ev.image_path if syscall_ev is not None else ""
+        host_user = syscall_ev.user if syscall_ev is not None else ""
+        host_pid = syscall_ev.pid if syscall_ev is not None else ""
+        host_ppid = syscall_ev.ppid if syscall_ev is not None else ""
+
+        for ev in items:
+            if not ev.user and host_user:
+                ev.user = host_user
+            if not ev.pid and host_pid:
+                ev.pid = host_pid
+            if not ev.ppid and host_ppid:
+                ev.ppid = host_ppid
+            if not ev.image_path and host_img:
+                ev.image_path = host_img
+            if cwd:
+                ev.extra["cwd"] = cwd
+            if ev is syscall_ev:
+                if full_cmd and not ev.command_line:
+                    ev.command_line = full_cmd
+                if primary_path and not ev.target_path:
+                    ev.target_path = primary_path
+                if dst_ip and not ev.dst_ip:
+                    ev.dst_ip = dst_ip
+                    ev.dst_port = dst_port
+                if paths:
+                    ev.extra["audit_paths"] = paths[:6]
+                detail = ev.command_line or ev.target_path or (f"{ev.dst_ip}:{ev.dst_port}" if ev.dst_ip else "")
+                if detail:
+                    ev.summary = " | ".join(p for p in (ev.event_type, ev.image_path, detail) if p)[:360]
+            yield ev

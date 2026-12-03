@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from submission_agent.parsers.common import (
     clean_str,
@@ -17,11 +18,13 @@ _EVENT_ID_RE = re.compile(r"<EventID[^>]*>(\d+)</EventID>")
 _SYSTEM_TIME_RE = re.compile(r"""SystemTime=['"]([^'"]+)['"]""")
 _COMPUTER_RE = re.compile(r"<Computer>([^<]+)</Computer>")
 _CHANNEL_RE = re.compile(r"<Channel>([^<]+)</Channel>")
+_PROVIDER_RE = re.compile(r"""<Provider\b[^>]*Name=['"]([^'"]+)['"]""")
 _EXEC_PID_RE = re.compile(r"""<Execution\b[^>]*ProcessID=['"](\d+)['"]""")
 _DATA_RE = re.compile(r"""<Data\s+Name=['"]([^'"]+)['"](?:\s*/>|>(.*?)</Data>)""", re.DOTALL)
 _UNNAMED_DATA_RE = re.compile(r"<Data>([^<]+)</Data>")
 _USER_DATA_BLOCK_RE = re.compile(r"<UserData\b[^>]*>(.*?)</UserData>", re.DOTALL)
 _XML_LEAF_RE = re.compile(r"<(?:[\w.-]+:)?([A-Za-z_][\w.-]*)\b[^>]*>([^<]+)</(?:[\w.-]+:)?\1>")
+_URL_OR_PATH_RE = re.compile(r"(?:https?://[^\s<>\"']+|(?:[a-zA-Z]:\\|\\\\)[^\s<>\"']+)")
 
 
 def parse_windows_xml_record(
@@ -45,9 +48,13 @@ def parse_windows_xml_record(
     channel = clean_str(unescape_xml_text(chan_m.group(1))) if chan_m else ""
     chan_low = channel.lower()
 
+    prov_m = _PROVIDER_RE.search(xml_text)
+    provider = clean_str(unescape_xml_text(prov_m.group(1))) if prov_m else ""
+    chan_prov = f"{chan_low} {provider.lower()}"
+
     resolved_source = source_type
     if resolved_source == "win_xml":
-        if "sysmon" in chan_low:
+        if "sysmon" in chan_prov:
             resolved_source = "sysmon"
         elif chan_low == "security":
             resolved_source = "win_security"
@@ -76,14 +83,22 @@ def parse_windows_xml_record(
 
     if resolved_source == "sysmon":
         prefix = "Sysmon"
-    elif "powershell" in chan_low:
+    elif "powershell" in chan_prov:
         prefix = "WinPS"
-    elif "taskscheduler" in chan_low:
+    elif "taskscheduler" in chan_prov:
         prefix = "WinTask"
-    elif "defender" in chan_low:
+    elif "defender" in chan_prov:
         prefix = "WinDef"
-    elif "winrm" in chan_low:
+    elif "winrm" in chan_prov:
         prefix = "WinRM"
+    elif "wmi-activity" in chan_prov:
+        prefix = "WinWMI"
+    elif "bits-client" in chan_prov:
+        prefix = "WinBits"
+    elif "terminalservices" in chan_prov:
+        prefix = "WinTS"
+    elif chan_low == "application" or "msiinstaller" in chan_prov:
+        prefix = "WinApp"
     elif chan_low == "system":
         prefix = "WinSys"
     else:
@@ -101,6 +116,8 @@ def parse_windows_xml_record(
             data.get("ProcessId")
             or data.get("ProcessID")
             or data.get("SourceProcessId")
+            or data.get("ClientProcessId")
+            or data.get("processId")
             or exec_pid
             or ""
         )
@@ -113,6 +130,7 @@ def parse_windows_xml_record(
         or data.get("SubjectUserName")
         or data.get("AccountName")
         or data.get("TargetUser")
+        or data.get("Param1")
     )
     image_path = clean_str(
         data.get("Image")
@@ -123,16 +141,38 @@ def parse_windows_xml_record(
     )
     if not image_path and prefix == "WinPS":
         image_path = "powershell.exe"
+    elif not image_path and provider.lower() == "msiinstaller":
+        image_path = "msiexec.exe"
     parent_image = clean_str(data.get("ParentImage") or data.get("ParentProcessName"))
     script_block = data.get("ScriptBlockText", "")
+    wmi_cmd = ""
+    if prefix == "WinWMI":
+        wmi_parts = [
+            data.get("Consumer", ""),
+            data.get("EventFilter", ""),
+            data.get("PossibleCause", ""),
+            data.get("Operation", ""),
+        ]
+        wmi_cmd = " | ".join(p for p in wmi_parts if p)
+    unnamed_cmd = ""
+    if unnamed_vals and prefix == "WinApp":
+        unnamed_cmd = " ".join(unnamed_vals[:4])
     command_line = clean_str(
         data.get("CommandLine")
         or data.get("ParentCommandLine")
         or (script_block[:1200] if script_block else "")
+        or wmi_cmd
+        or unnamed_cmd
     )
     share_name = clean_str(data.get("ShareName"))
     rel_target = clean_str(data.get("RelativeTargetName"))
     share_target = f"{share_name}\\{rel_target}" if (share_name and rel_target) else (share_name or rel_target)
+    unnamed_target = ""
+    for uv in unnamed_vals:
+        m_up = _URL_OR_PATH_RE.search(uv)
+        if m_up:
+            unnamed_target = m_up.group(0)
+            break
     target_path = clean_str(
         data.get("TargetFilename")
         or data.get("TargetObject")
@@ -143,14 +183,21 @@ def parse_windows_xml_record(
         or data.get("ImagePath")
         or data.get("TaskName")
         or data.get("ServiceName")
+        or data.get("PossibleCause")
+        or data.get("Consumer")
+        or data.get("Destination")
+        or data.get("name")
         or share_target
-        or (unnamed_vals[0] if unnamed_vals and ("\\" in unnamed_vals[0] or "/" in unnamed_vals[0]) else "")
+        or unnamed_target
     )
+    url = clean_str(data.get("url") or (unnamed_target if unnamed_target.lower().startswith(("http://", "https://")) else ""))
     src_ip = normalize_ip(
         data.get("SourceIp")
         or data.get("SourceAddress")
         or data.get("IpAddress")
         or data.get("NetworkAddress")
+        or data.get("Address")
+        or data.get("Param3")
     )
     src_port = clean_str(data.get("SourcePort") or data.get("IpPort") or data.get("NetworkPort"))
     dst_ip = normalize_ip(data.get("DestinationIp") or data.get("DestAddress"))
@@ -158,6 +205,18 @@ def parse_windows_xml_record(
     domain = clean_str(
         data.get("QueryName") or data.get("DestinationHostname") or data.get("TargetServerName")
     )
+    if url and (not dst_ip or not domain):
+        parsed_url = urlsplit(url)
+        uhost = (parsed_url.hostname or "").strip()
+        if uhost:
+            ip_cand = normalize_ip(uhost)
+            if ip_cand:
+                if not dst_ip:
+                    dst_ip = ip_cand
+                if not dst_port and parsed_url.port:
+                    dst_port = str(parsed_url.port)
+            elif not domain and "." in uhost:
+                domain = uhost
 
     object_id = clean_str(
         data.get("ProcessGuid") or data.get("SourceProcessGuid") or data.get("SourceProcessGUID")
@@ -171,11 +230,16 @@ def parse_windows_xml_record(
             or data.get("SubjectLogonId")
             or data.get("TargetLogonId")
         ).lower()
+    session_id = clean_str(data.get("SessionID"))
     uid = object_id or logon_id or clean_str(data.get("LogonGuid")).lower()
 
     extra: dict[str, Any] = {"event_id": event_id}
     if channel:
         extra["Channel"] = channel
+    if provider:
+        extra["Provider"] = provider
+    if exec_pid:
+        extra["exec_pid"] = exec_pid
     if unnamed_vals:
         extra["unnamed_data"] = unnamed_vals[:6]
     for key in (
@@ -231,6 +295,16 @@ def parse_windows_xml_record(
         "SourceHostname",
         "DestinationHostname",
         "TargetUser",
+        "Namespace",
+        "EventFilter",
+        "Consumer",
+        "PossibleCause",
+        "Destination",
+        "Name",
+        "Query",
+        "url",
+        "Address",
+        "SessionID",
     ):
         if key in data:
             extra[key] = data[key]
@@ -249,7 +323,7 @@ def parse_windows_xml_record(
             f"enc={data['TicketEncryptionType']}" if "TicketEncryptionType" in data else "",
             f"svc={data['ServiceName']}" if "ServiceName" in data and data["ServiceName"] != target_path else "",
             f"details={data['Details']}" if "Details" in data else "",
-            f"src={src_ip}" if src_ip and event_id in {"4624", "4625", "4648", "4768", "4769", "4771"} else "",
+            f"src={src_ip}" if src_ip and event_id in {"4624", "4625", "4648", "4768", "4769", "4771", "1149", "21"} else "",
             " ".join(unnamed_vals[:3]) if unnamed_vals and not target_path else "",
         )
         if h
@@ -257,6 +331,7 @@ def parse_windows_xml_record(
     primary_detail = (
         command_line[:240]
         or target_path
+        or url
         or domain
         or (f"{dst_ip}:{dst_port}" if dst_ip else "")
     )
@@ -282,6 +357,7 @@ def parse_windows_xml_record(
         object_id=object_id,
         actor_id=actor_id,
         logon_id=logon_id,
+        session_id=session_id,
         image_path=image_path,
         parent_image=parent_image,
         command_line=command_line,
@@ -291,6 +367,7 @@ def parse_windows_xml_record(
         dst_ip=dst_ip,
         dst_port=dst_port,
         domain=domain,
+        url=url,
         uid=uid,
         summary=" | ".join(summary_parts),
         extra=extra,
