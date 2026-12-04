@@ -24,7 +24,7 @@ AptAgent/
 │   ├── llm/                         # 模型接口层：官方 5 模型目录、线程安全预算、自适应并发流式客户端、Schema 校验与三家族路由
 │   ├── context/                     # 上下文工程层：提示词、证据视图拼装、渐进式 DFIR 领域知识与账本优先压缩器
 │   └── orchestration/               # 编排控制层：显式 StateGraph 引擎、调查账本、8 个原子状态节点与 ATT&CK v19 战术校准器
-├── scripts/                         # 本地评测、难例基准构建、Oracle 反事实消融、错误诊断与镜像打包脚本
+├── scripts/                         # 本地评测、参考基准构建、Oracle 消融、5 模型预算模拟、错误诊断与镜像打包脚本
 ├── scoring/                         # 官方 v2 本地评分脚本
 ├── tests/                           # 按架构层级划分的单元测试与契约测试
 ├── Dockerfile                       # 官方提交镜像构建文件
@@ -56,7 +56,7 @@ uv run --env-file .env python scripts/evaluate_all.py \
   --data-dir train --output-dir .local-output/train_online \
   --profile default --patch configs/profiles/leave_one_out.json
 
-# 构建并校验 21 场景自收集参考测试集（仅作测试参考，不作为训练集）
+# 构建并校验 22 场景自收集参考测试集（authoritative-v3，仅作测试参考，不作为训练集）
 uv run python scripts/build_authoritative_bench.py
 make eval DATA_DIR=data/bench_dev PROFILE=rule_only
 make eval DATA_DIR=data/bench_blind PROFILE=rule_only
@@ -66,7 +66,7 @@ uv run python scripts/oracle_ablation.py \
   --data-dir data/bench_blind --pred-dir .local-output/bench_blind_rule_only
 
 # 构建并导出线上提交镜像（{IMAGE_NAME}_{TAG}.tar）
-make package IMAGE_NAME=apt-agent TAG=v15 TARGET_PLATFORM=linux/amd64
+make package IMAGE_NAME=apt-agent TAG=v17 TARGET_PLATFORM=linux/amd64
 ```
 
 详细文档：

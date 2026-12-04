@@ -15,6 +15,7 @@
 | `v14` | 2026-12-04 | `66fc46d` | `apt-agent_v14.tar` | 95.00 | **69** | 838s | 3,528,709 in / 352,016 out | 禁用 `hy4` 并将高价 `glm-5.3` 前置初筛导致尾部预算枯竭，叠加激进剪枝进一步拉低 B 榜 |
 | `v15` | 2026-12-04 | `39dd8cc` | `apt-agent_v15.tar` | 95.00（离线/在线一致） | **74.945** | 1582s | 3,796,041 in / 612,337 out | 恢复三家族全五模型分层路由与高召回核心见证，新增主规则 Top-3 选证与远程配额熔断 |
 | `v16` | 2026-12-05 | `982620b` | `apt-agent_v16.tar` | 95.00（离线/在线一致） | 待评测 | — | — | 全量基线软先验、争议良性账本透传与一致推翻、5 票无垄断 TA 面板（160 事件指纹去重）、0/3 全票否决禁回插、Turn-0 预展开与复杂场景终轮 GLM-5.3 收敛 |
+| `v17` | 2026-12-05 | `fe1f32c` | `apt-agent_v17.tar` | 95.00（离线/在线一致） | 待评测 | — | — | 抗自抑制跨场景基线 v2、解析字段补齐与真实远线程注入/auditd 流桥接、前缀缓存对齐与图复杂度加权预算、条件外科 Precision Refiner、证据锚定 TA v2 与 5 模型平台预算模拟器 |
 
 ## 2. 本地评测记录（当前架构：`novelty_cluster`）
 
@@ -605,3 +606,56 @@ AptAgent v15（`39dd8cc`）在线上 21 场景真实 B 榜取得 **`74.945`**（
 - **元数据与纯净度核查**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`；容器 `/opt/contest` 仅含 `configs/` 与 `submission_agent/`，不含 `.env` 或任何临时文件残留。
 - **断网只读冒烟测试**：以 `--network none` + `-v ./train:/data:ro` + `AGENT_PROFILE=rule_only` 运行 `apt-agent:v16`，退出码 `0`、`verified=True`、总耗时 **`112.56s`**；`ANSWER_PATH` 仅产出 `2024-05-30-apt28/`、`apt29-adfs/`、`uat4356/` 与 0 字节 `done.txt`，经官方评分器 `scoring/score_predictions_v2.py` 校验精确得分 **`95.00`**（`100.00 / 100.00 / 85.00`）。
 - **产物路径**：提交镜像包保存于 `.local-output/submissions/apt-agent_v16.tar`，正式评测产物归档于 `.local-output/v16-archive/`（含 `archive_index.json`）。
+
+## 14. AptAgent v17 与 `authoritative-v3` 参考基准体系评测记录
+
+### 14.1 `authoritative-v3` 参考基准体系重构（对齐官方契约，严守零过拟合边界）
+
+通过对官方 `train/` 标注口径与历史 `authoritative-v2` 评测集的系统审计，发现旧版参考集存在三项结构性失真：标注缺失进程终止事件（`0/480` `TERMINATE`，而官方 `train/` 占 `30.7%`）导致正常攻击生命周期召回被误判为幻觉 FP；Windows XML 残留大量官方零出现的高频句柄/对象审计洪水（`WinSec:4656/4658/4663/4690/5158`、`Sysmon:12`）；以及跨数据源假拼接与 2 处 `dev`/`blind` 攻击溯源重叠。
+
+据此通过 [build_authoritative_bench.py](file:///home/r3t2/competition/DataCon2026/AptAgent/scripts/build_authoritative_bench.py)（`6a0ad2c`）完成 `authoritative-v3` 重构（仍严格定位为泛化与回归测试参考集，不作为训练集或调参依据）：
+- **攻击进程完整生命周期对齐**：实现 `expand_attack_lifecycle`，跳过 OS 宿主容器进程，补齐 `Sysmon:1 ↔ WinSec:4688` 创建对及同进程 `Sysmon:5` / `WinSec:4689` / `eCAR:PROCESS:TERMINATE` 与关键文件/网络/管道生命周期事件（同 PID 存在终止记录时覆盖率达 `207/207 = 100%`），同时修复 5 处漏标步骤；
+- **去假拼接、零噪声洪水与零泄漏**：过滤全部非官方高频审计洪水事件，停止无关 `oilrig_clean_ecar`/`dapt` 背景假拼接，实现 XML `<EventData>` 内部主机名/域引用全量一致改写，净化 `dev-13` 异常 5.5MB 外联流，并消除 `blind-04` 与 `blind-05` 的 `dev`/`blind` 攻击重叠；
+- **新增权威多主机盲测场景与重复保活同步抽稀**：接入 OTRF APT29 Day 2 原生 4 主机 Sysmon/Security 与 6 份 Zeek 日志构建 `blind-08-apt29-eval-day2`（9 步、8 战术），并在建索引前对 `dev-01` 与 `blind-08` 的每 2 秒重复 PoshC2 保活心跳执行原始日志与真值同步抽稀（保留首中尾多时段样本与全部独特 HTTP/PE/证书/主机生命周期，残留 C2 标注率 100%、悬空引用为 0）。最终 22 场景共 `461,578` 条记录、`1,514` 条真值（含 `335` 条 `TERMINATE`，占 `22.1%`）、覆盖 14 个 ATT&CK v19 战术，经官方评分器 `scoring/score_predictions_v2.py` 逐场景自评 `22/22` 全部 `100.00`。
+
+### 14.2 AptAgent v17 核心升级点（`fe1f32c`）
+
+全部改动均基于通用操作系统、网络取证与多模型工程语义设计，不针对 `data/` 做任何特化调参，且战术归因严格遵循“纯行为证据锚定、零二进制名 CTI 猜测”原则：
+
+1. **底座修复、前缀缓存对齐与预算工程**（`app/runner.py`、`llm/{budget,client}.py`、`context/assembler.py`、`orchestration/nodes/{build_env,triage,investigate,challenge,adjudicate,ta_attribute}.py`、`tools/forensic_tools.py`）：
+   - 先并行构图再按图复杂度加权分配场景预算（权重 `0.65–1.20`，保障零强规则升级场景具备完整蓝队挑战与三家族终审预算），并配套 5 模型 B 榜平台预算模拟器 [simulate_platform_budget.py](file:///home/r3t2/competition/DataCon2026/AptAgent/scripts/simulate_platform_budget.py)；
+   - 初筛前两路 DeepSeek 共享固定卡片顺序命中前缀缓存（`slot 0` 思考上限放宽至 `5120`，`slot_idx >= 1` 启用 `effort=none`），TA 专家将 `<INVESTIGATION_FINDINGS>` 置入共享前缀并将 `draft_line` 移至 `</TELEMETRY_DATA>` 之后实现 5 路 100% 前缀缓存复用，超长链（`>85` 事件）第五槽平滑切至 `hy4` 保持三家族最大 `2/5` 无垄断且显著压降长链开销；
+   - 修复多行 `get_entity_baseline` 账本截断与调查中间轮假设入账，将 `<INVESTIGATION_LEDGER>` 与 `<BASELINE_STATS>` 透传至 `adjudicate`，在 `trace_lateral_links` 中客观标注目标主机告警状态（`dst_host=<h>[has_alert|no_alert]`），并增强 `OpenAICompatClient`（保留 `POST` 方法与请求头的 `301/302/307/308` 重定向处理、按模型超时连击冷却、区分瞬态拥塞与永久缺失渠道的 `get_channel_failed` 熔断器、未转义 Windows 反斜杠 JSON 容错解析与 ASCII 校准 Token 估算）。
+2. **抗自抑制基线 v2、解析增强、因果桥接与通用检测**（`env/{baseline,templates,graph_builder,cluster_builder,cluster_ranking,causal_bridges}.py`、`parsers/{windows_xml,zeek,ecar}.py`、`detectors/{universal_rules,sequence_detectors}.py`）：
+   - 独立拆分 `auditd`/`ids_alert` 模态家族并在批量测试集启用抗自抑制基线容差与 `zeek:x509` 主体区分模板，同时为含裸 IP/自签 TLS 证书或稀有公网 IP 的 C2 心跳免除 `PERIODIC_BG` 压制；
+   - 补齐 Windows XML（`PipeName`/`AccessMask`/`AttributeLDAPDisplayName`/`MemberName`/`TransmittedServices`/`ThreatName`，移除空命令行回填父命令行）、Zeek 与 eCAR 关键取证字段；修复 `auditd` 30 秒活跃 PID 复用与 `SOCKADDR` 网络流挂载、长连接 `duration` 感知 Zeek 关联、时间感知 `resolve_ip_host(src_ip, ts)` 与真实远线程注入（`Sysmon:8`/`eCAR:THREAD:REMOTE_CREATE`）安全桥接；
+   - 扩展 `IMPAIR_DEFENSES_OR_LOGGING`、`LATERAL_REMOTE_EXEC`、`IMPACT_RECOVERY_INHIBIT` 并新增 `EXFIL_HTTP_POST_UPLOAD`（可背景抑制）、`C2_SUSPICIOUS_NAMED_PIPE`、`IDS_HIGH_SEVERITY_ALERT`，以及 `LotlDiscoveryBurstDetector` 与 `RansomwareFileBurstDetector` 两类有状态序列检测器。
+3. **条件外科精确度精修与证据锚定 TA v2**（`context/prompts.py`、`llm/structured.py`、`orchestration/nodes/adjudicate.py`、`detectors/ta_semantics.py`、`orchestration/ta_calibrator.py`）：
+   - 当终审后确认事件 `>35` 条且零规则占比 `>55%` 时条件触发轻量 `Precision Refiner`，硬锁定全部规则命中、攻击进程完整生命周期（创建/终止/落盘/外联/加载）、登录与敏感注册表事件，仅对零规则旁观簇、零规则旁观进程或极端 `>=12` 条同型刷屏组执行保守剪噪；
+   - 收紧 `TA0005` 侧加载与 `TA0011` 常规安装器误报边界，补充 `TA0043`/`TA0004`/`TA0011` 命名管道行为映射，并优化 `ta_calibrator.py` 锚点优先 Top-3 排序以防高噪声事件挤占主规则证据。
+
+### 14.3 单元测试、全量评测汇总与 5 模型平台预算模拟
+
+- **静态检查与单元测试**：扩展规则 `ruff check --select F,B,SIM,ARG,I,W submission_agent scripts tests` 零告警，全仓库 Python 注释数为 `0`；`python -m unittest discover -s tests -v` 共 **66/66** 项全部通过（新增 [test_v17_features.py](file:///home/r3t2/competition/DataCon2026/AptAgent/tests/test_v17_features.py) 10 组单测）。
+
+| 评测基准集（`authoritative-v3`） | 评测配置 | 场景数 | v17 离线 (`rule_only`) | **v17 在线** | 在线良性满分 | 在线步骤覆盖 | 在线 `O2-NoFP` | 在线 `O4-TARk` 增量 | 在线耗时 (s) | 在线费用 (元) |
+| --- | --- | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 官方 A 榜 `train/` | `leave_one_out` | 3 | **95.00** (`75/0/0`, `81.0s`) | **95.00** (`75/0/0`) | —（0 FP） | **23/23 (100%)** | — | — | **148.4** | **1.8689** |
+| 参考测试集 `data/bench_dev/` (v3) | `leave_one_out` | 14 | **80.36** (`4/4` 良性) | **78.85**（10 攻击均分 **80.40**） | 3/4（离线 4/4） | **54/57 (94.7%)** | **90.22** | **+0.60** | **447.0** | **9.8099** |
+| 参考测试集 `data/bench_blind/` (v3) | `leave_one_out` | 8 | **79.62** (`2/2` 良性) | **78.29**（`blind-08` **80.61**） | **2/2 (100.00)** | **28/31 (90.3%)** | **86.42** | **+1.75** | **247.3** | **5.6141** |
+| **22 场景参考集汇总（`dev` + `blind`）** | `leave_one_out` | **22** | **80.09**（`57.2s`，6/6 良性） | **78.65** | 5/6 | **82/88 (93.2%)** | **88.84** | **+1.02** | **694.3** | **15.4240** |
+| 生产默认配置参考 `data/bench_blind/` (v3) | `default`（含 A 榜先验） | 8 | — | **78.10**（仅差 LOO `-0.19`） | **2/2 (100.00)** | **28/31 (90.3%)** | **86.47** | **+1.75** | **235.8** | **5.7770** |
+
+- **核心结论与 5 模型 B 榜平台预算模拟**：
+  - **官方 `train/` 提速增效且零回退**：离线（`81.03s`，较 v16 提速 22%）与在线（`148.41s`，较 v16 的 `230.95s` 提速 **35.7%**，50 次调用、全 3 场景 `3/3` 终审 + `5/5` TA 投票）均精确取得 **`95.00`**（`100.00 / 100.00 / 85.00`，`75/0/0`，`23/23` 步骤），费用 **`1.8689 元`**。
+  - **新版 `authoritative-v3` 泛化与零样本表现**：在剔除幻觉 FP 并引入未见多主机战役 `blind-08-apt29-eval-day2` 后，22 场景离线均分即达 **`80.09`**（6/6 良性满分），在线 10 例 `bench_dev` 攻击场景均分由离线 `72.61` 跃升至 **`80.40`（`+7.79`）**（`dev-02` 达 `92.45`、`dev-03` 达 `89.88`、`dev-07` 达 `94.72`、`dev-01` 达成 `12/12` 满分步骤）；`bench_blind` 全部 5 例 Windows 攻击场景达成 **`27/27`（100%）** 步骤召回，全新未见 4 主机 `blind-08-apt29-eval-day2` 在线达 **`80.61`（`9/9` 步骤、`185/75/47`）**；`default` 生产配置（`78.10`）与留一法（`78.29`）仅差 `0.19` 分，验证抗自抑制基线零先验退化。`Precision Refiner` 在 4 例高噪声长链上外科触发（单次耗时 `4.3–4.7s`、花费 `0.018 元`），全程未削减任何攻击步骤。
+  - **5 模型 B 榜平台预算与吞吐审计**：全部 33 次联机场景运行（`train` + `dev` + `blind` LOO + `blind` `default`）全程 **0 次预算跳过**，22 场景参考集总输出 Token 压降至 **`346,409`**（较 v15 线上 B 榜 `612,337` 下降 **43.4%**，较 v16 21 场景 `397,633` 下降 **12.9%**），墙钟仅 **`694.3s`**（较 v16 提速 **30.1%**）。经 `scripts/simulate_platform_budget.py` 按平台 5 模型真实单价模拟：
+    - 基于官方真实规模 `train_online` 投影 21 场景全攻击上界：**`13.46 元`**（较 18.80 元准入上限保有 **`+5.34 元`** 裕度，`safe_for_b_board: true`）；
+    - 基于 22 场景超长链参考集（16 攻击 + 6 良性）投影 21 场景：**`15.96 元`**（保有 **`+2.84 元`** 裕度，`safe_for_b_board: true`）。
+
+### 14.4 Docker 官方契约打包与断网只读冒烟验收
+
+- **提交镜像导出**：`IMAGE_NAME=apt-agent TAG=v17 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 通过全量 66 项单测自检并成功构建导出 `.local-output/submissions/apt-agent_v17.tar`（**45 MB**）。
+- **元数据与纯净度核查**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`；容器 `/opt/contest` 仅含 `configs/` 与 `submission_agent/`，无任何 `.env` 或临时文件残留。
+- **断网只读冒烟测试**：以 `--network none` + `-v ./train:/data:ro` + `AGENT_PROFILE=rule_only` 运行 `apt-agent:v17`，退出码 `0`、`verified=True`、总耗时 **`97.26s`**（较 v16 的 `112.56s` 提速 `13.6%`）；`ANSWER_PATH` 仅产出 `2024-05-30-apt28/`、`apt29-adfs/`、`uat4356/` 与 0 字节 `done.txt`，经官方评分器 `scoring/score_predictions_v2.py` 校验精确得分 **`95.00`**（`100.00 / 100.00 / 85.00`，`75/0/0`、`23/23` 步骤）。
+- **产物路径**：提交镜像包保存于 `.local-output/submissions/apt-agent_v17.tar`，正式评测产物归档于 `.local-output/v17-archive/`（含 `archive_index.json`）。
