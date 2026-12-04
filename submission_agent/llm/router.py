@@ -188,7 +188,7 @@ class ModelRouter:
         with self._lock:
             emp = self._empty_counts.get((role, base), 0)
         spec = get_model_spec(model)
-        if emp >= 2 and role in {"triage", "investigate"} and spec.supports_none_off and desired in {"low", "medium", "high", "max"}:
+        if emp >= 2 and role in {"triage", "investigator"} and spec.supports_none_off and desired in {"low", "medium", "high", "max"}:
             desired = "none"
         elif emp >= 2 and desired in {"medium", "high", "max"}:
             desired = "low"
@@ -286,7 +286,7 @@ class ModelRouter:
             if alt_model:
                 current_model = alt_model
                 alt_spec = get_model_spec(alt_model)
-                current_effort_override = "none" if (is_empty_trunc and alt_spec.supports_none_off) else "low"
+                current_effort_override = "none" if (is_empty_trunc and alt_spec.supports_none_off) else None
             else:
                 if eff != "none" and spec.supports_none_off:
                     current_effort_override = "none"
@@ -357,7 +357,7 @@ class ModelRouter:
             {"role": "assistant", "content": last_resp.content[:1200]},
             {"role": "user", "content": format_repair_instruction(role, val.errors)},
         ]
-        repair_eff = safe_reasoning_effort(last_resp.model, "low")
+        repair_eff = safe_reasoning_effort(last_resp.model, last_resp.reasoning_effort or "low")
         repair_outcome = self.client.chat_completion_outcome(
             model=last_resp.model,
             messages=repair_msgs,

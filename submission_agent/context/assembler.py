@@ -14,27 +14,16 @@ from submission_agent.context.prompts import (
     SYSTEM_TRIAGE_PROMPT,
 )
 from submission_agent.context.skills import render_skills_block, select_skills_for_scenario
+from submission_agent.detectors.ta_semantics import build_semantic_ta_pool
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.templates import ip_class
-from submission_agent.orchestration.ta_calibrator import build_semantic_ta_pool
 
 if TYPE_CHECKING:
     from submission_agent.orchestration.ledger import InvestigationLedger
     from submission_agent.tools.basket import EvidenceBasket
     from submission_agent.tools.forensic_tools import ForensicToolbox
 
-_BUNDLE_SKELETON_TYPES = frozenset(
-    {
-        "eCAR:PROCESS:CREATE",
-        "eCAR:PROCESS:TERMINATE",
-        "eCAR:USER_SESSION:LOGIN",
-        "Sysmon:1",
-        "Sysmon:5",
-        "WinSec:4688",
-        "WinSec:4689",
-        "WinSec:4624",
-    }
-)
+from submission_agent.schema import SKELETON_EVENT_TYPES, TERM_EVENT_TYPES, path_basename
 
 
 def _fmt_step_time(ts: float | None) -> str:
@@ -257,7 +246,7 @@ def _rank_cluster_bundle_events(
             tier1.append(pid)
             if src:
                 seen_sources.add(src)
-        elif pid in core_set or (ev is not None and ev.event_type in _BUNDLE_SKELETON_TYPES):
+        elif pid in core_set or (ev is not None and ev.event_type in SKELETON_EVENT_TYPES):
             tier2.append(pid)
             if src:
                 seen_sources.add(src)
@@ -269,7 +258,7 @@ def _rank_cluster_bundle_events(
     return tier1 + tier2 + tier3 + tier4
 
 
-def render_evidence_bundle(
+def render_evidence_bundle_with_groups(
     *,
     graph: ScenarioEntityGraph,
     basket: EvidenceBasket,
@@ -280,7 +269,8 @@ def render_evidence_bundle(
     max_events: int = 180,
     max_line_len: int = 400,
     use_core_witness_only: bool = True,
-) -> str:
+    include_groups: bool = False,
+) -> tuple[str, dict[str, list[str]]]:
     cluster_clean: list[list[str]] = []
     cluster_ranked: list[list[str]] = []
     cluster_pos: list[dict[str, int]] = []
@@ -299,6 +289,35 @@ def render_evidence_bundle(
         if pid not in excluded_pids and pid not in all_cluster_pids and pid not in seen_extra:
             seen_extra.add(pid)
             extra_clean.append(pid)
+
+    group_to_pids: dict[str, list[str]] = {}
+    group_lines: list[str] = []
+    if include_groups:
+        raw_groups: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
+        for c, ev_ids in zip(confirmed_clusters, cluster_clean, strict=False):
+            for pid in ev_ids:
+                if pid in graph.rule_hits_by_id:
+                    continue
+                ev = graph.events.get(pid)
+                if ev is None:
+                    continue
+                img = path_basename(ev.image_path) or ev.source_type or "-"
+                raw_groups[(c.cluster_id, ev.host or "-", img, ev.event_type or "-")].append(pid)
+        ranked_groups = sorted(
+            ((key, pids) for key, pids in raw_groups.items() if len(pids) >= 4),
+            key=lambda item: (-len(item[1]), item[0]),
+        )[:24]
+        if ranked_groups:
+            group_lines.append(
+                "=== EVENT GROUPS (100% coverage of repeating rule-free events; cite G# in exclude_group_ids to bulk-exclude benign groups) ==="
+            )
+            for idx, ((cid, host, img, etype), pids) in enumerate(ranked_groups, start=1):
+                gid = f"G{idx}"
+                group_to_pids[gid] = pids
+                sample_aliases = [basket.register_event(pid) for pid in pids[:2]]
+                group_lines.append(
+                    f"  {gid}: cluster={cid} host={host} img={img} type={etype} count={len(pids)} samples={','.join(sample_aliases)}"
+                )
 
     n_clusters = len(confirmed_clusters)
     extra_reserve = min(len(extra_clean), 24)
@@ -343,7 +362,7 @@ def render_evidence_bundle(
         extra_cursor += 1
         allocated += 1
 
-    lines: list[str] = []
+    lines: list[str] = list(group_lines)
     for c, picked, orig_clean, pos_map in zip(
         confirmed_clusters,
         picked_per_cluster,
@@ -355,8 +374,9 @@ def render_evidence_bundle(
         bin_flag = ", NEW_BIN" if c.has_novel_image else ""
         cad_flag = f", {c.cadence_tag}" if c.cadence_tag else ""
         amb_flag = f", ambient_filtered={len(c.ambient_ids)}" if (use_core_witness_only and c.ambient_ids) else ""
+        sensor_flag = ", network_sensor" if (c.hosts and all(graph.is_sensor_host(h) for h in c.hosts)) else ""
         lines.append(
-            f"=== CLUSTER {c.cluster_id} (hosts={','.join(c.hosts)}, core={len(orig_clean)}/{len(c.event_ids)}, shown={len(picked)}, max_rule={c.max_rule_score:.2f}{bin_flag}{cad_flag}{amb_flag}) ==="
+            f"=== CLUSTER {c.cluster_id} (hosts={','.join(c.hosts)}{sensor_flag}, core={len(orig_clean)}/{len(c.event_ids)}, shown={len(picked)}, max_rule={c.max_rule_score:.2f}{bin_flag}{cad_flag}{amb_flag}) ==="
         )
         if rule_tags:
             lines.append(f"  Rules: {', '.join(rule_tags)}")
@@ -373,7 +393,34 @@ def render_evidence_bundle(
             if line:
                 lines.append("  " + line)
 
-    return "\n".join(lines)
+    return "\n".join(lines), group_to_pids
+
+
+def render_evidence_bundle(
+    *,
+    graph: ScenarioEntityGraph,
+    basket: EvidenceBasket,
+    confirmed_clusters: list[EntityCluster],
+    extra_pids: list[str],
+    excluded_pids: set[str],
+    pid_to_clusters: dict[str, list[str]],
+    max_events: int = 180,
+    max_line_len: int = 400,
+    use_core_witness_only: bool = True,
+) -> str:
+    text, _ = render_evidence_bundle_with_groups(
+        graph=graph,
+        basket=basket,
+        confirmed_clusters=confirmed_clusters,
+        extra_pids=extra_pids,
+        excluded_pids=excluded_pids,
+        pid_to_clusters=pid_to_clusters,
+        max_events=max_events,
+        max_line_len=max_line_len,
+        use_core_witness_only=use_core_witness_only,
+        include_groups=False,
+    )
+    return text
 
 
 def build_auto_baseline_summary(
@@ -463,8 +510,8 @@ def build_challenge_messages(
         extra_pids=extra_pids,
         excluded_pids=excluded_pids,
         pid_to_clusters=pid_to_clusters,
-        max_events=150,
-        max_line_len=380,
+        max_events=80,
+        max_line_len=340,
     )
     user_text = (
         f"{overview}\n\n"
@@ -481,6 +528,48 @@ def build_challenge_messages(
     ]
 
 
+def build_adjudicator_bundle(
+    *,
+    graph: ScenarioEntityGraph,
+    basket: EvidenceBasket,
+    confirmed_clusters: list[EntityCluster],
+    extra_pids: list[str],
+    excluded_pids: set[str],
+    attack_summary: str,
+    pid_to_clusters: dict[str, list[str]],
+    challenge_summary: str = "",
+) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
+    overview = graph.render_scenario_overview()
+    bundle, group_to_pids = render_evidence_bundle_with_groups(
+        graph=graph,
+        basket=basket,
+        confirmed_clusters=confirmed_clusters,
+        extra_pids=extra_pids,
+        excluded_pids=excluded_pids,
+        pid_to_clusters=pid_to_clusters,
+        max_events=120,
+        max_line_len=360,
+        include_groups=True,
+    )
+    challenge_block = f"\nBlue-team challenge review:\n{challenge_summary}\n" if challenge_summary else ""
+    user_text = (
+        f"{overview}\n\n"
+        f"Proposed attack summary: {attack_summary or '-'}\n"
+        f"Proposed clusters: {[c.cluster_id for c in confirmed_clusters]}\n"
+        f"Proposed extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
+        f"{challenge_block}\n"
+        f"<TELEMETRY_DATA>\n{bundle}\n</TELEMETRY_DATA>\n\n"
+        'Audit this proposed attack strictly for false positives, unrelated benign clusters, or repeating benign event groups (cite G# in exclude_group_ids). Return action="verdict" directly.'
+    )
+    return (
+        [
+            {"role": "system", "content": SYSTEM_ADJUDICATOR_PROMPT},
+            {"role": "user", "content": user_text},
+        ],
+        group_to_pids,
+    )
+
+
 def build_adjudicator_messages(
     *,
     graph: ScenarioEntityGraph,
@@ -492,31 +581,17 @@ def build_adjudicator_messages(
     pid_to_clusters: dict[str, list[str]],
     challenge_summary: str = "",
 ) -> list[dict[str, str]]:
-    overview = graph.render_scenario_overview()
-    bundle = render_evidence_bundle(
+    msgs, _ = build_adjudicator_bundle(
         graph=graph,
         basket=basket,
         confirmed_clusters=confirmed_clusters,
         extra_pids=extra_pids,
         excluded_pids=excluded_pids,
+        attack_summary=attack_summary,
         pid_to_clusters=pid_to_clusters,
-        max_events=180,
-        max_line_len=400,
+        challenge_summary=challenge_summary,
     )
-    challenge_block = f"\nBlue-team challenge review:\n{challenge_summary}\n" if challenge_summary else ""
-    user_text = (
-        f"{overview}\n\n"
-        f"Proposed attack summary: {attack_summary or '-'}\n"
-        f"Proposed clusters: {[c.cluster_id for c in confirmed_clusters]}\n"
-        f"Proposed extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
-        f"{challenge_block}\n"
-        f"<TELEMETRY_DATA>\n{bundle}\n</TELEMETRY_DATA>\n\n"
-        'Audit this proposed attack strictly for false positives, unrelated benign clusters, or over-pruning. Return action="verdict" directly.'
-    )
-    return [
-        {"role": "system", "content": SYSTEM_ADJUDICATOR_PROMPT},
-        {"role": "user", "content": user_text},
-    ]
+    return msgs
 
 
 def build_ta_specialist_messages(
@@ -568,7 +643,6 @@ def build_ta_specialist_messages(
                 break
             keep_set.add(pid)
 
-        term_types = {"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"}
         covered_src_cluster: set[tuple[str, str]] = set()
         covered_step_buckets: set[tuple[str, str, int]] = set()
         for pid in full_ordered:
@@ -585,7 +659,7 @@ def build_ta_specialist_messages(
             if pid in keep_set:
                 continue
             ev = graph.events[pid]
-            if ev.event_type in term_types:
+            if ev.event_type in TERM_EVENT_TYPES:
                 continue
             cids = pid_to_clusters.get(pid)
             sc_key = (ev.source_type, cids[0] if cids else "-")
@@ -600,7 +674,7 @@ def build_ta_specialist_messages(
             if pid in keep_set:
                 continue
             ev = graph.events[pid]
-            if ev.event_type in term_types:
+            if ev.event_type in TERM_EVENT_TYPES:
                 continue
             actor = ev.actor_id or ev.object_id or ev.pid or ev.uid or ev.physical_id
             sb_key = (ev.host or "-", actor, int((ev.timestamp or 0.0) // 15.0))

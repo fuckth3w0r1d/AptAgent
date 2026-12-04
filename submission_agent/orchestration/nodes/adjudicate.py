@@ -3,15 +3,19 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from submission_agent.context.assembler import build_adjudicator_messages
+from submission_agent.context.assembler import build_adjudicator_bundle
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.witness_extractor import cap_physical_ids
 from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
-from submission_agent.orchestration.nodes.investigate import _find_companion_clusters
+from submission_agent.orchestration.cluster_selection import (
+    find_companion_clusters,
+    is_corroborated_deterministic_stage,
+    is_overlapping_same_host_newbin_stage,
+    run_parallel_slots,
+)
 from submission_agent.orchestration.state import InvestigationProposal, InvestigationState
 from submission_agent.schema import ScenarioPrediction
 from submission_agent.utils.logging_utils import get_logger
@@ -34,6 +38,15 @@ def _collect_protected_lifecycle_ids(
                 continue
             protected.update(node.create_ids)
             protected.update(node.term_ids)
+        if c.has_novel_image and 0 < len(c.login_ids) + len(c.ancestor_ids) <= 8:
+            has_linux_session = any(
+                (ev := graph.events.get(lid)) is not None
+                and (ev.event_type == "eCAR:USER_SESSION:LOGIN" or ev.source_type == "syslog")
+                for lid in c.login_ids
+            )
+            if has_linux_session:
+                protected.update(c.login_ids)
+                protected.update(c.ancestor_ids)
     return protected
 
 
@@ -43,6 +56,7 @@ def _run_adjudicator_vote(
     *,
     force_vote: bool = False,
     companion_cids: set[str] | None = None,
+    det_anchor_cids: set[str] | None = None,
     strict_attack_majority: bool = False,
 ) -> tuple[list[EntityCluster], list[str], set[str], dict[str, Any]]:
     graph = state.graph
@@ -52,6 +66,7 @@ def _run_adjudicator_vote(
     assert graph is not None and basket is not None and toolbox is not None and router is not None
 
     comp_set = set(companion_cids or ())
+    det_anchor_set = set(det_anchor_cids or ())
     primary_only_clusters = [c for c in proposal.confirmed_clusters if c.cluster_id not in comp_set]
     total_core_events = sum(len(c.core_witness_ids or c.event_ids) for c in proposal.confirmed_clusters) + len(
         proposal.extra_pids
@@ -80,7 +95,7 @@ def _run_adjudicator_vote(
         )
 
     v_count = 3 if (rem_s >= 55.0 and rem_b >= 0.05) else 1
-    msgs = build_adjudicator_messages(
+    msgs, group_to_pids = build_adjudicator_bundle(
         graph=graph,
         basket=basket,
         confirmed_clusters=proposal.confirmed_clusters,
@@ -98,7 +113,7 @@ def _run_adjudicator_vote(
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 85.0,
+        time.monotonic() + 95.0,
     )
     primary_cids = {c.cluster_id for c in proposal.confirmed_clusters}
     valid_aliases = set(basket.alias_to_pid.keys())
@@ -110,9 +125,9 @@ def _run_adjudicator_vote(
             messages=msgs,
             model=mdl,
             effort_override="low",
-            max_tokens_override=6144,
+            max_tokens_override=4096,
             scenario_budget_remaining_cny=state.remaining_budget(),
-            max_wait_seconds=65.0,
+            max_wait_seconds=75.0,
             deadline=stage_deadline,
             scenario_name=graph.scenario_name,
             valid_clusters=primary_cids,
@@ -123,22 +138,13 @@ def _run_adjudicator_vote(
         state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
         return res.ok, res.data
 
-    results: list[tuple[bool, dict[str, Any]]] = []
-    if v_count == 1:
-        results.append(_vote_slot(0))
-    else:
-        with ThreadPoolExecutor(max_workers=v_count) as pool:
-            futs = [pool.submit(_vote_slot, i) for i in range(v_count)]
-            for fut in futs:
-                try:
-                    results.append(fut.result())
-                except Exception:
-                    results.append((False, {}))
+    results = run_parallel_slots(v_count, _vote_slot, default_on_error=(False, {}))
 
     attack_votes = 0
     benign_votes = 0
     cluster_keep_votes: Counter[str] = Counter()
     exclude_event_votes: Counter[str] = Counter()
+    exclude_group_votes: Counter[str] = Counter()
 
     for ok, v_data in results:
         if not ok or not isinstance(v_data, dict):
@@ -160,6 +166,10 @@ def _run_adjudicator_vote(
             cluster_keep_votes[c.cluster_id] += 1
         for pid in set(basket.resolve_aliases(v_data.get("exclude_event_aliases"))):
             exclude_event_votes[pid] += 1
+        raw_gids = v_data.get("exclude_group_ids")
+        if isinstance(raw_gids, list):
+            for gid in {str(g).strip().upper() for g in raw_gids if str(g).strip().upper() in group_to_pids}:
+                exclude_group_votes[gid] += 1
 
     v_valid = attack_votes + benign_votes
     if v_valid == 0:
@@ -186,45 +196,18 @@ def _run_adjudicator_vote(
     if veto_benign:
         return [], [], set(), {"adjudicator": "vote_benign", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
 
-    def _is_overlapping_same_host_newbin_stage(
-        cand: EntityCluster,
-        anchors: list[EntityCluster],
-    ) -> bool:
-        if (
-            not cand.has_novel_image
-            or cand.cadence_tag == "PERIODIC_BG"
-            or len(cand.process_keys) < 2
-            or cand.score < 4.0
-            or len(cand.core_witness_ids or cand.event_ids) > 60
-        ):
-            return False
-        cand_hosts = {h for h in cand.hosts if h and not graph.is_sensor_host(h)}
-        if not cand_hosts:
-            return False
-        for anc in anchors:
-            if anc.max_rule_score < 0.85:
-                continue
-            anc_hosts = {h for h in anc.hosts if h and not graph.is_sensor_host(h)}
-            if not (cand_hosts & anc_hosts):
-                continue
-            if (
-                cand.start_ts is None
-                or cand.end_ts is None
-                or anc.start_ts is None
-                or anc.end_ts is None
-                or (cand.start_ts <= anc.end_ts + 3600.0 and cand.end_ts >= anc.start_ts - 3600.0)
-            ):
-                return True
-        return False
-
     linked_all_cids = {str(lk[k]) for lk in graph.cross_cluster_links for k in ("src", "dst")}
     comp_keep_thresh = max(2, math.ceil(v_valid * 2 / 3)) if v_valid >= 2 else 1
+    sprawl_mode = len(proposal.confirmed_clusters) > 6 and attack_votes >= 2
+    strict_sprawl_thresh = max(2, math.ceil(attack_votes * 2 / 3))
     kept_clusters: list[EntityCluster] = []
     for c in proposal.confirmed_clusters:
         if c.cluster_id in comp_set:
             continue
         votes = cluster_keep_votes[c.cluster_id]
-        if attack_votes <= 1:
+        if sprawl_mode and c.max_rule_score < 0.80 and not c.has_novel_image:
+            keep_ok = votes >= strict_sprawl_thresh
+        elif attack_votes <= 1:
             keep_ok = votes >= 1
         elif attack_votes == 2:
             has_anchor = (
@@ -238,16 +221,25 @@ def _run_adjudicator_vote(
         if keep_ok:
             kept_clusters.append(c)
 
+    det_anchor_thresh = math.ceil(attack_votes / 2) if attack_votes >= 2 else 1
     for c in proposal.confirmed_clusters:
         if c.cluster_id not in comp_set:
             continue
         votes = cluster_keep_votes[c.cluster_id]
-        if votes >= comp_keep_thresh or (
-            kept_clusters
-            and not state.challenge.conflict
-            and _is_overlapping_same_host_newbin_stage(c, kept_clusters)
-        ):
+        is_det_anchor = c.cluster_id in det_anchor_set
+        if votes >= comp_keep_thresh or (is_det_anchor and votes >= det_anchor_thresh):
             kept_clusters.append(c)
+
+    if kept_clusters and not state.challenge.conflict:
+        kept_id_set = {c.cluster_id for c in kept_clusters}
+        for c in proposal.confirmed_clusters:
+            if c.cluster_id in kept_id_set:
+                continue
+            if is_overlapping_same_host_newbin_stage(graph, c, kept_clusters) or (
+                c.cluster_id in det_anchor_set and is_corroborated_deterministic_stage(graph, c, kept_clusters)
+            ):
+                kept_clusters.append(c)
+                kept_id_set.add(c.cluster_id)
 
     if not kept_clusters and primary_only_clusters:
         primary_votes = {
@@ -263,6 +255,11 @@ def _run_adjudicator_vote(
     voted_excl_pids = {
         pid for pid, cnt in exclude_event_votes.items() if attack_votes > 0 and cnt >= excl_thresh
     }
+    voted_excl_groups: list[str] = []
+    for gid, cnt in exclude_group_votes.items():
+        if attack_votes > 0 and cnt >= excl_thresh:
+            voted_excl_groups.append(gid)
+            voted_excl_pids.update(group_to_pids.get(gid, ()))
     if state.challenge.ran and state.challenge.exclude_pids:
         for pid in state.challenge.exclude_pids:
             if exclude_event_votes.get(pid, 0) >= 1:
@@ -281,11 +278,14 @@ def _run_adjudicator_vote(
     merged_extra = [pid for pid in proposal.extra_pids if pid not in merged_excl]
     if not kept_clusters and not merged_extra:
         return [], [], set(), {"adjudicator": "vote_zero_grounded", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
+    meta: dict[str, Any] = {"adjudicator": "vote_attack", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
+    if voted_excl_groups:
+        meta["excluded_groups"] = sorted(voted_excl_groups)
     return (
         kept_clusters,
         merged_extra,
         merged_excl,
-        {"adjudicator": "vote_attack", "adjudicator_votes": f"{attack_votes}/{v_valid}"},
+        meta,
     )
 
 
@@ -349,7 +349,7 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
             return state
 
         if any(c.max_rule_score >= 0.85 for c in fallback_clusters):
-            companions = _find_companion_clusters(state, fallback_clusters)
+            companions = find_companion_clusters(graph, fallback_clusters)
             if companions:
                 basket.register_visible_clusters([c.cluster_id for c in companions], is_initial=False)
                 dispute_comp_cids.update(c.cluster_id for c in companions)
@@ -378,27 +378,43 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
     else:
         ver_prop = prop
         comp_cids: set[str] = set()
+        det_anchor_cids: set[str] = set()
+        extra_audit_clusters: list[EntityCluster] = []
+        existing_cids = {c.cluster_id for c in prop.confirmed_clusters}
         if any(c.max_rule_score >= 0.85 for c in prop.confirmed_clusters):
-            companions = _find_companion_clusters(state, prop.confirmed_clusters)
-            if companions:
-                basket.register_visible_clusters([c.cluster_id for c in companions], is_initial=False)
-                comp_cids = {c.cluster_id for c in companions}
-                comp_pids = {pid for c in companions for pid in c.event_ids}
-                ver_prop = InvestigationProposal(
-                    verdict=prop.verdict,
-                    confirmed_clusters=list(prop.confirmed_clusters) + companions,
-                    extra_pids=list(prop.extra_pids),
-                    excluded_pids=prop.excluded_pids - comp_pids,
-                    attack_summary=prop.attack_summary,
-                    confidence=prop.confidence,
-                    draft_tactics=list(prop.draft_tactics),
-                    tool_turns=prop.tool_turns,
-                )
+            for c in find_companion_clusters(graph, prop.confirmed_clusters):
+                if c.cluster_id not in existing_cids:
+                    existing_cids.add(c.cluster_id)
+                    extra_audit_clusters.append(c)
+                    comp_cids.add(c.cluster_id)
+        for dc in state.deterministic_clusters:
+            if dc.cluster_id in existing_cids or dc.cadence_tag == "PERIODIC_BG":
+                continue
+            distinct_rules = len({h.rule_id for h in dc.rule_hits})
+            if dc.max_rule_score >= 0.86 or distinct_rules >= 2:
+                existing_cids.add(dc.cluster_id)
+                extra_audit_clusters.append(dc)
+                comp_cids.add(dc.cluster_id)
+                det_anchor_cids.add(dc.cluster_id)
+        if extra_audit_clusters:
+            basket.register_visible_clusters([c.cluster_id for c in extra_audit_clusters], is_initial=False)
+            comp_pids = {pid for c in extra_audit_clusters for pid in c.event_ids}
+            ver_prop = InvestigationProposal(
+                verdict=prop.verdict,
+                confirmed_clusters=list(prop.confirmed_clusters) + extra_audit_clusters,
+                extra_pids=list(prop.extra_pids),
+                excluded_pids=prop.excluded_pids - comp_pids,
+                attack_summary=prop.attack_summary,
+                confidence=prop.confidence,
+                draft_tactics=list(prop.draft_tactics),
+                tool_turns=prop.tool_turns,
+            )
         final_clusters, final_extra, final_excluded, adj_meta = _run_adjudicator_vote(
             state,
             ver_prop,
             force_vote=state.challenge.conflict or state.blindspot_escalated,
             companion_cids=comp_cids,
+            det_anchor_cids=det_anchor_cids,
             strict_attack_majority=state.blindspot_escalated,
         )
 

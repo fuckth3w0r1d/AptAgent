@@ -99,6 +99,7 @@ class InvestigationState:
     is_compact: bool = False
     initial_clusters: list[EntityCluster] = field(default_factory=list)
     strong_signal_clusters: list[EntityCluster] = field(default_factory=list)
+    deterministic_clusters: list[EntityCluster] = field(default_factory=list)
     checkpoint_prediction: ScenarioPrediction | None = None
 
     triage: TriageOutcome = field(default_factory=TriageOutcome)

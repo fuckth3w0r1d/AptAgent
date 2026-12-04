@@ -382,7 +382,8 @@ class TestOrchestrationAndTA(unittest.TestCase):
                 timestamp=200.0,
                 event_type="Sysmon:1",
                 action="1",
-                command_line="powershell.exe -enc BBBB",
+                image_path="C:\\Windows\\System32\\rundll32.exe",
+                command_line="rundll32.exe C:\\Users\\Public\\payload.dll,Run",
             ),
             "p3": NormalizedEvent(
                 physical_id="p3",
@@ -407,9 +408,13 @@ class TestOrchestrationAndTA(unittest.TestCase):
                 )
             ]
         }
+        det_bare_enc = build_deterministic_tactics(["p1", "p3"], events_by_id=events, rule_hits_by_id=hits)
+        self.assertIn("TA0002", det_bare_enc)
+        self.assertNotIn("TA0005", det_bare_enc)
         det = build_deterministic_tactics(["p1", "p2", "p3"], events_by_id=events, rule_hits_by_id=hits)
         self.assertIn("TA0002", det)
         self.assertIn("TA0005", det)
+        self.assertEqual(det["TA0005"], ["p2"])
         self.assertNotIn("TA0003", det)
         self.assertIn("TA0009", det)
         self.assertEqual(det["TA0009"], ["p3"])

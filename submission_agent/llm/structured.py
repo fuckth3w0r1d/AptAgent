@@ -4,12 +4,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from submission_agent.schema import normalize_alias_token, normalize_cluster_id
 from submission_agent.validation import TACTIC_RE, VALID_ATTACK_V19_TACTICS
 
 _VERDICT_ATTACK = frozenset({"attack", "malicious", "compromised", "intrusion", "true_positive"})
 _VERDICT_BENIGN = frozenset({"benign", "clean", "no_attack", "false_positive", "normal"})
-_ALIAS_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
-_CLUSTER_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
+_GROUP_ID_RE = re.compile(r"\bG\d+\b", re.IGNORECASE)
 
 
 def normalize_verdict(raw: Any) -> str:
@@ -24,26 +24,27 @@ def normalize_verdict(raw: Any) -> str:
 def _normalize_cluster_tokens(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
-    out: list[str] = []
-    for item in raw:
-        s = str(item or "").strip()
-        if not s:
-            continue
-        m = _CLUSTER_RE.search(s)
-        out.append(f"C{int(m.group(1)):03d}" if m else s.upper())
-    return out
+    return [cid for item in raw if (cid := normalize_cluster_id(item))]
 
 
 def _normalize_alias_tokens(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
+    return [alias for item in raw if (alias := normalize_alias_token(item))]
+
+
+def _normalize_group_ids(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
     out: list[str] = []
+    seen: set[str] = set()
     for item in raw:
-        s = str(item or "").strip()
-        if not s:
-            continue
-        m = _ALIAS_RE.fullmatch(s)
-        out.append(f"E{int(m.group(1))}" if m else s.upper())
+        m = _GROUP_ID_RE.search(str(item or ""))
+        if m:
+            gid = m.group(0).upper()
+            if gid not in seen:
+                seen.add(gid)
+                out.append(gid)
     return out
 
 
@@ -122,6 +123,8 @@ def validate_role_output(
                         eids = [e for e in eids if e in valid_aliases]
                     if not cids and not eids:
                         errors.append('verdict="attack" requires at least one valid cluster ID or registered E# event alias.')
+                if "exclude_group_ids" in data:
+                    norm["exclude_group_ids"] = _normalize_group_ids(data.get("exclude_group_ids"))
         else:
             errors.append('Field "action" must be "query" or "finalize".')
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)

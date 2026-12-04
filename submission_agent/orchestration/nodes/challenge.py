@@ -85,11 +85,20 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         pid_to_clusters=toolbox.pid_to_clusters,
         trigger_reason=trigger,
     )
+    high_risk_trigger = any(
+        tag in trigger
+        for tag in ("zero_strong_rule_attack", "blindspot_escalated", "disputed_triage")
+    )
+    fam_seq = (
+        [FAMILY_GLM, FAMILY_HY4, FAMILY_DEEPSEEK]
+        if high_risk_trigger
+        else [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
+    )
     panel = router.pick_diverse_panel(
         "challenge",
         count=1,
-        strong_tier=state.tier == 1 and state.remaining_budget() >= 0.30,
-        family_sequence=[FAMILY_GLM, FAMILY_HY4, FAMILY_DEEPSEEK],
+        strong_tier=state.tier == 1 and state.remaining_budget() >= 0.35 and high_risk_trigger,
+        family_sequence=fam_seq,
     )
     challenger_model = panel[0] if panel else None
     stage_deadline = min(
@@ -123,12 +132,25 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     raw_objs = data.get("objections")
     objections = [str(o).strip() for o in raw_objs if str(o).strip()] if isinstance(raw_objs, list) else []
     excl_pids = set(basket.resolve_aliases(data.get("exclude_event_aliases")))
+    challenger_kept, _ = basket.resolve_clusters(
+        data.get("confirmed_clusters"),
+        allowed_ids={c.cluster_id for c in target_clusters},
+    )
+    kept_set = {c.cluster_id for c in challenger_kept}
+    dropped_cids = (
+        [c.cluster_id for c in target_clusters if c.cluster_id not in kept_set]
+        if c_verdict == "attack" and kept_set
+        else []
+    )
+    excl_aliases = sorted(basket.pid_to_alias[p] for p in excl_pids if p in basket.pid_to_alias)
     conflict = c_verdict != prop.verdict
     summary_parts = [f"challenger_model={res.model}", f"verdict={c_verdict}", f"trigger={trigger}"]
+    if dropped_cids:
+        summary_parts.append(f"suggested_drop_clusters={dropped_cids}")
     if objections:
         summary_parts.append("objections=" + "; ".join(objections[:3]))
-    if excl_pids:
-        summary_parts.append(f"suggested_exclusions={len(excl_pids)}")
+    if excl_aliases:
+        summary_parts.append(f"suggested_exclude_aliases={excl_aliases[:20]}")
     summary_str = " | ".join(summary_parts)
 
     state.challenge = ChallengeOutcome(

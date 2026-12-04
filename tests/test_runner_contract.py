@@ -95,7 +95,6 @@ class TestRunnerContract(unittest.TestCase):
                     {
                         "ta_physical_ids": {
                             "TA0002": ["pr-atk-ecar", "pr-atk-sysmon"],
-                            "TA0005": ["pr-atk-ecar", "pr-atk-sysmon"],
                         },
                         "physical_id_set": ["pr-atk-ecar", "pr-atk-sysmon"],
                         "storyline_attack_steps": {"S1": ["pr-atk-ecar", "pr-atk-sysmon"]},

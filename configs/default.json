@@ -1,6 +1,6 @@
 {
   "profile_name": "default",
-  "analyzer": "aptagent_v12",
+  "analyzer": "aptagent_v13",
   "enable_llm": true,
   "max_budget_cny": 3.0,
   "per_scenario_budget_cny": 1.0,
@@ -26,12 +26,12 @@
     "temperature": 0.0,
     "roles": {
       "triage": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash"],
+        "models": ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3", "glm-5.3-flash"],
         "reasoning_effort": "low",
         "model_reasoning_effort": {
           "deepseek-v4.1-flash": "none"
         },
-        "max_tokens": 4096
+        "max_tokens": 6144
       },
       "blindspot_audit": {
         "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash"],

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import re
+from typing import Protocol
 
-from submission_agent.orchestration.ledger import InvestigationLedger
+
+class _LedgerView(Protocol):
+    def cited_aliases(self) -> set[str]: ...
+    def render_compact_summary(self, *, max_items: int = 12) -> str: ...
 
 _ALIAS_IN_LINE_RE = re.compile(r"\bE\d+\b")
 _PRIORITY_MARKERS = ("RULE:", "NEW_BIN", "[GRAPH_LINK]", "[SLOW_BRIDGE]", "PERIODIC_BG", "inspect_cluster(", "get_entity_baseline(", "read_event_detail(")
@@ -34,7 +38,7 @@ def _compact_tool_message(text: str, cited_aliases: set[str], max_block_chars: i
 def compact_messages(
     messages: list[dict[str, str]],
     *,
-    ledger: InvestigationLedger | None = None,
+    ledger: _LedgerView | None = None,
     max_total_chars: int = 34000,
 ) -> list[dict[str, str]]:
     total = sum(len(str(m.get("content", ""))) for m in messages)

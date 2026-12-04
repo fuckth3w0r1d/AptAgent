@@ -60,7 +60,7 @@ def _fallback_deterministic(
 ) -> dict[str, Any]:
     det_cfg = PipelineConfig(
         profile_name=config.profile_name,
-        analyzer="aptagent_v12",
+        analyzer=config.analyzer,
         enable_llm=False,
         max_budget_cny=0.0,
         per_scenario_budget_cny=0.0,

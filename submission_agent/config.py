@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+DEFAULT_ANALYZER = "aptagent_v13"
+
 
 def parse_openai_models(raw_value: str | None) -> list[str]:
     raw = (raw_value or "").strip()
@@ -59,7 +61,7 @@ class LLMRoleConfig:
 @dataclass(slots=True)
 class PipelineConfig:
     profile_name: str = "default"
-    analyzer: str = "aptagent_v12"
+    analyzer: str = DEFAULT_ANALYZER
     enable_llm: bool = True
     max_budget_cny: float = 3.0
     per_scenario_budget_cny: float = 1.0
@@ -134,7 +136,7 @@ class PipelineConfig:
 
         return cls(
             profile_name=str(merged.get("profile_name", selected_profile or "default")),
-            analyzer=str(merged.get("analyzer", "aptagent_v12")),
+            analyzer=str(merged.get("analyzer", DEFAULT_ANALYZER)),
             enable_llm=bool(merged.get("enable_llm", True)),
             max_budget_cny=float(merged.get("max_budget_cny", 3.0)),
             per_scenario_budget_cny=float(merged.get("per_scenario_budget_cny", 1.0)),

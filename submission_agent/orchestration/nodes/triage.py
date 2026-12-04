@@ -3,11 +3,11 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 
 from submission_agent.context.assembler import build_triage_messages
 from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, model_family
 from submission_agent.llm.structured import normalize_verdict
+from submission_agent.orchestration.cluster_selection import run_parallel_slots
 from submission_agent.orchestration.state import InvestigationState, TriageOutcome
 from submission_agent.utils.logging_utils import get_logger
 
@@ -17,11 +17,7 @@ logger = get_logger("aptagent.orchestration.triage")
 def _select_triage_k(state: InvestigationState) -> int:
     rem_s = state.remaining_seconds()
     rem_b = state.remaining_budget()
-    if state.is_compact and state.graph is not None and len(state.graph.clusters) <= 4:
-        return 3 if (rem_s > 90.0 and rem_b >= 0.08) else 1
-    if state.tier == 1 and rem_s > 140.0 and rem_b >= 0.16:
-        return 4
-    if rem_s > 85.0 and rem_b >= 0.08:
+    if rem_s > 80.0 and rem_b >= 0.08:
         return 3
     return 1
 
@@ -54,30 +50,28 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         )
         message_batches.append(msgs)
 
-    fam_seq = (
-        [FAMILY_DEEPSEEK, FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
-        if k >= 4
-        else [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
-    )
+    fam_seq = [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_DEEPSEEK]
     panel = router.pick_diverse_panel("triage", count=k, strong_tier=False, family_sequence=fam_seq)
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 75.0,
+        time.monotonic() + 55.0,
     )
     valid_cids = set(basket.visible_cluster_ids)
 
     def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
         mdl = panel[slot_idx] if slot_idx < len(panel) else None
         fam = model_family(mdl or "")
-        eff = "none" if (fam == FAMILY_DEEPSEEK and slot_idx == 1) else "low"
+        resolved_eff, _ = router.resolve_effort_and_tokens("triage", mdl or "")
+        max_toks = 2048 if resolved_eff == "none" else 6144
+        wait_cap = 40.0 if fam == FAMILY_GLM else 50.0
         res = router.call_structured(
             role="triage",
             messages=message_batches[slot_idx],
             model=mdl,
-            effort_override=eff,
-            max_tokens_override=2048 if eff == "none" else 4096,
+            effort_override=None,
+            max_tokens_override=max_toks,
             scenario_budget_remaining_cny=state.remaining_budget(),
-            max_wait_seconds=65.0,
+            max_wait_seconds=wait_cap,
             deadline=stage_deadline,
             scenario_name=graph.scenario_name,
             valid_clusters=valid_cids,
@@ -87,17 +81,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
         return res.ok, res.data, res.cost_cny
 
-    raw_results: list[tuple[bool, dict[str, object], float]] = []
-    if len(message_batches) == 1:
-        raw_results.append(_run_slot(0))
-    else:
-        with ThreadPoolExecutor(max_workers=len(message_batches)) as pool:
-            futs = [pool.submit(_run_slot, i) for i in range(len(message_batches))]
-            for fut in futs:
-                try:
-                    raw_results.append(fut.result())
-                except Exception:
-                    raw_results.append((False, {}, 0.0))
+    raw_results = run_parallel_slots(len(message_batches), _run_slot, default_on_error=(False, {}, 0.0))
 
     attack_votes = 0
     benign_votes = 0

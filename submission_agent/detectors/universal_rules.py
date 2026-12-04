@@ -9,6 +9,9 @@ from submission_agent.schema import (
     NormalizedEvent,
     decode_ps_encoded_command,
     ip_class,
+    norm_path,
+    path_basename,
+    safe_int,
 )
 
 _PS_SUSPICIOUS_DECODED_RE = re.compile(
@@ -110,6 +113,10 @@ _BENIGN_DNS_SUFFIXES = (
 
 _WEB_SCANNER_UA_RE = re.compile(
     r"(?:nikto/|sqlmap/|gobuster/|dirbuster|ffuf/|nuclei\b|wpscan|masscan/|nmap scripting engine|zgrab/|hydra\b)",
+    re.IGNORECASE,
+)
+_PS_EVASION_RE = re.compile(
+    r"(?:amsiutils|amsiinitfailed|amsiscanbuffer|\bamsi\b.*bypass|etweventwrite|virtualalloc|writeprocessmemory|createthread|reflectivepe|reflection\.assembly.*load)",
     re.IGNORECASE,
 )
 _SMTP_RISKY_EXTS = (
@@ -347,25 +354,6 @@ _REG_OS_WRITERS = frozenset({"svchost.exe", "services.exe", "trustedinstaller.ex
 _PRIV_LINUX_USERS = frozenset({"", "root", "0", "shadow"})
 
 
-def _safe_int(value: object, default: int = 0) -> int:
-    if isinstance(value, bool) or value is None:
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    text = str(value).strip()
-    if not text or text == "-":
-        return default
-    try:
-        return int(text)
-    except ValueError:
-        try:
-            return int(float(text))
-        except ValueError:
-            return default
-
-
 def _is_same_appdata_bundle(image_path: str, dll_path: str) -> bool:
     if not image_path or not dll_path:
         return False
@@ -446,7 +434,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         rule_id="EXEC_PS_CRADLE",
         reason="PowerShell download cradle or reflective execution",
         score=0.92,
-        tactics=("TA0002", "TA0005"),
+        tactics=("TA0002",),
         patterns=_rx(
             r"(?:powershell|pwsh)(?:\.exe)?\b.*(?:frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b\s*\()",
         ),
@@ -645,11 +633,25 @@ _CMD_EVENT_TYPES = frozenset(
 )
 
 
-def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
-    hits: list[CandidateHit] = []
-    et = event.event_type
-    src = event.source_type
+def _hit(
+    event: NormalizedEvent,
+    rule_id: str,
+    score: float,
+    tactics: tuple[str, ...],
+    reason: str,
+) -> CandidateHit:
+    return CandidateHit(
+        physical_id=event.physical_id,
+        detector="universal_rules",
+        rule_id=rule_id,
+        score=score,
+        tactics=tactics,
+        reason=reason,
+    )
 
+
+def _eval_process_access_and_thread(event: NormalizedEvent) -> list[CandidateHit] | None:
+    et = event.event_type
     if et in {"Sysmon:10", "eCAR:PROCESS:OPEN"}:
         tgt_low = event.target_path.lower()
         acc = str(event.extra.get("GrantedAccess") or event.extra.get("granted_access") or event.extra.get("access_mask") or "").lower()
@@ -678,17 +680,8 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 )
             )
         ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="CRED_LSASS_ACCESS",
-                    score=0.93,
-                    tactics=("TA0006",),
-                    reason=f"Suspicious LSASS memory access ({acc}) by {event.image_path}",
-                )
-            )
-        return hits
+            return [_hit(event, "CRED_LSASS_ACCESS", 0.93, ("TA0006",), f"Suspicious LSASS memory access ({acc}) by {event.image_path}")]
+        return []
 
     if et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}:
         img_low = event.image_path.lower()
@@ -711,77 +704,43 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 "\\program files\\windows defender\\",
             )
         ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="EVASION_REMOTE_THREAD",
-                    score=0.90,
-                    tactics=("TA0005", "TA0004"),
-                    reason=f"Cross-process remote thread creation into {event.target_path}",
-                )
-            )
-        return hits
+            return [_hit(event, "EVASION_REMOTE_THREAD", 0.90, ("TA0005", "TA0004"), f"Cross-process remote thread creation into {event.target_path}")]
+        return []
+    return None
 
+
+def _eval_windows_telemetry(event: NormalizedEvent) -> list[CandidateHit] | None:
+    et = event.event_type
     if et in {"Sysmon:19", "Sysmon:20", "Sysmon:21", "WinWMI:5861"}:
-        hits.append(
-            CandidateHit(
-                physical_id=event.physical_id,
-                detector="universal_rules",
-                rule_id="PERSIST_WMI_SUBSCRIPTION",
-                score=0.89,
-                tactics=("TA0003",),
-                reason=f"WMI permanent event subscription activity ({et})",
-            )
-        )
-        return hits
+        return [_hit(event, "PERSIST_WMI_SUBSCRIPTION", 0.89, ("TA0003",), f"WMI permanent event subscription activity ({et})")]
 
     if et in {"WinApp:1040", "WinApp:1042"}:
         msi_text = f"{event.url} {event.target_path} {event.command_line}"
         if _has_external_url_or_ip(msi_text):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="INIT_REMOTE_MSI_INSTALL",
-                    score=0.91 if _has_external_ip(msi_text) else 0.88,
-                    tactics=("TA0001", "TA0002"),
-                    reason=f"Remote MSI package installation via MsiInstaller: {msi_text[:120]}",
+            return [
+                _hit(
+                    event,
+                    "INIT_REMOTE_MSI_INSTALL",
+                    0.91 if _has_external_ip(msi_text) else 0.88,
+                    ("TA0001", "TA0002"),
+                    f"Remote MSI package installation via MsiInstaller: {msi_text[:120]}",
                 )
-            )
-        return hits
+            ]
+        return []
 
     if et == "WinBits:59":
         bits_text = f"{event.url} {event.target_path} {event.command_line}"
         if _has_external_url_or_ip(bits_text):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="C2_BITS_EXTERNAL_TRANSFER",
-                    score=0.82,
-                    tactics=("TA0011",),
-                    reason=f"External BITS transfer job: {bits_text[:120]}",
-                )
-            )
-        return hits
+            return [_hit(event, "C2_BITS_EXTERNAL_TRANSFER", 0.82, ("TA0011",), f"External BITS transfer job: {bits_text[:120]}")]
+        return []
 
     if et == "WinSec:5145":
         tgt_low = (event.target_path or "").lower()
         if any(sh in tgt_low for sh in ("\\admin$", "\\c$")) and any(
             tgt_low.endswith(ext) for ext in (".exe", ".dll", ".ps1", ".bat", ".vbs", ".msi")
         ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="LATERAL_SMB_ADMIN_SHARE",
-                    score=0.88,
-                    tactics=("TA0008",),
-                    reason=f"Executable/script accessed over administrative SMB share (5145): {event.target_path[:120]}",
-                )
-            )
-        return hits
+            return [_hit(event, "LATERAL_SMB_ADMIN_SHARE", 0.88, ("TA0008",), f"Executable/script accessed over administrative SMB share (5145): {event.target_path[:120]}")]
+        return []
 
     if et == "WinSec:4768":
         enc = str(event.extra.get("TicketEncryptionType", "")).lower()
@@ -789,33 +748,15 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         status = str(event.extra.get("Status", "")).strip().lower()
         u_low = event.user.strip().lower()
         if pre == "0" and enc in {"0x17", "23"} and status in {"", "0x0"} and u_low and not u_low.endswith("$"):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="CRED_ASREP_ROAST_4768",
-                    score=0.82,
-                    tactics=("TA0006",),
-                    reason=f"Kerberos AS-REP request without pre-authentication (RC4) for {event.user}",
-                )
-            )
-        return hits
+            return [_hit(event, "CRED_ASREP_ROAST_4768", 0.82, ("TA0006",), f"Kerberos AS-REP request without pre-authentication (RC4) for {event.user}")]
+        return []
 
     if et == "WinSec:4769":
         enc = str(event.extra.get("TicketEncryptionType", "")).lower()
         svc = str(event.target_path or event.extra.get("ServiceName", "")).lower()
         if enc in {"0x17", "23"} and is_kerberoast_candidate_spn(svc, event.user):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="CRED_KERBEROAST_RC4",
-                    score=0.78,
-                    tactics=("TA0006",),
-                    reason=f"RC4 (0x17) Kerberos TGS request for service {svc}",
-                )
-            )
-        return hits
+            return [_hit(event, "CRED_KERBEROAST_RC4", 0.78, ("TA0006",), f"RC4 (0x17) Kerberos TGS request for service {svc}")]
+        return []
 
     if et == "WinSec:4698":
         tcontent = str(event.extra.get("TaskContent", "")).lower()
@@ -823,720 +764,304 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         if any(
             tok in tcontent
             for tok in (
-                "\\temp\\",
-                "\\appdata\\",
-                "\\programdata\\",
-                "\\public\\",
-                "\\users\\",
-                "/tmp/",
-                "powershell",
-                "pwsh",
-                "mshta",
-                "wscript",
-                "cscript",
-                "rundll32",
-                "regsvr32",
-                "certutil",
-                "bitsadmin",
-                "wmic",
-                "cmd.exe",
-                "curl",
-                "python",
-                "-enc",
-                "frombase64string",
+                "\\temp\\", "\\appdata\\", "\\programdata\\", "\\public\\", "\\users\\", "/tmp/",
+                "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32",
+                "certutil", "bitsadmin", "wmic", "cmd.exe", "curl", "python", "-enc", "frombase64string",
             )
         ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="PERSIST_SUSPICIOUS_SCHTASK_4698",
-                    score=0.90,
-                    tactics=("TA0003",),
-                    reason=f"Scheduled task registered with suspicious payload: {event.target_path}",
-                )
-            )
-        elif (tcontent or task_name_low) and not any(
-            pfx in tcontent or pfx in task_name_low for pfx in _BENIGN_WIN_TASK_PREFIXES
-        ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="PERSIST_RARE_SCHTASK_4698",
-                    score=0.78,
-                    tactics=("TA0003",),
-                    reason=f"Scheduled task registered outside standard Windows paths: {event.target_path}",
-                )
-            )
-        return hits
+            return [_hit(event, "PERSIST_SUSPICIOUS_SCHTASK_4698", 0.90, ("TA0003",), f"Scheduled task registered with suspicious payload: {event.target_path}")]
+        if (tcontent or task_name_low) and not any(pfx in tcontent or pfx in task_name_low for pfx in _BENIGN_WIN_TASK_PREFIXES):
+            return [_hit(event, "PERSIST_RARE_SCHTASK_4698", 0.78, ("TA0003",), f"Scheduled task registered outside standard Windows paths: {event.target_path}")]
+        return []
 
     if et in {"WinSys:7045", "WinSec:4697"}:
         svc_bin = f"{event.target_path} {event.extra.get('ServiceFileName', '')} {event.extra.get('ImagePath', '')}".lower().strip()
         if "psexesvc" in svc_bin:
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="LATERAL_REMOTE_EXEC",
-                    score=0.92,
-                    tactics=("TA0008", "TA0002"),
-                    reason=f"PsExec remote service installed: {event.target_path[:120]}",
-                )
-            )
-            return hits
+            return [_hit(event, "LATERAL_REMOTE_EXEC", 0.92, ("TA0008", "TA0002"), f"PsExec remote service installed: {event.target_path[:120]}")]
         if any(
             tok in svc_bin
             for tok in (
-                "cmd.exe",
-                "powershell",
-                "pwsh",
-                "mshta",
-                "rundll32",
-                "regsvr32",
-                "certutil",
-                "bitsadmin",
-                "wmic",
-                "cscript",
-                "wscript",
-                "curl",
-                "python",
-                "\\temp\\",
-                "\\appdata\\",
-                "\\programdata\\",
-                "\\public\\",
-                "\\users\\",
-                "/tmp/",
-                "-enc",
-                "frombase64string",
-                "%comspec%",
+                "cmd.exe", "powershell", "pwsh", "mshta", "rundll32", "regsvr32", "certutil",
+                "bitsadmin", "wmic", "cscript", "wscript", "curl", "python", "\\temp\\",
+                "\\appdata\\", "\\programdata\\", "\\public\\", "\\users\\", "/tmp/", "-enc",
+                "frombase64string", "%comspec%",
             )
         ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="PERSIST_WIN_SERVICE_CREATE",
-                    score=0.90,
-                    tactics=("TA0003", "TA0002"),
-                    reason=f"Suspicious Windows service installed: {event.target_path[:120]}",
-                )
-            )
-        elif svc_bin and not any(pfx in svc_bin for pfx in _BENIGN_WIN_SVC_PATHS):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="PERSIST_RARE_WIN_SERVICE",
-                    score=0.80,
-                    tactics=("TA0003",),
-                    reason=f"Windows service installed outside standard system paths: {event.target_path[:120]}",
-                )
-            )
-        return hits
+            return [_hit(event, "PERSIST_WIN_SERVICE_CREATE", 0.90, ("TA0003", "TA0002"), f"Suspicious Windows service installed: {event.target_path[:120]}")]
+        if svc_bin and not any(pfx in svc_bin for pfx in _BENIGN_WIN_SVC_PATHS):
+            return [_hit(event, "PERSIST_RARE_WIN_SERVICE", 0.80, ("TA0003",), f"Windows service installed outside standard system paths: {event.target_path[:120]}")]
+        return []
 
     if et == "WinSec:4662":
         props = str(event.extra.get("Properties", "")).lower()
-        u_low = event.user.strip().lower()
-        u_short = u_low.rsplit("\\", 1)[-1]
-        if (
-            any(guid in props for guid in _DCSYNC_GUIDS)
-            and u_short
-            and not u_short.endswith("$")
-            and u_short not in {"system", "-"}
-        ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="CRED_DCSYNC_REPLICATION",
-                    score=0.94,
-                    tactics=("TA0006",),
-                    reason="Active Directory replication rights access (DCSync GUID)",
-                )
-            )
-        return hits
+        u_short = event.user.strip().lower().rsplit("\\", 1)[-1]
+        if any(guid in props for guid in _DCSYNC_GUIDS) and u_short and not u_short.endswith("$") and u_short not in {"system", "-"}:
+            return [_hit(event, "CRED_DCSYNC_REPLICATION", 0.94, ("TA0006",), "Active Directory replication rights access (DCSync GUID)")]
+        return []
 
     if et == "WinSec:4624":
+        out: list[CandidateHit] = []
         lt = str(event.extra.get("LogonType", "")).strip()
         lproc = str(event.extra.get("LogonProcessName", "")).lower()
         if lt == "9" and "seclogo" in lproc:
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="CRED_PTH_SECLOGO",
-                    score=0.88,
-                    tactics=("TA0006", "TA0008"),
-                    reason="Logon Type 9 with seclogo (NewCredentials / Pass-the-Hash indicator)",
-                )
-            )
+            out.append(_hit(event, "CRED_PTH_SECLOGO", 0.88, ("TA0006", "TA0008"), "Logon Type 9 with seclogo (NewCredentials / Pass-the-Hash indicator)"))
         if lt in {"10", "3"} and ip_class(event.src_ip) == "ext":
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="INIT_EXT_WIN_LOGON",
-                    score=0.82,
-                    tactics=("TA0001",),
-                    reason=f"External Windows logon (LogonType={lt}) from {event.src_ip} for {event.user}",
-                )
-            )
-        return hits
+            out.append(_hit(event, "INIT_EXT_WIN_LOGON", 0.82, ("TA0001",), f"External Windows logon (LogonType={lt}) from {event.src_ip} for {event.user}"))
+        return out
 
     if et in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}:
         grp_text = f"{event.target_path} {event.user} {event.summary}".lower()
         if any(tok in grp_text for tok in _PRIV_GROUP_TOKENS):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="PERSIST_AD_PRIV_GROUP",
-                    score=0.84,
-                    tactics=("TA0003", "TA0004"),
-                    reason=f"Privileged security group membership modification ({et})",
-                )
-            )
-        return hits
+            return [_hit(event, "PERSIST_AD_PRIV_GROUP", 0.84, ("TA0003", "TA0004"), f"Privileged security group membership modification ({et})")]
+        return []
 
     if et == "WinSec:4720":
-        hits.append(
-            CandidateHit(
-                physical_id=event.physical_id,
-                detector="universal_rules",
-                rule_id="PERSIST_NEW_USER_4720",
-                score=0.82,
-                tactics=("TA0003",),
-                reason=f"New Windows user account created: {event.user or event.target_path}",
-            )
-        )
-        return hits
+        return [_hit(event, "PERSIST_NEW_USER_4720", 0.82, ("TA0003",), f"New Windows user account created: {event.user or event.target_path}")]
 
     if et == "WinSec:1102":
-        hits.append(
-            CandidateHit(
-                physical_id=event.physical_id,
-                detector="universal_rules",
-                rule_id="IMPAIR_AUDIT_LOG_CLEARED",
-                score=0.94,
-                tactics=("TA0112",),
-                reason="Windows Security audit log cleared (Event 1102)",
-            )
-        )
-        return hits
+        return [_hit(event, "IMPAIR_AUDIT_LOG_CLEARED", 0.94, ("TA0112",), "Windows Security audit log cleared (Event 1102)")]
 
     if et == "WinSec:4719":
-        hits.append(
-            CandidateHit(
-                physical_id=event.physical_id,
-                detector="universal_rules",
-                rule_id="IMPAIR_AUDIT_POLICY_4719",
-                score=0.85,
-                tactics=("TA0112",),
-                reason="System audit policy modified (Event 4719)",
-            )
-        )
-        return hits
+        return [_hit(event, "IMPAIR_AUDIT_POLICY_4719", 0.85, ("TA0112",), "System audit policy modified (Event 4719)")]
 
-    if et in {"Sysmon:12", "Sysmon:13"} or (
+    return None
+
+
+def _eval_registry_rules(event: NormalizedEvent) -> list[CandidateHit] | None:
+    et = event.event_type
+    if et not in {"Sysmon:12", "Sysmon:13"} and not (
         et.startswith("eCAR:REGISTRY:") and event.action.upper() in {"ADD", "EDIT", "SET", "MODIFY", "CREATE"}
     ):
-        tgt_win = event.target_path.replace("/", "\\")
-        tgt_low = tgt_win.lower()
-        details = str(
-            event.extra.get("Details")
-            or event.extra.get("registry_value")
-            or event.extra.get("value")
-            or ""
-        ).lower()
-        if tgt_win and _UAC_BYPASS_REG_RE.search(tgt_win):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="PRIVESC_UAC_BYPASS",
-                    score=0.93,
-                    tactics=("TA0004",),
-                    reason=f"UAC bypass registry hijack: {event.target_path[:120]}",
-                )
+        return None
+    tgt_win = event.target_path.replace("/", "\\")
+    tgt_low = tgt_win.lower()
+    details = str(event.extra.get("Details") or event.extra.get("registry_value") or event.extra.get("value") or "").lower()
+    if tgt_win and _UAC_BYPASS_REG_RE.search(tgt_win):
+        return [_hit(event, "PRIVESC_UAC_BYPASS", 0.93, ("TA0004",), f"UAC bypass registry hijack: {event.target_path[:120]}")]
+    if tgt_win and "\\services\\eventlog\\start" in tgt_low and ("0x00000004" in details or details.strip() == "4"):
+        return [_hit(event, "IMPAIR_REGISTRY_SECURITY", 0.93, ("TA0112",), f"Windows EventLog service startup disabled via registry: {event.target_path[:120]}")]
+    if et != "Sysmon:12" and tgt_win and _REG_RUN_KEY_RE.search(tgt_win):
+        img_base = path_basename(event.image_path)
+        is_ifeo = "\\image file execution options\\" in tgt_low
+        is_benign_os_val = bool(
+            details
+            and (
+                details.startswith(("c:\\windows\\system32\\", '"c:\\windows\\system32\\', "c:\\program files\\windows defender\\"))
+                or (img_base in _REG_OS_WRITERS and not any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS))
             )
-            return hits
-        if tgt_win and "\\services\\eventlog\\start" in tgt_low and ("0x00000004" in details or details.strip() == "4"):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="IMPAIR_REGISTRY_SECURITY",
-                    score=0.93,
-                    tactics=("TA0112",),
-                    reason=f"Windows EventLog service startup disabled via registry: {event.target_path[:120]}",
-                )
-            )
-            return hits
-        if et != "Sysmon:12" and tgt_win and _REG_RUN_KEY_RE.search(tgt_win):
-            img_base = event.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            is_ifeo = "\\image file execution options\\" in tgt_low
-            is_benign_os_val = bool(
-                details
-                and (
-                    details.startswith(("c:\\windows\\system32\\", "\"c:\\windows\\system32\\", "c:\\program files\\windows defender\\"))
-                    or (img_base in _REG_OS_WRITERS and not any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS))
-                )
-            )
-            if is_ifeo or not is_benign_os_val:
-                is_susp_val = is_ifeo or any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS)
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="PERSIST_REGISTRY_RUN",
-                        score=0.87 if is_susp_val else 0.83,
-                        tactics=("TA0003",),
-                        reason=f"Registry autorun/IFEO persistence modification: {event.target_path[:120]}",
-                    )
-                )
-        return hits
+        )
+        if is_ifeo or not is_benign_os_val:
+            is_susp_val = is_ifeo or any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS)
+            return [_hit(event, "PERSIST_REGISTRY_RUN", 0.87 if is_susp_val else 0.83, ("TA0003",), f"Registry autorun/IFEO persistence modification: {event.target_path[:120]}")]
+    return []
 
+
+def _eval_file_and_module_rules(event: NormalizedEvent) -> list[CandidateHit] | None:
+    et = event.event_type
     if et in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}:
-        tgt_norm = event.target_path.replace("\\", "/").lower()
-        if tgt_norm:
-            if (
-                ("/start menu/programs/startup/" in tgt_norm and not tgt_norm.endswith("/desktop.ini"))
-                or (tgt_norm.startswith("/etc/systemd/system/") and tgt_norm.endswith((".service", ".timer")))
-                or tgt_norm.endswith("/.ssh/authorized_keys")
-                or tgt_norm.startswith("/etc/cron.d/")
-                or tgt_norm.startswith("/var/spool/cron/")
-            ):
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="PERSIST_FILE_WRITE",
-                        score=0.88,
-                        tactics=("TA0003",),
-                        reason=f"Persistence file written: {event.target_path[:120]}",
-                    )
-                )
-            if any(m in tgt_norm for m in _WEBROOT_PATH_MARKERS) and tgt_norm.endswith(_WEBSHELL_SCRIPT_EXTS):
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="PERSIST_WEBSHELL_DROP",
-                        score=0.90,
-                        tactics=("TA0003", "TA0001"),
-                        reason=f"Web script dropped into web root: {event.target_path[:120]}",
-                    )
-                )
-            img_norm = event.image_path.replace("\\", "/").lower()
-            img_base = img_norm.rsplit("/", 1)[-1]
-            is_pf_app_sys_dll_write = (
-                et in {"eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}
-                and img_norm.startswith(("c:/program files/", "c:/program files (x86)/"))
-                and tgt_norm.startswith(("c:/windows/system32/", "c:/windows/syswow64/"))
-            )
-            if (
-                tgt_norm.startswith("c:/windows/")
-                and not tgt_norm.startswith(_BENIGN_SYS_WRITE_PREFIXES)
-                and tgt_norm.endswith((".dll", ".exe"))
-                and img_base not in _SYS_BIN_OS_WRITERS
-                and not is_pf_app_sys_dll_write
-            ):
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="EVASION_SYSTEM_BIN_WRITE",
-                        score=0.85,
-                        tactics=("TA0005",),
-                        reason=f"Executable/DLL written into Windows system directory: {event.target_path[:120]}",
-                    )
-                )
-        return hits
+        out: list[CandidateHit] = []
+        tgt_norm = norm_path(event.target_path)
+        if not tgt_norm:
+            return out
+        if (
+            ("/start menu/programs/startup/" in tgt_norm and not tgt_norm.endswith("/desktop.ini"))
+            or (tgt_norm.startswith("/etc/systemd/system/") and tgt_norm.endswith((".service", ".timer")))
+            or tgt_norm.endswith("/.ssh/authorized_keys")
+            or tgt_norm.startswith("/etc/cron.d/")
+            or tgt_norm.startswith("/var/spool/cron/")
+        ):
+            out.append(_hit(event, "PERSIST_FILE_WRITE", 0.88, ("TA0003",), f"Persistence file written: {event.target_path[:120]}"))
+        if any(m in tgt_norm for m in _WEBROOT_PATH_MARKERS) and tgt_norm.endswith(_WEBSHELL_SCRIPT_EXTS):
+            out.append(_hit(event, "PERSIST_WEBSHELL_DROP", 0.90, ("TA0003", "TA0001"), f"Web script dropped into web root: {event.target_path[:120]}"))
+        img_norm = norm_path(event.image_path)
+        img_base = path_basename(event.image_path)
+        is_pf_app_sys_dll_write = (
+            et in {"eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}
+            and img_norm.startswith(("c:/program files/", "c:/program files (x86)/"))
+            and tgt_norm.startswith(("c:/windows/system32/", "c:/windows/syswow64/"))
+        )
+        if (
+            tgt_norm.startswith("c:/windows/")
+            and not tgt_norm.startswith(_BENIGN_SYS_WRITE_PREFIXES)
+            and tgt_norm.endswith((".dll", ".exe"))
+            and img_base not in _SYS_BIN_OS_WRITERS
+            and not is_pf_app_sys_dll_write
+        ):
+            out.append(_hit(event, "EVASION_SYSTEM_BIN_WRITE", 0.85, ("TA0005",), f"Executable/DLL written into Windows system directory: {event.target_path[:120]}"))
+        return out
 
     if et in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
-        tgt_norm = event.target_path.replace("\\", "/").strip().lower()
-        img_base = event.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        tgt_norm = norm_path(event.target_path)
+        img_base = path_basename(event.image_path)
         if tgt_norm == "/etc/shadow" and img_base not in _SHADOW_AUTH_DAEMONS:
-            u_low = event.user.strip().lower()
-            is_priv = u_low in _PRIV_LINUX_USERS
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="CRED_SHADOW_ACCESS",
-                    score=0.88 if is_priv else 0.80,
-                    tactics=("TA0006",),
-                    reason=f"Non-auth process read /etc/shadow: {event.image_path}",
-                )
-            )
-        return hits
+            is_priv = event.user.strip().lower() in _PRIV_LINUX_USERS
+            return [_hit(event, "CRED_SHADOW_ACCESS", 0.88 if is_priv else 0.80, ("TA0006",), f"Non-auth process read /etc/shadow: {event.image_path}")]
+        return []
 
     if et in {"eCAR:MODULE:LOAD", "Sysmon:7"}:
         tgt_low = event.target_path.replace("/", "\\").lower()
-        tgt_slash = event.target_path.replace("\\", "/").lower()
-        img_slash = event.image_path.replace("\\", "/").lower()
-        is_pf_jna = img_slash.startswith(("c:/program files/", "c:/program files (x86)/")) and bool(
-            _JNA_TEMP_DLL_RE.search(tgt_slash)
-        )
+        tgt_slash = norm_path(event.target_path)
+        img_slash = norm_path(event.image_path)
+        is_pf_jna = img_slash.startswith(("c:/program files/", "c:/program files (x86)/")) and bool(_JNA_TEMP_DLL_RE.search(tgt_slash))
         if (
             _SUSPICIOUS_DLL_PATH_RE.search(event.target_path)
             and "\\programdata\\microsoft\\windows defender\\" not in tgt_low
             and not is_pf_jna
-            and not _is_same_appdata_bundle(
-                event.image_path,
-                event.target_path,
-            )
+            and not _is_same_appdata_bundle(event.image_path, event.target_path)
         ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="EVASION_USER_PATH_DLL_LOAD",
-                    score=0.80,
-                    tactics=("TA0005",),
-                    reason=f"DLL loaded from user-writable path: {event.target_path}",
-                )
-            )
-        return hits
+            return [_hit(event, "EVASION_USER_PATH_DLL_LOAD", 0.80, ("TA0005",), f"DLL loaded from user-writable path: {event.target_path}")]
+        return []
 
+    return None
+
+
+def _eval_network_and_web_rules(event: NormalizedEvent) -> list[CandidateHit] | None:
+    src = event.source_type
+    et = event.event_type
     if src in {"web_access", "zeek_http"}:
-        if event.url:
-            decoded_url = _decode_url_twice(event.url)
-            if _SUSPICIOUS_WEB_URI_RE.search(decoded_url):
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="INIT_WEB_EXPLOIT_OR_SHELL",
-                        score=0.88,
-                        tactics=("TA0001",),
-                        reason=f"Suspicious web exploit/webshell request: {event.url[:120]}",
-                    )
-                )
+        out: list[CandidateHit] = []
+        if event.url and _SUSPICIOUS_WEB_URI_RE.search(_decode_url_twice(event.url)):
+            out.append(_hit(event, "INIT_WEB_EXPLOIT_OR_SHELL", 0.88, ("TA0001",), f"Suspicious web exploit/webshell request: {event.url[:120]}"))
         ua_text = str(event.extra.get("user_agent") or "")
         if ua_text and _WEB_SCANNER_UA_RE.search(ua_text) and ip_class(event.src_ip) != "local":
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="RECON_WEB_SCANNER",
-                    score=0.86,
-                    tactics=("TA0043",),
-                    reason=f"Automated web/vulnerability scanner user-agent: {ua_text[:100]}",
-                )
-            )
-        return hits
+            out.append(_hit(event, "RECON_WEB_SCANNER", 0.86, ("TA0043",), f"Automated web/vulnerability scanner user-agent: {ua_text[:100]}"))
+        return out
 
     if src == "zeek_files":
         fsrc = str(event.extra.get("source") or "").strip().lower()
         fn_low = (event.target_path or "").strip().lower()
         if fsrc == "smtp" and ip_class(event.src_ip) == "ext" and any(fn_low.endswith(ext) for ext in _SMTP_RISKY_EXTS):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="INIT_SUSPICIOUS_EXT_SMTP",
-                    score=0.82,
-                    tactics=("TA0001",),
-                    reason=f"Suspicious external SMTP attachment transferred: {event.target_path[:100]}",
-                )
-            )
-        return hits
+            return [_hit(event, "INIT_SUSPICIOUS_EXT_SMTP", 0.82, ("TA0001",), f"Suspicious external SMTP attachment transferred: {event.target_path[:100]}")]
+        return []
 
     if src == "zeek_x509":
         subj = str(event.extra.get("certificate.subject", "")).strip()
         iss = str(event.extra.get("certificate.issuer", "")).strip()
         if subj and iss and subj == iss and _IP_CN_RE.search(subj):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="C2_SELF_SIGNED_IP_CERT",
-                    score=0.90,
-                    tactics=("TA0011",),
-                    reason=f"Self-signed TLS certificate issued to bare IP: {subj}",
-                )
-            )
-        return hits
+            return [_hit(event, "C2_SELF_SIGNED_IP_CERT", 0.90, ("TA0011",), f"Self-signed TLS certificate issued to bare IP: {subj}")]
+        return []
 
     if src in {"zeek_conn", "zeek_ssl"}:
+        out = []
         if src == "zeek_conn" and ip_class(event.dst_ip) == "ext":
-            orig_bytes = _safe_int(event.extra.get("orig_bytes"))
+            orig_bytes = safe_int(event.extra.get("orig_bytes"))
             if orig_bytes >= 5_000_000:
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="EXFIL_LARGE_EXT_UPLOAD",
-                        score=0.84,
-                        tactics=("TA0010",),
-                        reason=f"Large external outbound transfer ({orig_bytes} bytes) to {event.dst_ip}:{event.dst_port}",
-                    )
-                )
+                out.append(_hit(event, "EXFIL_LARGE_EXT_UPLOAD", 0.84, ("TA0010",), f"Large external outbound transfer ({orig_bytes} bytes) to {event.dst_ip}:{event.dst_port}"))
         if event.dst_port in _SUSPICIOUS_C2_PORTS and ip_class(event.dst_ip) in {"int", "ext"}:
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="C2_SUSPICIOUS_PORT",
-                    score=0.86,
-                    tactics=("TA0011",),
-                    reason=f"Connection to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}",
-                )
-            )
-        return hits
+            out.append(_hit(event, "C2_SUSPICIOUS_PORT", 0.86, ("TA0011",), f"Connection to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}"))
+        return out
 
     if src == "zeek_dce_rpc":
         ep = str(event.extra.get("endpoint", "")).lower()
         op = str(event.extra.get("operation", "")).lower()
         if "drsuapi" in ep or "drsgetncchanges" in op:
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="CRED_DCSYNC_REPLICATION",
-                    score=0.93,
-                    tactics=("TA0006",),
-                    reason=f"Zeek DCE-RPC DCSync operation: {ep}/{op}",
-                )
-            )
-        return hits
+            return [_hit(event, "CRED_DCSYNC_REPLICATION", 0.93, ("TA0006",), f"Zeek DCE-RPC DCSync operation: {ep}/{op}")]
+        return []
 
     if src in {"zeek_smb_files", "zeek_smb_mapping"}:
         tgt_low = event.target_path.lower()
         if any(sh in tgt_low for sh in ("\\admin$", "\\c$")) and any(
             tgt_low.endswith(ext) for ext in (".exe", ".dll", ".ps1", ".bat", ".vbs", ".msi")
         ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="LATERAL_SMB_ADMIN_SHARE",
-                    score=0.88,
-                    tactics=("TA0008",),
-                    reason=f"Executable/script transferred over administrative SMB share: {event.target_path[:120]}",
-                )
-            )
-        return hits
+            return [_hit(event, "LATERAL_SMB_ADMIN_SHARE", 0.88, ("TA0008",), f"Executable/script transferred over administrative SMB share: {event.target_path[:120]}")]
+        return []
 
     if src == "zeek_dns" or et == "Sysmon:22":
         if event.domain and _is_suspicious_dns_tunnel(event.domain):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="C2_DNS_TUNNEL_SUSPICIOUS",
-                    score=0.80,
-                    tactics=("TA0011",),
-                    reason=f"High-entropy long subdomain DNS query: {event.domain[:100]}",
-                )
-            )
+            return [_hit(event, "C2_DNS_TUNNEL_SUSPICIOUS", 0.80, ("TA0011",), f"High-entropy long subdomain DNS query: {event.domain[:100]}")]
+        return []
+
+    return None
+
+
+def _eval_syslog_rules(event: NormalizedEvent) -> list[CandidateHit] | None:
+    if event.source_type != "syslog":
+        return None
+    if event.action.lower() == "sshd":
+        if event.extra.get("auth_outcome") == "accepted" and ip_class(event.src_ip) == "ext":
+            return [_hit(event, "INIT_EXT_SSH_LOGIN", 0.82, ("TA0001",), f"Accepted SSH login from external IP {event.src_ip} for {event.user}")]
+        return []
+    if "entered promiscuous mode" in (event.summary or "").lower():
+        return [_hit(event, "COLLECT_NET_SNIFF_PROMISC", 0.88, ("TA0009",), f"Network interface entered promiscuous sniffing mode: {event.summary[:100]}")]
+    return None
+
+
+def _eval_process_creation_rules(event: NormalizedEvent) -> list[CandidateHit]:
+    hits: list[CandidateHit] = []
+    if event.event_type not in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688"}:
         return hits
+    pimg_low = event.parent_image.lower()
+    img_low = event.image_path.lower()
+    pimg_base = path_basename(event.parent_image)
+    img_base = path_basename(event.image_path)
 
-    if src == "syslog":
-        if event.action.lower() == "sshd":
-            if event.extra.get("auth_outcome") == "accepted" and ip_class(event.src_ip) == "ext":
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="INIT_EXT_SSH_LOGIN",
-                        score=0.82,
-                        tactics=("TA0001",),
-                        reason=f"Accepted SSH login from external IP {event.src_ip} for {event.user}",
-                    )
-                )
-            return hits
-        if "entered promiscuous mode" in (event.summary or "").lower():
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="COLLECT_NET_SNIFF_PROMISC",
-                    score=0.88,
-                    tactics=("TA0009",),
-                    reason=f"Network interface entered promiscuous sniffing mode: {event.summary[:100]}",
-                )
-            )
-            return hits
+    if pimg_base in {"wsmprovhost.exe", "wmiprvse.exe"} and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe"}:
+        is_benign_winrm_wrapper = False
+        if pimg_base == "wsmprovhost.exe" and event.command_line:
+            dec_w = decode_ps_encoded_command(event.command_line) or ""
+            dec_low = dec_w.lower()
+            if dec_low and not _PS_SUSPICIOUS_DECODED_RE.search(dec_w) and (
+                ("$exec_wrapper_str" in dec_low and "chcp.com 65001" in dec_low)
+                or ("powercfg" in dec_low and "[console]::inputencoding" in dec_low)
+            ):
+                is_benign_winrm_wrapper = True
+        if not is_benign_winrm_wrapper:
+            hits.append(_hit(event, "LATERAL_WMI_WINRM_CHILD", 0.88, ("TA0008", "TA0002"), f"Remote WMI/WinRM host ({pimg_base}) spawned shell: {event.image_path}"))
 
-    if et not in _CMD_EVENT_TYPES and src != "syslog":
-        return hits
+    if (
+        (pimg_base in _UAC_BYPASS_BINS and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe"})
+        or (img_base in _UAC_BYPASS_BINS and pimg_base in {"powershell.exe", "pwsh.exe", "cmd.exe"})
+    ):
+        hits.append(_hit(event, "PRIVESC_UAC_BYPASS", 0.90, ("TA0004",), f"UAC bypass execution chain ({pimg_base} -> {img_base})"))
 
-    if et in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688"}:
-        pimg_low = event.parent_image.lower()
-        img_low = event.image_path.lower()
-        pimg_base = pimg_low.replace("\\", "/").rsplit("/", 1)[-1]
-        img_base = img_low.replace("\\", "/").rsplit("/", 1)[-1]
-        if pimg_base in {"wsmprovhost.exe", "wmiprvse.exe"} and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe"}:
-            is_benign_winrm_wrapper = False
-            if pimg_base == "wsmprovhost.exe" and event.command_line:
-                dec_w = decode_ps_encoded_command(event.command_line) or ""
-                dec_low = dec_w.lower()
-                if dec_low and not _PS_SUSPICIOUS_DECODED_RE.search(dec_w) and (
-                    ("$exec_wrapper_str" in dec_low and "chcp.com 65001" in dec_low)
-                    or ("powercfg" in dec_low and "[console]::inputencoding" in dec_low)
-                ):
-                    is_benign_winrm_wrapper = True
-            if not is_benign_winrm_wrapper:
-                hits.append(
-                    CandidateHit(
-                        physical_id=event.physical_id,
-                        detector="universal_rules",
-                        rule_id="LATERAL_WMI_WINRM_CHILD",
-                        score=0.88,
-                        tactics=("TA0008", "TA0002"),
-                        reason=f"Remote WMI/WinRM host ({pimg_base}) spawned shell: {event.image_path}",
-                    )
-                )
-        if (
-            (pimg_base in _UAC_BYPASS_BINS and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe"})
-            or (img_base in _UAC_BYPASS_BINS and pimg_base in {"powershell.exe", "pwsh.exe", "cmd.exe"})
-        ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="PRIVESC_UAC_BYPASS",
-                    score=0.90,
-                    tactics=("TA0004",),
-                    reason=f"UAC bypass execution chain ({pimg_base} -> {img_base})",
-                )
-            )
-        if any(
-            w in pimg_low
-            for w in (
-                "\\w3wp.exe",
-                "\\httpd.exe",
-                "\\nginx.exe",
-                "\\tomcat",
-                "/httpd",
-                "/nginx",
-                "/apache2",
-                "php-fpm",
-            )
-        ) and any(
-            sh in img_low
-            for sh in ("cmd.exe", "powershell.exe", "pwsh.exe", "/sh", "/bash", "/dash", "whoami", "net.exe")
-        ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="EXEC_WEBSHELL_CHILD",
-                    score=0.93,
-                    tactics=("TA0002", "TA0001"),
-                    reason=f"Web server spawned shell/command process: {event.image_path}",
-                )
-            )
-        if any(op in pimg_low for op in _OFFICE_PARENTS) and any(
-            img_low.endswith(ch) or f"\\{ch}" in img_low for ch in _SCRIPT_CHILDREN
-        ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="EXEC_OFFICE_MACRO_CHILD",
-                    score=0.91,
-                    tactics=("TA0002", "TA0001"),
-                    reason=f"Office application spawned scripting/shell child: {event.image_path}",
-                )
-            )
-        if _SUSPICIOUS_LINUX_EXEC_PATH_RE.match(event.image_path) and not event.image_path.lower().startswith("/tmp/go-build"):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="EXEC_TEMP_SHM_BINARY",
-                    score=0.88,
-                    tactics=("TA0002", "TA0005"),
-                    reason=f"Execution of binary from temporary/memory path: {event.image_path}",
-                )
-            )
-        orig_fn = str(event.extra.get("OriginalFileName") or "").strip().lower()
-        img_base = img_low.replace("\\", "/").rsplit("/", 1)[-1]
-        if (
-            orig_fn in _MASQ_SENSITIVE_ORIG_NAMES
-            and img_base
-            and img_base != orig_fn
-            and (orig_fn, img_base) not in _MASQ_BENIGN_ALIASES
-        ):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="EVASION_MASQUERADE_ORIG_FILENAME",
-                    score=0.86,
-                    tactics=("TA0005", "TA0002"),
-                    reason=f"Renamed system binary executed ({img_base} with OriginalFileName={orig_fn})",
-                )
-            )
+    if any(
+        w in pimg_low
+        for w in ("\\w3wp.exe", "\\httpd.exe", "\\nginx.exe", "\\tomcat", "/httpd", "/nginx", "/apache2", "php-fpm")
+    ) and any(sh in img_low for sh in ("cmd.exe", "powershell.exe", "pwsh.exe", "/sh", "/bash", "/dash", "whoami", "net.exe")):
+        hits.append(_hit(event, "EXEC_WEBSHELL_CHILD", 0.93, ("TA0002", "TA0001"), f"Web server spawned shell/command process: {event.image_path}"))
 
-    cmd_text = event.command_line or event.summary
-    if not cmd_text:
-        return hits
+    if any(op in pimg_low for op in _OFFICE_PARENTS) and any(
+        img_low.endswith(ch) or f"\\{ch}" in img_low for ch in _SCRIPT_CHILDREN
+    ):
+        hits.append(_hit(event, "EXEC_OFFICE_MACRO_CHILD", 0.91, ("TA0002", "TA0001"), f"Office application spawned scripting/shell child: {event.image_path}"))
 
-    if et == "WinPS:4104":
+    if _SUSPICIOUS_LINUX_EXEC_PATH_RE.match(event.image_path) and not event.image_path.lower().startswith("/tmp/go-build"):
+        hits.append(_hit(event, "EXEC_TEMP_SHM_BINARY", 0.88, ("TA0002", "TA0005"), f"Execution of binary from temporary/memory path: {event.image_path}"))
+
+    orig_fn = str(event.extra.get("OriginalFileName") or "").strip().lower()
+    if orig_fn in _MASQ_SENSITIVE_ORIG_NAMES and img_base and img_base != orig_fn and (orig_fn, img_base) not in _MASQ_BENIGN_ALIASES:
+        hits.append(_hit(event, "EVASION_MASQUERADE_ORIG_FILENAME", 0.86, ("TA0005", "TA0002"), f"Renamed system binary executed ({img_base} with OriginalFileName={orig_fn})"))
+
+    return hits
+
+
+def _eval_command_rules(event: NormalizedEvent, cmd_text: str) -> list[CandidateHit]:
+    hits: list[CandidateHit] = []
+    if event.event_type == "WinPS:4104":
         if event.extra.get("script_block_continuation"):
             return hits
         script_text = str(event.extra.get("ScriptBlockText") or cmd_text)
         if any(pat.search(script_text) for pat in _PS4104_PATTERNS):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="EXEC_PS4104_MALICIOUS_SCRIPT",
-                    score=0.93,
-                    tactics=("TA0002", "TA0005"),
-                    reason=f"Suspicious PowerShell 4104 script block: {script_text[:100]}",
-                )
-            )
+            ps_tactics = ("TA0002", "TA0005") if _PS_EVASION_RE.search(script_text) else ("TA0002",)
+            hits.append(_hit(event, "EXEC_PS4104_MALICIOUS_SCRIPT", 0.93, ps_tactics, f"Suspicious PowerShell 4104 script block: {script_text[:100]}"))
 
     if (
-        _CURL_UPLOAD_RE.search(cmd_text)
-        and (_has_external_url_or_ip(cmd_text) or bool(_SENSITIVE_EXFIL_FILE_RE.search(cmd_text)))
-    ) or (
-        _SCP_UPLOAD_RE.search(cmd_text) and _has_external_ip(cmd_text)
-    ) or _RCLONE_EXFIL_RE.search(cmd_text):
-        hits.append(
-            CandidateHit(
-                physical_id=event.physical_id,
-                detector="universal_rules",
-                rule_id="EXFIL_CMD_UPLOAD",
-                score=0.89,
-                tactics=("TA0010",),
-                reason=f"Command-line file upload/exfiltration: {cmd_text[:110]}",
-            )
-        )
+        (_CURL_UPLOAD_RE.search(cmd_text) and (_has_external_url_or_ip(cmd_text) or bool(_SENSITIVE_EXFIL_FILE_RE.search(cmd_text))))
+        or (_SCP_UPLOAD_RE.search(cmd_text) and _has_external_ip(cmd_text))
+        or _RCLONE_EXFIL_RE.search(cmd_text)
+    ):
+        hits.append(_hit(event, "EXFIL_CMD_UPLOAD", 0.89, ("TA0010",), f"Command-line file upload/exfiltration: {cmd_text[:110]}"))
 
     m_sys_en = re.search(r"\bsystemctl\s+(?:enable|start)\s+([a-zA-Z0-9_.-]+?)(?:\.service)?(?:\s|$)", cmd_text, re.IGNORECASE)
     if m_sys_en and m_sys_en.group(1).lower() not in _STANDARD_LINUX_SERVICES and not m_sys_en.group(1).lower().startswith("systemd-"):
-        hits.append(
-            CandidateHit(
-                physical_id=event.physical_id,
-                detector="universal_rules",
-                rule_id="PERSIST_MECHANISM",
-                score=0.83,
-                tactics=("TA0003",),
-                reason=f"Custom Linux systemd service enabled/started: {m_sys_en.group(1)}",
-            )
-        )
+        hits.append(_hit(event, "PERSIST_MECHANISM", 0.83, ("TA0003",), f"Custom Linux systemd service enabled/started: {m_sys_en.group(1)}"))
 
     cmd_low = cmd_text.lower()
-    if "powershell" in cmd_low or "pwsh" in cmd_low or " -enc" in cmd_low or " /enc" in cmd_low or " -ec " in cmd_low or " /ec " in cmd_low:
+    if any(tok in cmd_low for tok in ("powershell", "pwsh", " -enc", " /enc", " -ec ", " /ec ")):
         decoded = decode_ps_encoded_command(cmd_text)
         if decoded and _PS_SUSPICIOUS_DECODED_RE.search(decoded):
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id="EXEC_PS_ENCODED",
-                    score=0.94,
-                    tactics=("TA0002", "TA0005"),
-                    reason=f"Decoded suspicious PowerShell EncodedCommand: {decoded[:100]}",
-                )
-            )
+            enc_tactics = ("TA0002", "TA0005") if _PS_EVASION_RE.search(decoded) else ("TA0002",)
+            hits.append(_hit(event, "EXEC_PS_ENCODED", 0.94, enc_tactics, f"Decoded suspicious PowerShell EncodedCommand: {decoded[:100]}"))
 
     for rule in UNIVERSAL_RULES:
         if rule.exclude_patterns and any(p.search(cmd_text) for p in rule.exclude_patterns):
@@ -1544,22 +1069,30 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         if any(p.search(cmd_text) for p in rule.patterns):
             rule_score = rule.score
             if rule.rule_id == "CRED_SHADOW_ACCESS":
-                u_low = event.user.strip().lower()
-                is_priv = (
-                    u_low in _PRIV_LINUX_USERS
-                    or "sudo" in cmd_text.lower()
-                    or event.action.lower() == "sudo"
-                )
+                is_priv = event.user.strip().lower() in _PRIV_LINUX_USERS or "sudo" in cmd_low or event.action.lower() == "sudo"
                 rule_score = 0.88 if is_priv else 0.80
-            hits.append(
-                CandidateHit(
-                    physical_id=event.physical_id,
-                    detector="universal_rules",
-                    rule_id=rule.rule_id,
-                    score=rule_score,
-                    tactics=rule.tactics,
-                    reason=rule.reason,
-                )
-            )
+            hits.append(_hit(event, rule.rule_id, rule_score, rule.tactics, rule.reason))
+    return hits
 
+
+def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
+    for evaluator in (
+        _eval_process_access_and_thread,
+        _eval_windows_telemetry,
+        _eval_registry_rules,
+        _eval_file_and_module_rules,
+        _eval_network_and_web_rules,
+        _eval_syslog_rules,
+    ):
+        res = evaluator(event)
+        if res is not None:
+            return res
+
+    if event.event_type not in _CMD_EVENT_TYPES and event.source_type != "syslog":
+        return []
+
+    hits = _eval_process_creation_rules(event)
+    cmd_text = event.command_line or event.summary
+    if cmd_text:
+        hits.extend(_eval_command_rules(event, cmd_text))
     return hits

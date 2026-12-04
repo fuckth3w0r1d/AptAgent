@@ -6,6 +6,7 @@ from submission_agent.env.baseline import CrossScenarioBaseline
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.witness_extractor import cap_physical_ids
 from submission_agent.llm.router import ModelRouter
+from submission_agent.orchestration.cluster_selection import select_deterministic_clusters
 from submission_agent.orchestration.state import InvestigationState
 from submission_agent.orchestration.ta_calibrator import build_deterministic_tactics
 from submission_agent.schema import ScenarioPrediction
@@ -16,55 +17,15 @@ from submission_agent.utils.logging_utils import get_logger
 logger = get_logger("aptagent.orchestration.build_env")
 
 
-def select_deterministic_clusters(graph: ScenarioEntityGraph) -> list[EntityCluster]:
-    chosen: list[EntityCluster] = []
-    deferred_novel: list[EntityCluster] = []
-    for c in graph.clusters[:16]:
-        core_len = len(c.core_witness_ids or c.event_ids)
-        if core_len > 250 and not c.has_novel_image:
-            continue
-        if c.cadence_tag == "PERIODIC_BG" and c.max_rule_score < 0.90:
-            continue
-        if c.repeat_count >= 2 and c.max_rule_score < 0.88 and not c.has_novel_image:
-            continue
-        if c.repeat_count >= 4 and c.max_rule_score < 0.92:
-            continue
-        distinct_rules = len({h.rule_id for h in c.rule_hits})
-        has_second_signal = (
-            c.has_novel_image
-            or distinct_rules >= 2
-            or len(c.modalities) >= 2
-            or len(c.hosts) >= 2
-        )
-        if (
-            c.max_rule_score >= 0.90
-            or (c.max_rule_score >= 0.85 and has_second_signal)
-            or (c.has_novel_image and c.max_rule_score >= 0.78)
-        ):
-            chosen.append(c)
-        elif (
-            c.has_novel_image
-            and len(c.process_keys) >= 2
-            and c.score >= 4.0
-            and core_len <= 60
-        ):
-            deferred_novel.append(c)
-    if chosen and deferred_novel:
-        compromised_hosts = {h for c in chosen for h in c.hosts}
-        for c in deferred_novel:
-            if any(h in compromised_hosts for h in c.hosts):
-                chosen.append(c)
-    return chosen[:6]
-
-
 def emit_deterministic_prediction(
     *,
     graph: ScenarioEntityGraph,
     ta_limit: int,
     max_physical_ids: int,
     note: str = "deterministic_fallback",
+    deterministic_clusters: list[EntityCluster] | None = None,
 ) -> ScenarioPrediction:
-    chosen = select_deterministic_clusters(graph)
+    chosen = deterministic_clusters if deterministic_clusters is not None else select_deterministic_clusters(graph)
     if not chosen:
         return ScenarioPrediction(
             ta_physical_ids={},
@@ -242,10 +203,12 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
     state.basket = EvidenceBasket(graph)
     state.toolbox = ForensicToolbox(graph, state.basket)
 
+    state.deterministic_clusters = select_deterministic_clusters(graph)
     state.checkpoint_prediction = emit_deterministic_prediction(
         graph=graph,
         ta_limit=state.ta_limit,
         max_physical_ids=state.max_physical_ids,
+        deterministic_clusters=state.deterministic_clusters,
     )
     ctx.checkpoint_prediction = state.checkpoint_prediction
 

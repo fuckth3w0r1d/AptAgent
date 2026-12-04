@@ -1,78 +1,24 @@
 from __future__ import annotations
 
 import math
-import re
 from collections import defaultdict
 from typing import Any
 
-from submission_agent.env.templates import ip_class
-from submission_agent.schema import CandidateHit, NormalizedEvent
+from submission_agent.detectors.ta_semantics import (
+    build_semantic_ta_pool,
+    hit_primary_and_secondary,
+)
+from submission_agent.schema import (
+    TERM_EVENT_TYPES,
+    CandidateHit,
+    NormalizedEvent,
+    ip_class,
+    normalize_alias_token,
+    path_basename,
+)
 from submission_agent.validation import TACTIC_RE, VALID_ATTACK_V19_TACTICS
 
-_TA_ALIAS_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
-_CURL_UPLOAD_FLAG_RE = re.compile(
-    r"(?i:\bcurl(?:\.exe)?\b).*(?:\s-T\s|\s--upload-file[\s=]|\s--data-binary[\s=]@|\s-d\s+@|\s-F\s+[^\s]+=@)"
-)
-_RCLONE_EXFIL_FLAG_RE = re.compile(r"\brclone(?:\.exe)?\b.*\b(?:copy|sync|move)\b", re.IGNORECASE)
-_SCP_EXT_IP_RE = re.compile(r"\bscp\b.*\b(\d{1,3}(?:\.\d{1,3}){3}):", re.IGNORECASE)
-_PS_POST_EXFIL_RE = re.compile(r"(?:invoke-restmethod|invoke-webrequest).*-method\s+post", re.IGNORECASE)
-_BROWSER_BASES = frozenset({"chrome.exe", "msedge.exe", "firefox.exe", "iexplore.exe", "safari"})
-
 HIGH_PRIOR_TACTICS = frozenset({"TA0002"})
-_TERM_EVENT_TYPES = frozenset({"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"})
-_EXEC_EVENT_TYPES = frozenset(
-    {
-        "eCAR:PROCESS:CREATE",
-        "Sysmon:1",
-        "WinSec:4688",
-        "WinPS:4104",
-        "bash_history",
-        "auditd:SYSCALL",
-        "auditd:EXECVE",
-        "WinApp:1040",
-        "WinApp:1042",
-    }
-)
-_LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
-_SECURITY_SVC_TOKENS = (
-    "auditd",
-    "rsyslog",
-    "syslog",
-    "ufw",
-    "firewalld",
-    "iptables",
-    "nftables",
-    "defender",
-    "windefend",
-    "falcon",
-    "crowdstrike",
-    "wazuh",
-    "ossec",
-    "apparmor",
-    "selinux",
-    "sysmon",
-    "edr",
-    "clamav",
-)
-
-
-def _safe_int(value: Any, default: int = 0) -> int:
-    if isinstance(value, bool) or value is None:
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    text = str(value).strip()
-    if not text or text == "-":
-        return default
-    try:
-        return int(text)
-    except ValueError:
-        try:
-            return int(float(text))
-        except ValueError:
-            return default
 
 
 def _step_bucket(ev: NormalizedEvent) -> tuple[str, str, int]:
@@ -81,283 +27,24 @@ def _step_bucket(ev: NormalizedEvent) -> tuple[str, str, int]:
     return (ev.host, actor, ts_bucket)
 
 
-def _hit_primary_and_secondary(hit: CandidateHit) -> tuple[str, tuple[str, ...]]:
-    prim = hit.primary_tactic or (hit.tactics[0] if hit.tactics else "")
-    secs = hit.secondary_tactics or (hit.tactics[1:] if len(hit.tactics) > 1 else ())
-    return prim, secs
-
-
-def build_semantic_ta_pool(
+def _index_rule_tactics(
     confirmed_ids: list[str],
-    *,
-    events_by_id: dict[str, NormalizedEvent],
     rule_hits_by_id: dict[str, list[CandidateHit]],
-) -> dict[str, list[str]]:
-    pool: dict[str, list[str]] = defaultdict(list)
-    seen: dict[str, set[str]] = defaultdict(set)
-
-    def _add(ta: str, pid: str) -> None:
-        if ta in VALID_ATTACK_V19_TACTICS and pid not in seen[ta]:
-            seen[ta].add(pid)
-            pool[ta].append(pid)
-
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    rule_tactics: dict[str, list[str]] = defaultdict(list)
+    primary_rule_tactics: dict[str, list[str]] = defaultdict(list)
     for pid in confirmed_ids:
         for hit in rule_hits_by_id.get(pid, ()):
-            prim, secs = _hit_primary_and_secondary(hit)
-            if prim:
-                _add(prim, pid)
+            prim, secs = hit_primary_and_secondary(hit)
+            if prim and prim in VALID_ATTACK_V19_TACTICS:
+                if pid not in primary_rule_tactics[prim]:
+                    primary_rule_tactics[prim].append(pid)
+                if pid not in rule_tactics[prim]:
+                    rule_tactics[prim].append(pid)
             for s_ta in secs:
-                _add(s_ta, pid)
-
-    endpoint_hosts = {
-        ev.host.lower()
-        for pid in confirmed_ids
-        if (ev := events_by_id.get(pid)) is not None
-        and ev.host
-        and not ev.source_type.startswith("zeek_")
-    }
-    is_multi_host = len(endpoint_hosts) >= 2
-
-    for pid in confirmed_ids:
-        ev = events_by_id.get(pid)
-        if ev is None:
-            continue
-        et = ev.event_type
-        src = ev.source_type
-        cmd_low = (ev.command_line or "").lower()
-        tgt_low = (ev.target_path or "").replace("/", "\\").lower()
-        ua_low = str(ev.extra.get("user_agent") or "").lower()
-        img_base = (ev.image_path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-
-        if (
-            src in {"web_access", "zeek_http"}
-            and any(tok in ua_low for tok in ("nikto", "sqlmap", "gobuster", "dirbuster", "ffuf", "nuclei", "wpscan", "masscan", "nmap", "zgrab", "hydra"))
-        ):
-            _add("TA0043", pid)
-
-        if et in _EXEC_EVENT_TYPES:
-            _add("TA0002", pid)
-
-        if (
-            (src in {"web_access", "zeek_http"} and ip_class(ev.src_ip) == "ext")
-            or (src == "zeek_smtp" and ip_class(ev.src_ip) == "ext")
-            or (
-                src == "zeek_files"
-                and str(ev.extra.get("source") or "").strip().lower() == "smtp"
-                and ip_class(ev.src_ip) == "ext"
-            )
-            or (
-                et == "WinSec:4624"
-                and str(ev.extra.get("LogonType") or "").strip() in {"10", "3"}
-                and ip_class(ev.src_ip) == "ext"
-            )
-            or (
-                src == "syslog"
-                and ev.action.lower() == "sshd"
-                and ev.extra.get("auth_outcome") == "accepted"
-                and ip_class(ev.src_ip) == "ext"
-            )
-        ):
-            _add("TA0001", pid)
-
-        if (
-            et in {"WinSec:4698", "WinSys:7045", "WinSec:4697", "Sysmon:19", "Sysmon:20", "Sysmon:21", "WinWMI:5861"}
-            or (
-                (et.startswith("eCAR:REGISTRY:") or et in {"Sysmon:12", "Sysmon:13", "Sysmon:14"})
-                and any(tok in tgt_low for tok in ("\\currentversion\\run", "\\services\\", "image file execution"))
-            )
-            or (
-                et in {"eCAR:FILE:WRITE", "eCAR:FILE:CREATE", "eCAR:FILE:MODIFY", "Sysmon:11"}
-                and any(tok in tgt_low for tok in ("\\.bashrc", "\\.bash_profile", "\\.profile", "\\etc\\cron", "\\etc\\systemd\\system\\", "authorized_keys"))
-            )
-            or any(
-                tok in cmd_low
-                for tok in (
-                    "schtasks",
-                    "sc create",
-                    "new-service",
-                    "crontab",
-                    "authorized_keys",
-                    "systemctl enable",
-                    "ld.so.preload",
-                    "/etc/systemd/system/",
-                    "/etc/cron",
-                )
-            )
-        ):
-            _add("TA0003", pid)
-
-        if (
-            (src == "syslog" and ev.action.lower() in {"sudo", "su"})
-            or "sudo " in cmd_low
-            or "chmod +s" in cmd_low
-            or "chmod u+s" in cmd_low
-            or "/etc/sudoers" in cmd_low
-            or et in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}
-        ):
-            _add("TA0004", pid)
-
-        is_sideload_mod = (
-            et in {"eCAR:MODULE:LOAD", "Sysmon:7"}
-            and bool(tgt_low)
-            and not tgt_low.startswith(("c:\\windows\\system32\\", "c:\\windows\\syswow64\\", "c:\\program files"))
-        )
-        is_artifact_del = et == "eCAR:FILE:DELETE" and any(
-            tok in tgt_low for tok in ("bash_history", "\\var\\log\\", ".evtx")
-        )
-        orig_fn = str(ev.extra.get("OriginalFileName") or "").strip().lower()
-        is_masq = bool(orig_fn and img_base and orig_fn != img_base)
-        is_lolbin_proxy = img_base in {
-            "mshta.exe",
-            "rundll32.exe",
-            "regsvr32.exe",
-            "certutil.exe",
-            "bitsadmin.exe",
-            "installutil.exe",
-            "cmstp.exe",
-            "regasm.exe",
-            "regsvcs.exe",
-            "odbcconf.exe",
-        } or any(
-            tok in cmd_low
-            for tok in ("mshta ", "rundll32 ", "regsvr32 ", "certutil ", "bitsadmin ", "installutil ", "cmstp ")
-        )
-        if (
-            et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE", "WinPS:4104"}
-            or is_sideload_mod
-            or is_artifact_del
-            or is_masq
-            or is_lolbin_proxy
-            or any(tok in cmd_low for tok in ("-enc", "frombase64string", "history -c", "unset histfile", "shred", "amsi", "-w hidden", "-windowstyle hidden"))
-        ):
-            _add("TA0005", pid)
-
-        if (
-            et in {"WinSec:4768", "WinSec:4769", "WinSec:4662"}
-            or src == "zeek_dce_rpc"
-            or (et in {"Sysmon:10", "eCAR:PROCESS:OPEN"} and tgt_low.endswith("lsass.exe"))
-            or any(
-                tok in cmd_low
-                for tok in ("lsass", "ntds", "/etc/shadow", "mimikatz", "sekurlsa", "reg save hklm", "id_rsa", ".aws/credentials")
-            )
-        ):
-            _add("TA0006", pid)
-
-        if any(
-            tok in cmd_low
-            for tok in (
-                "whoami",
-                "nltest",
-                "dsquery",
-                "sharphound",
-                "bloodhound",
-                "adfind",
-                "seatbelt",
-                "winpeas",
-                "linpeas",
-                "net group",
-                "net localgroup",
-                "net user",
-                "net view",
-                "systeminfo",
-                "netstat",
-                "ipconfig",
-                "ifconfig",
-                "hostname",
-                "tasklist",
-                "arp -a",
-                "route print",
-                "quser",
-                "qwinsta",
-                "uname -a",
-                "ps aux",
-                "/etc/passwd",
-                "dir /s",
-                "find /",
-                "find .",
-                "tree ",
-                "get-aduser",
-                "get-adcomputer",
-                "get-adgroup",
-                "ss -",
-                "ip addr",
-            )
-        ):
-            _add("TA0007", pid)
-
-        if (
-            ((et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}) and ip_class(ev.dst_ip) == "int" and ev.dst_port in _LATERAL_PORTS)
-            or (
-                is_multi_host
-                and (et in {"WinSec:4624", "WinSec:5140", "WinSec:5145", "eCAR:USER_SESSION:LOGIN"} or (src == "syslog" and ev.action.lower() == "sshd"))
-                and ip_class(ev.src_ip) == "int"
-            )
-            or src in {"zeek_smb_files", "zeek_smb_mapping"}
-            or (is_multi_host and src == "zeek_dce_rpc")
-            or any(tok in cmd_low for tok in ("invoke-command", "enter-pssession", "psexec", "wmiexec", "winrs", "wmic /node:", "net use \\\\"))
-        ):
-            _add("TA0008", pid)
-
-        if any(
-            tok in cmd_low
-            for tok in ("tar ", "zip ", "7z ", "7za ", "rar ", "makecab", "xcopy ", "compress-archive", "mysqldump", "pg_dump", "ntdsutil", "robocopy", "sqlite3 ")
-        ):
-            _add("TA0009", pid)
-
-        is_big_ext_upload = src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and _safe_int(ev.extra.get("orig_bytes")) >= 2_000_000
-        raw_cmd = ev.command_line or ""
-        is_scp_ext = bool(
-            (m_scp := _SCP_EXT_IP_RE.search(raw_cmd)) is not None and ip_class(m_scp.group(1)) == "ext"
-        )
-        if (
-            is_big_ext_upload
-            or bool(_CURL_UPLOAD_FLAG_RE.search(raw_cmd))
-            or bool(_RCLONE_EXFIL_FLAG_RE.search(raw_cmd))
-            or bool(_PS_POST_EXFIL_RE.search(raw_cmd))
-            or is_scp_ext
-        ):
-            _add("TA0010", pid)
-
-        is_non_browser_ext = (
-            (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and img_base not in _BROWSER_BASES)
-            or (src.startswith("zeek_") and src not in {"zeek_smtp", "zeek_dns"})
-            or et == "WinBits:59"
-        )
-        if (
-            (is_non_browser_ext and ip_class(ev.dst_ip) == "ext" and not is_big_ext_upload)
-            or src == "zeek_x509"
-        ):
-            _add("TA0011", pid)
-
-        if any(
-            tok in cmd_low
-            for tok in ("delete shadows", "delete catalog", "recoveryenabled no", "dd if=/dev/zero", "mkfs.", "ransom", "encrypt ")
-        ):
-            _add("TA0040", pid)
-
-        is_sec_svc_stop = (
-            ("systemctl stop" in cmd_low or "systemctl disable" in cmd_low or "sc stop" in cmd_low or "sc config" in cmd_low)
-            and any(sec_tok in cmd_low for sec_tok in _SECURITY_SVC_TOKENS)
-        )
-        if (
-            et == "WinSec:1102"
-            or is_sec_svc_stop
-            or any(
-                tok in cmd_low
-                for tok in (
-                    "wevtutil cl",
-                    "wevtutil clear-log",
-                    "iptables -f",
-                    "ufw disable",
-                    "auditctl -d",
-                    "setenforce 0",
-                    "set-mppreference",
-                )
-            )
-        ):
-            _add("TA0112", pid)
-
-    return pool
+                if s_ta in VALID_ATTACK_V19_TACTICS and pid not in rule_tactics[s_ta]:
+                    rule_tactics[s_ta].append(pid)
+    return rule_tactics, primary_rule_tactics
 
 
 def select_diverse_evidence(
@@ -424,7 +111,7 @@ def select_diverse_evidence(
                     gain += 3.2
                 if ev.source_type not in used_sources:
                     gain += 2.2
-                if ev.event_type not in _TERM_EVENT_TYPES:
+                if ev.event_type not in TERM_EVENT_TYPES:
                     gain += 1.0
                 if preferred_ids and pid in preferred_ids:
                     gain += 0.6
@@ -456,9 +143,9 @@ def _resolve_alias_token(
         return ""
     pid = alias_to_pid.get(s) or alias_to_pid.get(s.upper())
     if not pid:
-        m = _TA_ALIAS_RE.fullmatch(s)
-        if m:
-            pid = alias_to_pid.get(f"E{int(m.group(1))}")
+        norm = normalize_alias_token(s)
+        if norm:
+            pid = alias_to_pid.get(norm)
     if not pid and s in confirmed_set:
         pid = s
     if pid and pid in confirmed_set:
@@ -576,20 +263,7 @@ def calibrate_llm_tactics(
     if not confirmed_set:
         return {}
 
-    rule_tactics: dict[str, list[str]] = defaultdict(list)
-    primary_rule_tactics_map: dict[str, list[str]] = defaultdict(list)
-    for pid in confirmed_ids:
-        for hit in rule_hits_by_id.get(pid, ()):
-            prim, secs = _hit_primary_and_secondary(hit)
-            if prim and prim in VALID_ATTACK_V19_TACTICS:
-                if pid not in primary_rule_tactics_map[prim]:
-                    primary_rule_tactics_map[prim].append(pid)
-                if pid not in rule_tactics[prim]:
-                    rule_tactics[prim].append(pid)
-            for s_ta in secs:
-                if s_ta in VALID_ATTACK_V19_TACTICS and pid not in rule_tactics[s_ta]:
-                    rule_tactics[s_ta].append(pid)
-
+    rule_tactics, primary_rule_tactics_map = _index_rule_tactics(confirmed_ids, rule_hits_by_id)
     semantic_pool = build_semantic_ta_pool(
         confirmed_ids,
         events_by_id=events_by_id,
@@ -600,11 +274,10 @@ def calibrate_llm_tactics(
         alias_to_pid=alias_to_pid,
         confirmed_set=confirmed_set,
     )
-
     non_term_confirmed = [
         pid
         for pid in confirmed_ids
-        if pid in events_by_id and events_by_id[pid].event_type not in _TERM_EVENT_TYPES
+        if pid in events_by_id and events_by_id[pid].event_type not in TERM_EVENT_TYPES
     ] or confirmed_ids
 
     out: dict[str, list[str]] = {}
@@ -696,20 +369,7 @@ def aggregate_voted_tactics(
             pid_to_cluster=pid_to_cluster,
         )
 
-    rule_tactics: dict[str, list[str]] = defaultdict(list)
-    primary_rule_tactics_map: dict[str, list[str]] = defaultdict(list)
-    for pid in confirmed_ids:
-        for hit in rule_hits_by_id.get(pid, ()):
-            prim, secs = _hit_primary_and_secondary(hit)
-            if prim and prim in VALID_ATTACK_V19_TACTICS:
-                if pid not in primary_rule_tactics_map[prim]:
-                    primary_rule_tactics_map[prim].append(pid)
-                if pid not in rule_tactics[prim]:
-                    rule_tactics[prim].append(pid)
-            for s_ta in secs:
-                if s_ta in VALID_ATTACK_V19_TACTICS and pid not in rule_tactics[s_ta]:
-                    rule_tactics[s_ta].append(pid)
-
+    rule_tactics, primary_rule_tactics_map = _index_rule_tactics(confirmed_ids, rule_hits_by_id)
     semantic_pool = build_semantic_ta_pool(
         confirmed_ids,
         events_by_id=events_by_id,
@@ -718,7 +378,7 @@ def aggregate_voted_tactics(
     non_term_confirmed = [
         pid
         for pid in confirmed_ids
-        if pid in events_by_id and events_by_id[pid].event_type not in _TERM_EVENT_TYPES
+        if pid in events_by_id and events_by_id[pid].event_type not in TERM_EVENT_TYPES
     ] or confirmed_ids
 
     n_samples = len(sample_outputs)
@@ -743,10 +403,7 @@ def aggregate_voted_tactics(
             is_exec_high_prior = ta in HIGH_PRIOR_TACTICS and has_exec_events
             if not is_exec_high_prior and not llm_cands and not has_rule_support:
                 continue
-            if has_primary_rule or is_exec_high_prior:
-                min_vote_conf = min_high_prior_conf
-            else:
-                min_vote_conf = min_general_conf
+            min_vote_conf = min_high_prior_conf if (has_primary_rule or is_exec_high_prior) else min_general_conf
             if conf < min_vote_conf and not has_primary_rule:
                 continue
             ta_votes[ta] += 1
@@ -758,7 +415,7 @@ def aggregate_voted_tactics(
                 borda_scores[ta][pid] += weight
                 pid_mentions[ta][pid] += 1
                 ev_obj = events_by_id.get(pid)
-                if ev_obj is not None and ev_obj.event_type not in _TERM_EVENT_TYPES:
+                if ev_obj is not None and ev_obj.event_type not in TERM_EVENT_TYPES:
                     non_term_pid_mentions[ta][pid] += 1
 
     rule_vote_thresh = 1 if n_samples == 2 else max(2, math.ceil(n_samples * 0.4))
@@ -774,12 +431,10 @@ def aggregate_voted_tactics(
         avg_conf = sum(confs_list) / len(confs_list) if confs_list else 0.0
         max_same_non_term = max(non_term_pid_mentions.get(ta, {}).values(), default=0)
         has_focused_model_consensus = (
-            votes >= general_vote_thresh
-            and avg_conf >= 0.82
-            and max_same_non_term >= 2
+            votes >= general_vote_thresh and avg_conf >= 0.82 and max_same_non_term >= 2
         )
         if has_primary_rule or has_exec_anchor:
-            passed = votes >= rule_vote_thresh
+            passed = votes >= rule_vote_thresh or (n_samples == 3 and votes == 1 and avg_conf >= 0.80)
         elif has_support:
             passed = votes >= general_vote_thresh
         elif has_focused_model_consensus:
@@ -804,10 +459,8 @@ def aggregate_voted_tactics(
                 pid,
             ),
         )
-        primary_cands = list(ranked_llm)
+        primary_cands = list(ranked_llm) or list(primary_rule_tactics_map.get(ta, ()))
         fallback = list(primary_rule_tactics_map.get(ta, ())) + list(sem_cands)
-        if not primary_cands:
-            primary_cands = list(primary_rule_tactics_map.get(ta, ()))
         if not primary_cands:
             if has_exec_anchor:
                 primary_cands = list(sem_cands[: ta_evidence_limit * 2])
@@ -838,6 +491,95 @@ def aggregate_voted_tactics(
     return out
 
 
+def _has_strong_deterministic_ta(
+    ta: str,
+    cands: list[str],
+    events_by_id: dict[str, NormalizedEvent],
+    rule_hits_by_id: dict[str, list[CandidateHit]],
+) -> bool:
+    if ta == "TA0001":
+        return any(
+            (
+                events_by_id[pid].source_type == "syslog"
+                and events_by_id[pid].action.lower() == "sshd"
+                and ip_class(events_by_id[pid].src_ip) == "ext"
+            )
+            or events_by_id[pid].source_type == "zeek_smtp"
+            or events_by_id[pid].event_type in {"WinApp:1040", "WinApp:1042"}
+            or any(h.rule_id.startswith("INIT_") for h in rule_hits_by_id.get(pid, ()))
+            for pid in cands
+            if pid in events_by_id
+        )
+    if ta == "TA0003":
+        return any(
+            events_by_id[pid].event_type in {"WinSec:4698", "WinSys:7045", "WinSec:4697", "WinWMI:5861", "Sysmon:19", "Sysmon:20", "Sysmon:21"}
+            for pid in cands
+            if pid in events_by_id
+        )
+    if ta == "TA0005":
+        return any(
+            events_by_id[pid].event_type in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}
+            or any(h.rule_id.startswith("EVASION_") or h.rule_id == "EXEC_LOLBIN_PROXY" for h in rule_hits_by_id.get(pid, ()))
+            or path_basename(events_by_id[pid].image_path)
+            in {"mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe"}
+            or any(
+                k in (events_by_id[pid].command_line or "").lower()
+                for k in (
+                    "amsi",
+                    "etweventwrite",
+                    "virtualalloc",
+                    "reflectivepe",
+                    "history -c",
+                    "unset histfile",
+                    "shred",
+                    "mshta ",
+                    "rundll32 ",
+                    "regsvr32 ",
+                    "certutil ",
+                )
+            )
+            for pid in cands
+            if pid in events_by_id
+        )
+    if ta == "TA0007":
+        return any(
+            any(k in (events_by_id[pid].command_line or "").lower() for k in ("whoami", "nltest", "systeminfo", "net group", "net user", "dsquery", "dir /s", "find /"))
+            for pid in cands
+            if pid in events_by_id
+        )
+    if ta == "TA0008":
+        return any(
+            events_by_id[pid].event_type in {"WinSec:5145", "WinSec:4648"}
+            or events_by_id[pid].source_type in {"zeek_smb_files", "zeek_smb_mapping"}
+            or any(k in (events_by_id[pid].command_line or "").lower() for k in ("invoke-command", "enter-pssession", "psexec", "wmic /node:"))
+            for pid in cands
+            if pid in events_by_id
+        )
+    if ta == "TA0009":
+        return any(
+            any(k in (events_by_id[pid].command_line or "").lower() for k in ("makecab", "compress-archive", "tar ", "zip ", "7z ", "mysqldump", "pg_dump"))
+            for pid in cands
+            if pid in events_by_id
+        )
+    if ta == "TA0011":
+        return any(
+            events_by_id[pid].source_type in {"zeek_x509", "zeek_http"}
+            or (events_by_id[pid].source_type == "zeek_ssl" and ip_class(events_by_id[pid].dst_ip) == "ext" and not events_by_id[pid].domain)
+            or events_by_id[pid].event_type == "WinBits:59"
+            or any(h.rule_id.startswith("C2_") for h in rule_hits_by_id.get(pid, ()))
+            for pid in cands
+            if pid in events_by_id
+        )
+    if ta == "TA0112":
+        return any(
+            events_by_id[pid].event_type == "WinSec:1102"
+            or any(k in (events_by_id[pid].command_line or "").lower() for k in ("wevtutil cl", "ufw disable", "iptables -f", "auditctl -d"))
+            for pid in cands
+            if pid in events_by_id
+        )
+    return False
+
+
 def build_deterministic_tactics(
     confirmed_ids: list[str],
     *,
@@ -851,7 +593,7 @@ def build_deterministic_tactics(
     by_ta: dict[str, list[tuple[float, str]]] = defaultdict(list)
     for pid in confirmed_ids:
         for hit in rule_hits_by_id.get(pid, ()):
-            prim, _ = _hit_primary_and_secondary(hit)
+            prim, _ = hit_primary_and_secondary(hit)
             if prim and prim in VALID_ATTACK_V19_TACTICS:
                 by_ta[prim].append((hit.score, pid))
 
@@ -883,87 +625,7 @@ def build_deterministic_tactics(
         cands = semantic_pool.get(ta)
         if not cands:
             continue
-        if ta == "TA0002":
-            picked = select_diverse_evidence(
-                cands,
-                events_by_id=events_by_id,
-                preferred_ids=set(cands),
-                pid_to_cluster=pid_to_cluster,
-                limit=ta_evidence_limit,
-            )
-            if picked:
-                out[ta] = picked
-            continue
-        has_strong = False
-        if ta == "TA0001":
-            has_strong = any(
-                (
-                    events_by_id[pid].source_type == "syslog"
-                    and events_by_id[pid].action.lower() == "sshd"
-                    and ip_class(events_by_id[pid].src_ip) == "ext"
-                )
-                or events_by_id[pid].source_type == "zeek_smtp"
-                or events_by_id[pid].event_type in {"WinApp:1040", "WinApp:1042"}
-                or any(h.rule_id.startswith("INIT_") for h in rule_hits_by_id.get(pid, ()))
-                for pid in cands
-                if pid in events_by_id
-            )
-        elif ta == "TA0003":
-            has_strong = any(
-                events_by_id[pid].event_type in {"WinSec:4698", "WinSys:7045", "WinSec:4697", "WinWMI:5861", "Sysmon:19", "Sysmon:20", "Sysmon:21"}
-                for pid in cands
-                if pid in events_by_id
-            )
-        elif ta == "TA0005":
-            has_strong = any(
-                events_by_id[pid].event_type in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}
-                or any(h.rule_id.startswith("EVASION_") or h.rule_id == "EXEC_LOLBIN_PROXY" for h in rule_hits_by_id.get(pid, ()))
-                or (events_by_id[pid].image_path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-                in {"mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe"}
-                or any(
-                    k in (events_by_id[pid].command_line or "").lower()
-                    for k in ("-enc ", " -enc", "/enc ", "frombase64string", "amsi", "-windowstyle hidden", "-w hidden", "mshta ", "rundll32 ", "regsvr32 ", "certutil ")
-                )
-                for pid in cands
-                if pid in events_by_id
-            )
-        elif ta == "TA0007":
-            has_strong = any(
-                any(k in (events_by_id[pid].command_line or "").lower() for k in ("whoami", "nltest", "systeminfo", "net group", "net user", "dsquery", "dir /s", "find /"))
-                for pid in cands
-                if pid in events_by_id
-            )
-        elif ta == "TA0008":
-            has_strong = any(
-                events_by_id[pid].event_type in {"WinSec:5145", "WinSec:4648"}
-                or events_by_id[pid].source_type in {"zeek_smb_files", "zeek_smb_mapping"}
-                or any(k in (events_by_id[pid].command_line or "").lower() for k in ("invoke-command", "enter-pssession", "psexec", "wmic /node:"))
-                for pid in cands
-                if pid in events_by_id
-            )
-        elif ta == "TA0009":
-            has_strong = any(
-                any(k in (events_by_id[pid].command_line or "").lower() for k in ("makecab", "compress-archive", "tar ", "zip ", "7z ", "mysqldump", "pg_dump"))
-                for pid in cands
-                if pid in events_by_id
-            )
-        elif ta == "TA0011":
-            has_strong = any(
-                events_by_id[pid].source_type in {"zeek_x509", "zeek_http"}
-                or (events_by_id[pid].source_type == "zeek_ssl" and ip_class(events_by_id[pid].dst_ip) == "ext" and not events_by_id[pid].domain)
-                or events_by_id[pid].event_type == "WinBits:59"
-                or any(h.rule_id.startswith("C2_") for h in rule_hits_by_id.get(pid, ()))
-                for pid in cands
-                if pid in events_by_id
-            )
-        elif ta == "TA0112":
-            has_strong = any(
-                events_by_id[pid].event_type == "WinSec:1102"
-                or any(k in (events_by_id[pid].command_line or "").lower() for k in ("wevtutil cl", "ufw disable", "iptables -f", "auditctl -d"))
-                for pid in cands
-                if pid in events_by_id
-            )
-        if has_strong:
+        if ta == "TA0002" or _has_strong_deterministic_ta(ta, cands, events_by_id, rule_hits_by_id):
             picked = select_diverse_evidence(
                 cands,
                 events_by_id=events_by_id,

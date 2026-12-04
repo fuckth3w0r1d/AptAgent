@@ -4,11 +4,12 @@ import bisect
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
-from submission_agent.env.templates import ip_class, short_user
 from submission_agent.env.witness_extractor import is_security_sensitive_registry
+from submission_agent.schema import ip_class, norm_path, path_basename, short_user
 
 if TYPE_CHECKING:
-    from submission_agent.env.graph_builder import ScenarioEntityGraph, _DisjointSet
+    from submission_agent.env.graph_builder import ScenarioEntityGraph
+    from submission_agent.env.models import DisjointSet
 
 _PERSIST_BRIDGE_TYPES = frozenset(
     {
@@ -66,16 +67,6 @@ _CONTAINER_NAMES = frozenset(
 )
 
 
-def _basename(path: str) -> str:
-    if not path:
-        return ""
-    return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-
-
-def _norm_path(path: str) -> str:
-    return (path or "").strip().replace("\\", "/").lower()
-
-
 def attach_exec_pid_host_bridges(graph: ScenarioEntityGraph) -> None:
     for pid, ev in graph.events.items():
         if ev.event_type not in _EXEC_PID_BRIDGE_TYPES:
@@ -112,7 +103,7 @@ def apply_persistence_config_bridges(
         is_linux_persist = (
             ev.event_type in {"eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}
             and any(
-                tok in _norm_path(ev.target_path)
+                tok in norm_path(ev.target_path)
                 for tok in ("/etc/cron", "/var/spool/cron", "/etc/systemd/system/", "authorized_keys", "sshd_config", ".bashrc")
             )
         )
@@ -145,7 +136,7 @@ def apply_persistence_config_bridges(
         linked_k: str | None = None
         if ev.pid and ev.host:
             cand = graph._match_proc_by_pid_time(ev.host, ev.pid, ev.timestamp, is_create=False)
-            if cand and cand in seed_proc_keys and _basename(graph.procs[cand].image) not in _CONTAINER_NAMES:
+            if cand and cand in seed_proc_keys and path_basename(graph.procs[cand].image) not in _CONTAINER_NAMES:
                 linked_k = cand
         if linked_k is None:
             for fname, fpath, _, prod_k in file_prods_by_host.get(ev.host, ()):
@@ -155,8 +146,8 @@ def apply_persistence_config_bridges(
         if linked_k is None:
             for pkey in seed_procs_by_host_all.get(ev.host, ()):
                 node = graph.procs[pkey]
-                n_img = _norm_path(node.image)
-                n_base = _basename(n_img)
+                n_img = norm_path(node.image)
+                n_base = path_basename(n_img)
                 if n_img and n_img in haystack and n_base not in _CONTAINER_NAMES:
                     linked_k = pkey
                     break
@@ -182,7 +173,7 @@ def apply_persistence_config_bridges(
                 for i in range(lo, hi):
                     pk = spkeys[i]
                     pnode = graph.procs[pk]
-                    if _basename(pnode.image) in _CONTAINER_NAMES:
+                    if path_basename(pnode.image) in _CONTAINER_NAMES:
                         continue
                     if not (pnode.has_novel_image or pnode.rule_hits):
                         continue
@@ -202,7 +193,7 @@ def apply_persistence_config_bridges(
 def apply_smtp_delivery_bridges(
     graph: ScenarioEntityGraph,
     *,
-    dsu: _DisjointSet,
+    dsu: DisjointSet,
     seed_proc_keys: set[str],
     seed_zeek_uids: set[str],
     claimed_event_ids: set[str],
@@ -216,7 +207,7 @@ def apply_smtp_delivery_bridges(
             if ev is None:
                 continue
             if ev.source_type == "zeek_files" and str(ev.extra.get("source") or "").strip().lower() == "smtp":
-                fname = _basename(ev.target_path)
+                fname = path_basename(ev.target_path)
                 if fname and len(fname) >= 5 and ev.timestamp is not None:
                     smtp_attachments.append((ev.timestamp, fname, zuid, ev.src_ip))
                     has_attachment = True
@@ -280,7 +271,7 @@ def apply_smtp_delivery_bridges(
             matched_env: list[tuple[int, float, str]] = []
             for pkey in seed_proc_keys:
                 node = graph.procs[pkey]
-                if node.create_ts is None or _basename(node.image) in _CONTAINER_NAMES:
+                if node.create_ts is None or path_basename(node.image) in _CONTAINER_NAMES:
                     continue
                 delta = node.create_ts - smtp_ts
                 if not (-5.0 <= delta <= 3600.0):
@@ -310,7 +301,7 @@ def apply_smtp_delivery_bridges(
 def apply_smb_ad_and_slow_session_bridges(
     graph: ScenarioEntityGraph,
     *,
-    dsu: _DisjointSet,
+    dsu: DisjointSet,
     seed_proc_keys: set[str],
     seed_procs_ts_by_host: dict[str, tuple[list[float], list[str]]],
     claimed_event_ids: set[str],
@@ -321,7 +312,7 @@ def apply_smb_ad_and_slow_session_bridges(
     seed_by_user: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
     for pkey in seed_proc_keys:
         node = graph.procs[pkey]
-        if _basename(node.image) in _CONTAINER_NAMES:
+        if path_basename(node.image) in _CONTAINER_NAMES:
             continue
         is_strong_node = node.has_novel_image or any(h.score >= 0.80 for h in node.rule_hits)
         if not is_strong_node:
@@ -351,7 +342,7 @@ def apply_smb_ad_and_slow_session_bridges(
                     for i in range(lo, hi):
                         pk = spkeys[i]
                         pnode = graph.procs[pk]
-                        if _basename(pnode.image) in _CONTAINER_NAMES:
+                        if path_basename(pnode.image) in _CONTAINER_NAMES:
                             continue
                         if not (pnode.has_novel_image or any(h.score >= 0.80 for h in pnode.rule_hits)):
                             continue

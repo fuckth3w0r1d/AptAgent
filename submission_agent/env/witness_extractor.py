@@ -2,23 +2,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from submission_agent.env.templates import ip_class
+from submission_agent.schema import (
+    SKELETON_EVENT_TYPES,
+    TERM_EVENT_TYPES,
+    ip_class,
+    norm_path,
+    path_basename,
+    safe_int,
+)
 
 if TYPE_CHECKING:
     from submission_agent.env.graph_builder import EntityCluster, ProcessNode, ScenarioEntityGraph
 
-_SKELETON_TYPES = frozenset(
-    {
-        "eCAR:PROCESS:CREATE",
-        "eCAR:PROCESS:TERMINATE",
-        "eCAR:USER_SESSION:LOGIN",
-        "Sysmon:1",
-        "Sysmon:5",
-        "WinSec:4688",
-        "WinSec:4689",
-        "WinSec:4624",
-    }
-)
 _CORE_DIRECT_TYPES = frozenset(
     {
         "eCAR:THREAD:REMOTE_CREATE",
@@ -83,7 +78,6 @@ _MUNDANE_ZEEK_FILE_MIMES = frozenset(
     }
 )
 _HELPER_NOISE_IMAGES = frozenset({"conhost.exe"})
-_LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _SYS_LIB_PREFIXES = (
     "c:/windows/system32/",
     "c:/windows/syswow64/",
@@ -140,7 +134,29 @@ _NOISY_CACHE_MARKERS = (
     "/__psscriptpolicytest_",
     "/windows/servicestate/",
     "/usoprivate/",
+    "/powershell/startupprofiledata-",
+    "/recent/customdestinations/",
+    "/clr_v4.0/usagelogs/",
+    "/wmi/rtbackup/",
+    "-sigs/",
+    "mousocoreworker",
 )
+_NOISY_FILE_WRITE_EXTS = (".tmp", ".temp", ".cs", ".cmdline", ".out", ".err", ".pdb", ".etl", ".log")
+_NOISY_CORE_DLL_BASES = frozenset(
+    {
+        "ntdll.dll",
+        "kernel32.dll",
+        "kernelbase.dll",
+        "sechost.dll",
+        "apphelp.dll",
+        "diasymreader.dll",
+        "mpoav.dll",
+    }
+)
+_INFRA_INT_PORTS = frozenset({"53", "88", "123", "135", "137", "138", "389", "636", "3268", "3269"})
+_CORE_LATERAL_PORTS = frozenset({"22", "139", "445", "3389", "5985", "5986"})
+_SENSITIVE_5145_MARKERS = ("admin$", "c$", "ipc$", "sysvol", ".exe", ".dll", ".ps1", ".bat", "psexec", "ntds", "lsass")
+_NON_TERM_SKELETON_TYPES = SKELETON_EVENT_TYPES - TERM_EVENT_TYPES
 _USER_DROP_SUBDIRS = frozenset({"temp", "tmp", "downloads", "public", "desktop"})
 _EXECUTABLE_DROP_EXTS = (
     ".exe",
@@ -159,13 +175,9 @@ _EXECUTABLE_DROP_EXTS = (
 )
 
 
-def _norm_path(path: str) -> str:
-    return (path or "").strip().replace("\\", "/").lower()
-
-
 def _is_same_vendor_bundle_path(image_path: str, target_path: str) -> bool:
-    img = _norm_path(image_path)
-    tgt = _norm_path(target_path)
+    img = norm_path(image_path)
+    tgt = norm_path(target_path)
     if not img or not tgt:
         return False
     vendor = ""
@@ -198,6 +210,18 @@ def is_security_sensitive_registry(target_path: str) -> bool:
     return "\\services\\" in win and win.endswith("\\imagepath")
 
 
+def is_noisy_core_module_load(image_path: str, target_path: str) -> bool:
+    tgt_norm = norm_path(target_path)
+    if not tgt_norm:
+        return False
+    img_norm = norm_path(image_path)
+    if img_norm and tgt_norm == img_norm:
+        return True
+    if tgt_norm.endswith(".ni.dll"):
+        return True
+    return tgt_norm.startswith(_SYS_LIB_PREFIXES) and path_basename(tgt_norm) in _NOISY_CORE_DLL_BASES
+
+
 def _is_mundane_zeek_file(ev: object) -> bool:
     if getattr(ev, "event_type", "") != "zeek:files":
         return False
@@ -225,7 +249,7 @@ def classify_process_events(
             seen.add(pid)
             ambient.append(pid)
 
-    img_norm = _norm_path(node.image)
+    img_norm = norm_path(node.image)
     img_base = img_norm.rsplit("/", 1)[-1] if img_norm else ""
     is_helper_noise = img_base in _HELPER_NOISE_IMAGES and not node.rule_hits
 
@@ -268,6 +292,12 @@ def classify_process_events(
             else:
                 _add_ambient(aid)
             continue
+        if aev.event_type == "Sysmon:22":
+            if graph.is_rare_ext_domain(aev.domain):
+                _add_core(aid)
+            else:
+                _add_ambient(aid)
+            continue
         if aev.event_type in _CORE_DIRECT_TYPES:
             _add_core(aid)
             continue
@@ -275,7 +305,7 @@ def classify_process_events(
             _add_ambient(aid)
             continue
         if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY", "eCAR:FILE:DELETE", "eCAR:FILE:RENAME", "Sysmon:11"}:
-            npath = _norm_path(aev.target_path)
+            npath = norm_path(aev.target_path)
             is_self_or_sys_read = bool(
                 aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}
                 and npath
@@ -292,10 +322,16 @@ def classify_process_events(
                 and _is_same_vendor_bundle_path(node.image, npath)
                 and not npath.endswith(_EXECUTABLE_DROP_EXTS)
             )
+            is_noisy_write_ext = bool(
+                npath
+                and aev.event_type in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}
+                and npath.endswith(_NOISY_FILE_WRITE_EXTS)
+            )
             is_noisy_cache = bool(
                 npath
                 and (
                     is_self_or_sys_read
+                    or is_noisy_write_ext
                     or any(m in npath for m in _NOISY_CACHE_MARKERS)
                     or is_same_vendor_non_exec
                     or (
@@ -351,13 +387,13 @@ def classify_process_events(
         1
         for mev in node.module_events
         if mev.source_type == "sysmon"
-        and (mtgt := _norm_path(mev.target_path))
+        and (mtgt := norm_path(mev.target_path))
         and mtgt.startswith(_SYS_LIB_PREFIXES)
     )
     total_sys_mods = sum(
         1
         for mev in node.module_events
-        if (mtgt := _norm_path(mev.target_path)) and mtgt.startswith(_SYS_LIB_PREFIXES)
+        if (mtgt := norm_path(mev.target_path)) and mtgt.startswith(_SYS_LIB_PREFIXES)
     )
     selective_sysmon7 = 0 < sysmon7_sys_count <= 8 and total_sys_mods <= 12
     startup_sys_mods: list[tuple[int, float, str]] = []
@@ -365,7 +401,10 @@ def classify_process_events(
         if mev.physical_id in graph.rule_hits_by_id:
             _add_core(mev.physical_id)
             continue
-        tgt_norm = _norm_path(mev.target_path)
+        if mev.source_type == "sysmon" and is_noisy_core_module_load(node.image, mev.target_path):
+            _add_ambient(mev.physical_id)
+            continue
+        tgt_norm = norm_path(mev.target_path)
         is_sys_lib = bool(
             tgt_norm
             and (tgt_norm.startswith(_SYS_LIB_PREFIXES) or _is_same_vendor_bundle_path(node.image, tgt_norm))
@@ -404,7 +443,7 @@ def classify_process_events(
         if fev.physical_id not in graph.rule_hits_by_id
         and not graph.is_rare_ext_ip(fev.dst_ip)
         and not graph.is_rare_ext_domain(fev.domain)
-        and fev.dst_port not in _LATERAL_PORTS
+        and fev.dst_port not in _CORE_LATERAL_PORTS
     )
     busy_flows = normal_flow_count > 6
     include_all_flows = (
@@ -413,17 +452,27 @@ def classify_process_events(
         and (node.is_create_seed or any(h.score >= 0.85 for h in node.rule_hits))
     )
     for fev in node.flow_events:
+        has_flow_rule = fev.physical_id in graph.rule_hits_by_id
+        dst_cls = ip_class(fev.dst_ip)
+        dst_port_num = safe_int(fev.dst_port)
+        is_routine_local_or_infra = not has_flow_rule and (
+            dst_cls == "local"
+            or (dst_cls == "int" and (fev.dst_port in _INFRA_INT_PORTS or dst_port_num >= 49152))
+        )
+        if is_routine_local_or_infra:
+            _add_ambient(fev.physical_id)
+            continue
         is_rare_or_lat = (
-            fev.physical_id in graph.rule_hits_by_id
+            has_flow_rule
             or graph.is_rare_ext_ip(fev.dst_ip)
             or bool(graph.is_rare_ext_domain(fev.domain))
-            or (ip_class(fev.dst_ip) == "int" and fev.dst_port in _LATERAL_PORTS)
+            or (dst_cls == "int" and fev.dst_port in _CORE_LATERAL_PORTS)
         )
         is_core_flow = (
             is_rare_or_lat
             or include_all_flows
             or (not busy_flows and fev.physical_id in graph.novelty_scores)
-            or (not is_container and not busy_flows and ip_class(fev.dst_ip) == "ext")
+            or (not is_container and not busy_flows and dst_cls == "ext")
         )
         if is_core_flow:
             _add_core(fev.physical_id)
@@ -448,7 +497,7 @@ def classify_process_events(
                     graph.is_rare_ext_ip(zev.dst_ip)
                     or graph.is_rare_ext_ip(zev.src_ip)
                     or bool(graph.is_rare_ext_domain(zev.domain))
-                    or (ip_class(zev.dst_ip) == "int" and zev.dst_port in _LATERAL_PORTS)
+                    or (ip_class(zev.dst_ip) == "int" and zev.dst_port in _CORE_LATERAL_PORTS)
                 )
             )
             for zpid in zpids
@@ -557,6 +606,14 @@ def cap_physical_ids(
                 break
 
     if len(selected) < max_physical_ids:
+        for pid in ordered_all:
+            ev = graph.events.get(pid)
+            if ev is not None and ev.event_type == "WinSec:5145":
+                text_low = f"{ev.target_path} {ev.summary}".lower()
+                if any(tok in text_low for tok in _SENSITIVE_5145_MARKERS) and not _take(pid):
+                    break
+
+    if len(selected) < max_physical_ids:
         for c, c_ids in zip(clusters, per_cluster_ids, strict=False):
             core_set = set(c.login_ids) | set(c.ancestor_ids)
             for pid in c_ids:
@@ -564,8 +621,17 @@ def cap_physical_ids(
                 if (
                     pid in core_set
                     or pid in graph.novel_image_ids
-                    or (ev is not None and (ev.event_type in _SKELETON_TYPES or ev.event_type in _CORE_DIRECT_TYPES))
+                    or (ev is not None and (ev.event_type in _NON_TERM_SKELETON_TYPES or ev.event_type in _CORE_DIRECT_TYPES))
                 ) and not _take(pid):
+                    break
+            if len(selected) >= max_physical_ids:
+                break
+
+    if len(selected) < max_physical_ids:
+        for c_ids in per_cluster_ids:
+            for pid in c_ids:
+                ev = graph.events.get(pid)
+                if ev is not None and ev.event_type in TERM_EVENT_TYPES and not _take(pid):
                     break
             if len(selected) >= max_physical_ids:
                 break

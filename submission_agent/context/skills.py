@@ -44,6 +44,14 @@ SKILLS_LIBRARY: dict[str, DFIRSkill] = {
             "- Distinguish true C2/exfiltration (bare-IP TLS with NO_SNI or self-signed IP cert, rare single-host external IPs/domains, outbound POST/upload of archived data) from common CA-signed vendor/CDN traffic."
         ),
     ),
+    "linux_zeek_cross_source": DFIRSkill(
+        skill_id="linux_zeek_cross_source",
+        title="Linux Host & Zeek Network Cross-Source Correlation",
+        guidance=(
+            "- This scenario contains both Linux host telemetry and Zeek network logs: whenever a host compromise or attacker IP is identified, proactively check list_clusters(modality=\"zeek_conn\") or search_indicator for external reconnaissance scans, non-standard-port C2, or exfiltration flows involving the victim host IP or attacker external IP within the attack window.\n"
+            "- Keep corroborated Zeek recon/C2 clusters (e.g., RECON_NET_SCAN_BURST, C2_SUSPICIOUS_PORT) alongside endpoint execution clusters so network-phase steps and TA0043/TA0011 are not dropped."
+        ),
+    ),
     "benign_ops_guard": DFIRSkill(
         skill_id="benign_ops_guard",
         title="Enterprise Benign Operations Guardrail",
@@ -66,11 +74,14 @@ def select_skills_for_scenario(
         "win_ad_cred": 0,
         "win_lolbin_ps": 0,
         "linux_persist_ssh": 0,
+        "linux_zeek_cross_source": 0,
         "web_exploit_exfil": 0,
     }
     has_win = sum(source_counts.get(k, 0) for k in ("sysmon", "win_security", "win_xml")) > 0
     has_lnx = sum(source_counts.get(k, 0) for k in ("syslog", "bash_history", "auditd")) > 0
+    has_lnx_or_ecar = has_lnx or source_counts.get("ecar", 0) > 0
     has_web = sum(source_counts.get(k, 0) for k in ("web_access", "web_error", "zeek_http")) > 0
+    has_zeek_conn = source_counts.get("zeek_conn", 0) > 0
     has_net = sum(v for k, v in source_counts.items() if k.startswith("zeek_")) > 0
 
     if has_win:
@@ -78,6 +89,8 @@ def select_skills_for_scenario(
         scores["win_ad_cred"] += 1
     if has_lnx:
         scores["linux_persist_ssh"] += 2
+    if has_lnx_or_ecar and has_zeek_conn:
+        scores["linux_zeek_cross_source"] += 3
     if has_web or has_net:
         scores["web_exploit_exfil"] += 1
     if has_web:

@@ -5,51 +5,14 @@ from typing import Any
 
 from submission_agent.context.assembler import build_investigator_initial_messages
 from submission_agent.context.compactor import compact_messages
-from submission_agent.env.graph_builder import EntityCluster
 from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
+from submission_agent.orchestration.cluster_selection import find_companion_clusters
 from submission_agent.orchestration.ledger import CausalLinkClaim, StepHypothesis
 from submission_agent.orchestration.state import InvestigationProposal, InvestigationState
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.orchestration.investigate")
-
-
-def _find_companion_clusters(
-    state: InvestigationState,
-    selected_clusters: list[EntityCluster],
-) -> list[EntityCluster]:
-    graph = state.graph
-    if graph is None:
-        return []
-    compromised_hosts = {
-        h for c in selected_clusters for h in c.hosts if h and not graph.is_sensor_host(h)
-    }
-    if not compromised_hosts:
-        return []
-    used_cids = {c.cluster_id for c in selected_clusters}
-    companions: list[EntityCluster] = []
-    for cand in graph.clusters[:60]:
-        if cand.cluster_id in used_cids:
-            continue
-        if cand.cadence_tag == "PERIODIC_BG" and cand.max_rule_score < 0.90:
-            continue
-        if len(cand.core_witness_ids or cand.event_ids) > 60:
-            continue
-        if not any(h in compromised_hosts for h in cand.hosts):
-            continue
-        if (
-            cand.max_rule_score >= 0.82
-            or (
-                cand.has_novel_image
-                and (len(cand.process_keys) >= 2 or len(cand.modalities) >= 2 or cand.score >= 3.5)
-            )
-        ):
-            companions.append(cand)
-            used_cids.add(cand.cluster_id)
-            if len(companions) >= 2:
-                break
-    return companions
 
 
 def _record_ledger_claims(state: InvestigationState, data: dict[str, Any]) -> None:
@@ -353,7 +316,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
 
         if not state.is_compact and not did_companion_expand and state.remaining_seconds() >= 45.0:
             uninspected = [c for c in confirmed_clusters if c.cluster_id not in basket.inspected_cluster_ids]
-            companions = _find_companion_clusters(state, confirmed_clusters)
+            companions = find_companion_clusters(graph, confirmed_clusters)
             if uninspected or companions:
                 did_companion_expand = True
                 expand_targets = uninspected[:4] + companions[:2]

@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable
 from typing import Any
 
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
-
-_CLUSTER_ID_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
-_ALIAS_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
+from submission_agent.schema import normalize_alias_token, normalize_cluster_id
 
 
 class EvidenceBasket:
@@ -66,11 +63,8 @@ class EvidenceBasket:
         direct = self.alias_to_pid.get(raw) or self.alias_to_pid.get(raw.upper())
         if direct is not None:
             return direct
-        m = _ALIAS_RE.fullmatch(raw)
-        if m:
-            norm = f"E{int(m.group(1))}"
-            return self.alias_to_pid.get(norm)
-        return None
+        norm = normalize_alias_token(raw)
+        return self.alias_to_pid.get(norm) if norm else None
 
     def resolve_aliases(self, raw_tokens: Any, *, exclude: set[str] | None = None) -> list[str]:
         if not isinstance(raw_tokens, list):
@@ -103,10 +97,8 @@ class EvidenceBasket:
             raw_str = str(tok).strip()
             if not raw_str:
                 continue
-            m = _CLUSTER_ID_RE.search(raw_str)
-            candidates = [raw_str.upper()]
-            if m:
-                candidates.insert(0, f"C{int(m.group(1)):03d}")
+            norm_cid = normalize_cluster_id(raw_str)
+            candidates = [norm_cid, raw_str.upper()] if norm_cid != raw_str.upper() else [raw_str.upper()]
             cluster: EntityCluster | None = None
             matched_excluded = False
             for cid in candidates:

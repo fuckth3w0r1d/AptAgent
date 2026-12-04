@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from submission_agent.context.assembler import build_ta_specialist_messages
 from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
+from submission_agent.orchestration.cluster_selection import run_parallel_slots
 from submission_agent.orchestration.state import InvestigationState
 from submission_agent.orchestration.ta_calibrator import (
     aggregate_voted_tactics,
@@ -37,8 +37,6 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
     rem_b = state.remaining_budget()
     if router is None or not state.can_use_llm:
         t_count = 0
-    elif rem_s > 90.0 and rem_b >= 0.14:
-        t_count = 5
     elif rem_s > 45.0 and rem_b >= 0.05:
         t_count = 3
     elif rem_s >= 22.0 and rem_b >= 0.012:
@@ -71,16 +69,9 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 max_events=120,
                 include_draft=False,
             )
-            if t_count >= 5:
-                batches = [msgs_no_draft, msgs_no_draft, msgs_with_draft, msgs_no_draft, msgs_with_draft]
-            else:
-                batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft]
+            batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft]
 
-        fam_seq = (
-            [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, FAMILY_DEEPSEEK, FAMILY_GLM]
-            if t_count >= 5
-            else [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
-        )
+        fam_seq = [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
         panel = router.pick_diverse_panel(
             "ta_specialist",
             count=t_count,
@@ -99,7 +90,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 messages=batches[idx],
                 model=mdl,
                 effort_override="low",
-                max_tokens_override=6144,
+                max_tokens_override=4096,
                 scenario_budget_remaining_cny=state.remaining_budget(),
                 max_wait_seconds=65.0,
                 deadline=stage_deadline,
@@ -112,20 +103,8 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 return res.data.get("tactics")
             return None
 
-        if len(batches) == 1:
-            out0 = _ta_slot(0)
-            if out0 is not None:
-                sample_outputs.append(out0)
-        else:
-            with ThreadPoolExecutor(max_workers=len(batches)) as pool:
-                futs = [pool.submit(_ta_slot, i) for i in range(len(batches))]
-                for fut in futs:
-                    try:
-                        val = fut.result()
-                        if val is not None:
-                            sample_outputs.append(val)
-                    except Exception:
-                        continue
+        raw_outs = run_parallel_slots(len(batches), _ta_slot, default_on_error=None)
+        sample_outputs.extend(val for val in raw_outs if val is not None)
 
     pid_to_cluster = {
         pid: cids[0]

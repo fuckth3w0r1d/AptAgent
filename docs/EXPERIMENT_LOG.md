@@ -333,3 +333,90 @@ AptAgent v11 完成五层单向无环架构构建（`app/`、`orchestration/`、
 - **泛化与效率结论**：黑盒均分（`64.77`）与开发集均分（`67.96`）仅相差 `3.19` 分，且 2/2 黑盒纯良性场景均为 `100.00`（`O1-Bin = +0.00`），5 个未知攻击场景步骤覆盖率达 **91.3%（21/23）**。按黑盒 7 场景实测消耗外推 B 榜 21 场景：预计总费用约 **13.79 元**（低于 20 元预算上限）、总墙钟时间约 **15.4 分钟**（低于 55 分钟安全时限）。
 - **下阶段（v13）优化方向**：Oracle 反事实消融在 `bench_dev`（`O2-NoFP = 92.07`，增量 `+24.11`）与 `bench_blind`（`O2-NoFP = 92.77`，增量 `+28.00`）上高度一致地指出，当前召回、步骤覆盖与战术归因天花板已突破 92 分，后续核心提分空间聚焦于攻击簇内部的精细化事件级去噪（压缩高并发真实主机中伴随攻击进程产生的常规文件/网络/旁支子进程噪声，同时保持高召回）。
 - **归档路径**：本轮权威基准 v11/v12 全部评测产物与 Oracle 归因 JSON 已统一归档于 `.local-output/v12-archive/`（含 `archive_index.json`），历史合成基准旧产物已清理。
+
+## 10. AptAgent v13（架构精简 + Core Witness 精细去噪 + 分组裁决 + 路由降本）评测记录
+
+### 10.1 架构与工程精简
+
+围绕高可读性、单一职责与严格单向分层原则，对核心代码库完成结构整理与边界收口，并在全部变更后验证与旧版确定性基线的精确行为等价：
+
+1. **严格单向依赖与共享原语收口**：将重复定义的安全整数转换、路径归一化、横向端口、终止事件与别名规范化原语统一收敛至 `submission_agent/schema.py`；将 `build_semantic_ta_pool` 下沉至 `submission_agent/detectors/ta_semantics.py`，为 `context/compactor.py` 定义账本协议接口，彻底消除 `context/` 层对 `orchestration/` 层的反向运行时依赖；将 `DEFAULT_ANALYZER` 统一收敛至 `submission_agent/config.py`，消除各节点对版本号的硬编码。
+2. **超大模块拆解与职责扁平化**：将原先 3,921 行的 `env/graph_builder.py` 拆分为 `env/models.py`（数据模型与实体归一化原语）、`env/cluster_builder.py`（分阶段无嵌套簇构建管线）、`env/cluster_ranking.py`（物化、卡片渲染、去重排序与 75 卡分层抽样）和瘦身后的 `env/graph_builder.py`（1,560 行，专注单遍流式构图与索引）；将 `detectors/universal_rules.py` 918 行的单函数拆分为 8 个按遥测领域划分的扁平评估器；将跨节点共享的确定性选簇、伴随簇检索与并行槽位调度统一提取至 `orchestration/cluster_selection.py`。
+
+### 10.2 AptAgent v13 核心算法与编排升级
+
+1. **Core Witness 精细分层与截断提权**（`env/witness_extractor.py`、`env/graph_builder.py`）：
+   - 对无规则命中的 `Sysmon:7` 自镜像加载、核心系统加载器 DLL（`ntdll.dll`/`kernel32.dll`/`kernelbase.dll`/`sechost.dll`/`apphelp.dll`/`diasymreader.dll`/`mpoav.dll`）与 `.NET` NativeImage（`*.ni.dll`）降归 `ambient_ids`，同时保留原始模块总数统计口径、`mscoreei.dll` 与 `eCAR:MODULE:LOAD` 关键记录，并在 `_attach_sysmon_events` 拦截无 `Sysmon:1` 的噪音匿名 `Sysmon:7` 节点创建。
+   - 对无规则命中的非可执行临时/编译/日志写入（`.tmp`/`.temp`/`.cs`/`.cmdline`/`.out`/`.err`/`.pdb`/`.etl`/`.log` 及 PowerShell 启动配置、CLR UsageLogs、Defender 签名包等缓存路径）、无规则本机/内网基础服务端口（`53/88/123/135/137/138/389/636/3268/3269`）与动态高端口（`>=49152`）连接，以及非稀缺域名 `Sysmon:22` 查询均路由至 `ambient_ids`，保留横向执行端口（`22/139/445/3389/5985/5986`）与外网连接在核心见证中。
+   - 在超限物理准入裁剪 `cap_physical_ids` 中，将敏感共享访问 `WinSec:5145` 与非退出核心骨架事件排在常规进程退出事件之前，防止大簇截断挤掉关键横向证据；同时未超限时完整保留进程终止记录。
+2. **全量覆盖分组批量裁决、会话保护与跨源防遗弃**（`context/assembler.py`、`orchestration/nodes/adjudicate.py`、`context/skills.py`）：
+   - `render_evidence_bundle_with_groups` 为终审节点生成 100% 覆盖重复无规则事件的分组摘要（`G1..Gk`），支持多模型通过 `exclude_group_ids` 整组剔除伴生噪声；同时将 `adjudicator` 明细上限收紧至 120 条并配合简洁推理指引，避免长上下文引发思维链截断。
+   - `adjudicate_node` 对 `NEW_BIN` 且包含 Linux 交互会话（`eCAR:USER_SESSION:LOGIN` / `syslog`）的簇保护其登录与祖先进程生命周期，修复官方 `train/uat4356` 在线漏报；统一将同主机重叠 `NEW_BIN` 二阶段保护应用于主提案与伴生簇，并引入多规则高危确定性阶段保护（`is_corroborated_deterministic_stage`）与 `linux_zeek_cross_source` 跨源技能，防止多规则高危网络传感器簇（如 `RECON_NET_SCAN_BURST` + `C2_SUSPICIOUS_PORT`）被终审误删；当提案簇数超过 6 个时提高低分无锚点簇的投票留存门槛以抑制簇膨胀。
+3. **`TA0005` 三层校准与零强规则良性运维加固**（`detectors/universal_rules.py`、`detectors/ta_semantics.py`、`orchestration/ta_calibrator.py`、`context/prompts.py`）：
+   - 收窄 `EXEC_PS_ENCODED`、`EXEC_PS4104_MALICIOUS_SCRIPT`、`EXEC_PS_CRADLE` 以及语义池与确定性兜底中的 `TA0005` 触发条件：裸 `-EncodedCommand`/`-enc`、`-w hidden`、`-ExecutionPolicy Bypass`、`FromBase64String` 与 `WinPS:4104` 仅标为 `TA0002`，只有在存在独立规避原语（AMSI/ETW 绕过、反射加载、远线程注入、DLL 侧加载、伪装、LOLBin 代理、历史/痕迹清除）时才输出 `TA0005`。
+   - 将 PowerShell 解码预览长度放宽至 200 字符（簇卡 150 字符），并在 `Challenge`（透传建议剔除簇与具体别名至终审）与 `Adjudicator` 明确零强规则运维包装器（WinRM/Ansible `$exec_wrapper_str`/`chcp.com 65001`、`Add-Type` `csc.exe`/`cvtres.exe`、`MicrosoftEdgeUpdate`、无恶意载荷的本地配置脚本）的良性判别边界。
+4. **配置驱动路由降本与零超时治理**（`configs/default.json`、`llm/router.py`、`orchestration/nodes/{triage,challenge,ta_attribute}.py`）：
+   - 修复 `triage` 覆写配置导致 DeepSeek 强制走 `low` 思考空回与 `glm-5.3-flash` 50% 超时的缺陷：初筛改为配置驱动 3 票（主力 `deepseek-v4.1-flash` 走 `none` 极速路径，赛场优先混编 `hy4-flash`，回退时保留角色配置）；`challenge` 仅在高风险误报/分歧/盲区升级触发时调用 `glm-5.3` 强模型；`ta_attribute` 改为 3 路均衡跨家族投票（`deepseek-v4.1-flash` + `glm-5.3` + `hy4`，`max_tokens=4096`），同时针对 3 路投票校准主规则/执行高先验战术的留存门槛。
+
+### 10.3 单元测试与全量离线/在线留一法总览（`leave_one_out`）
+
+- **静态检查与单元测试**：`make lint` 零告警；`make test` 共 **39/39** 项通过（在原有 33 项基础上新增 `tests/test_v13_features.py` 6 项专项单测，覆盖 Core Witness 去噪与 `mscoreei.dll` 保留、敏感 `WinSec:5145` 截断提权、`TA0005` 校准、分组排除与 Linux 会话/传感器阶段保护、跨源技能与 WinRM 解码可见性）。
+- **严格黑盒冻结流程**：全部开发与调优仅在 `train/` 与 `data/bench_dev/` 上完成；`submission_agent/` 与 `configs/` 完全冻结并升级标识为 `aptagent_v13` 后，在锁定黑盒集 `data/bench_blind/` 上仅执行唯一一次离线与在线 LOO 终验。
+
+| 评测基准集 (`leave_one_out`) | 场景数 | v12 离线 | **v13 离线** | v12 在线 | **v13 在线** | v13 在线良性满分 | v13 在线 `O2-NoFP` | v13 在线耗时 (s) | v13 在线费用 (元) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| 官方 A 榜 `train/` | 3 | 95.00 | **95.00** (+0.00) | 92.15 | **95.00** (+2.85) | —（75/0/0） | — | 162.8 | 1.2750 |
+| 权威开发集 `data/bench_dev/` | 14 | 73.88 | **76.94** (+3.06) | 67.96 | **82.29** (+14.33) | **4/4 (100.00)** | **96.67** | 433.4 | 6.9112 |
+| 锁定黑盒集 `data/bench_blind/` | 7 | 63.01 | **64.00** (+0.99) | 64.77 | **65.37** (+0.60) | **2/2 (100.00)** | **90.17** | 212.9 | 3.1999 |
+| **21 场景合并（`dev` + `blind`）** | **21** | **70.26** | **72.63 (+2.37)** | **66.90** | **76.65 (+9.75)** | **6/6 (100.00)** | **94.50** | **646.3** | **10.1111** |
+
+- **稳定性与效率指标（全部 24 场景在线合计）**：
+  - 预算跳过（`Skipping LLM call`）：**0 次**（v12 为 11 次）；
+  - 请求超时（`timed out`）：**0 次**（v12 为 11 次）；
+  - API 失败（`LLM call failed`）：**0 次**；
+  - 21 场景（`bench_dev` + `bench_blind`）在线总费用由 v12 的 `14.72 元` 降至 **`10.11 元`（降幅 31.3%）**，总墙钟耗时由 `1036.4s`（17.3 分钟）降至 **`646.3s`（10.8 分钟，提速 37.6%）**。
+
+### 10.4 权威开发集 `data/bench_dev/`（14 场景）冻结版在线明细
+
+| 开发场景 | v13 离线 | **v13 在线** | 在线 F1_TA (h/s/g) | 在线 F1_ID (TP/FP/FN) | 在线步骤 | 在线 `O2-NoFP` | 在线费用 (元) |
+| --- | ---: | ---: | --- | --- | --- | ---: | ---: |
+| `dev-01-apt29-eval-day1` | 50.79 | **64.30** | 0.933 (7/7/8) | 0.486 (67/118/24) | **9/9** | 94.96 | 1.1043 |
+| `dev-02-oilrig-ecar-exfil` | 69.29 | **68.80** | **1.000 (6/6/6)** | 0.554 (51/82/0) | **7/7** | 100.00 | 0.6629 |
+| `dev-03-msf-comsvcs-lsass` | 69.17 | **70.35** | 0.833 (5/5/7) | 0.648 (23/25/0) | **5/5** | 95.00 | 0.5078 |
+| `dev-04-empire-dcsync-wmi` | 74.25 | **74.25** | **1.000 (6/6/6)** | 0.624 (34/39/2) | **6/6** | 99.43 | 0.6880 |
+| `dev-05-impair-vs-stealth` | 89.41 | **86.31** | 0.857 (3/4/3) | 0.866 (87/27/0) | **5/5** | 95.71 | 0.6625 |
+| `dev-06-proxylogon-webshell` | 61.27 | **60.97** | 0.800 (4/5/5) | 0.556 (15/23/1) | 3/4 | 86.21 | 0.5576 |
+| `dev-07-cyberclear-linux-web-privesc` | 73.87 | **97.28** | 0.923 (6/7/6) | **0.980 (24/0/1)** | **5/5** | 97.28 | 0.3762 |
+| `dev-08-cyberclear-linux-ssh-ransom` | 56.94 | **95.00** | 0.833 (5/6/6) | **1.000 (20/0/0)** | **5/5** | 95.00 | 0.3854 |
+| `dev-09-covenant-winrm-wmi-persist` | 57.61 | **64.36** | 0.889 (4/5/4) | 0.538 (14/24/0) | **3/3** | 96.67 | 0.8976 |
+| `dev-10-dapt-recon-rubeus-psexec` | 74.54 | **70.43** | 0.769 (5/7/6) | 0.676 (23/22/0) | **5/5** | 93.08 | 0.6617 |
+| `dev-11-benign-win-apt-ops` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.0837 |
+| `dev-12-benign-vagrant-edge-fp-trap` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1332 |
+| `dev-13-benign-it-admin-change` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1230 |
+| `dev-14-benign-exchange-enterprise` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.0673 |
+| **MEAN（14 场景）** | **76.94** | **82.29** | — | **358 / 360 / 28** | **53/54 (98.1%)** | **96.67** | **6.9112** |
+
+### 10.5 锁定黑盒集 `data/bench_blind/`（7 场景）唯一一次终验明细与 Oracle 归因
+
+| 黑盒场景 | v13 离线 | **v13 在线** | 在线 F1_TA (h/s/g) | 在线 F1_ID (TP/FP/FN) | 在线步骤 | 在线 `O2-NoFP` | 在线费用 (元) |
+| --- | ---: | ---: | --- | --- | --- | ---: | ---: |
+| `blind-01-msf-dumpert-direct-syscall` | 64.50 | **56.45** | 0.889 (4/4/5) | 0.426 (10/27/0) | **4/4** | 96.67 | 0.5326 |
+| `blind-02-purplesharp-ad-winrm` | 45.24 | **44.74** | **1.000 (4/4/4)** | 0.211 (16/116/4) | 4/5 | 92.22 | 0.8093 |
+| `blind-03-cobaltstrike-dcom-namedpipe` | 32.01 | **41.14** | 0.727 (4/5/6) | 0.273 (37/193/4) | **4/4** | 90.79 | 1.0049 |
+| `blind-04-linux-exfil-impact-combo` | 53.70 | **65.92** | 0.667 (4/4/8) | 0.421 (4/0/11) | 3/5 (P=1.00) | 65.92 | 0.2933 |
+| `blind-05-stealth-evasion-lolbin-chain` | 52.54 | **49.33** | 0.750 (3/4/4) | 0.389 (7/21/1) | 4/5 | 85.61 | 0.4130 |
+| `blind-06-benign-pandalab-workstation` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.0737 |
+| `blind-07-benign-dev-soc-mixed` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.0731 |
+| **MEAN（7 场景）** | **64.00** | **65.37** | — | **74 / 357 / 20** | **19/23 (82.6%)** | **90.17** | **3.1999** |
+
+- **Oracle 反事实归因与泛化洞察**：
+  - 全 24 场景二分类 `O1-Bin = +0.00`（全部 6 个纯良性场景 100.00、全部 18 个攻击场景无漏判）；
+  - `bench_dev` 攻击步骤召回率达 **98.1%（53/54）**，`O3-Step = +0.27`，`O4-TARk = +0.33`，说明主链召回与战术排序几乎无损耗；
+  - `bench_blind` 攻击集内 `O2-NoFP` 增量仍达 `+24.81`（主要集中于 `blind-02` 与 `blind-03` 调查阶段纳入 9–11 个簇后残留的同簇/伴生簇事件 FP），而 `blind-04`（Linux 组合攻击）表现为 `O3-Step = +15.51`（0 FP 但漏 2 步），为后续版本聚焦“多簇精准收敛”与“Linux 多阶段完整召回”提供了清晰的量化方向。
+
+### 10.6 Docker 官方契约打包与断网只读冒烟验收
+
+- **提交镜像导出**：`IMAGE_NAME=apt-agent TAG=v13 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 成功构建并导出 `.local-output/submissions/apt-agent_v13.tar`（**45 MB**）。
+- **元数据与纯净度核查**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`；容器 `/opt/contest` 仅含 `configs/` 与 `submission_agent/`，不含 `.env` 或任何临时文件。
+- **断网只读冒烟测试**：以 `--network none` + `-v ./train:/data:ro` + `AGENT_PROFILE=rule_only` 运行 `apt-agent:v13`，退出码 `0`、`verified=True`、总耗时 `111.77s`；`ANSWER_PATH` 仅产出 `2024-05-30-apt28/`、`apt29-adfs/`、`uat4356/` 与 0 字节 `done.txt`，经官方评分器 `scoring/score_predictions_v2.py` 校验精确得分 **95.00**（`100.00 / 100.00 / 85.00`）。
+- **产物路径**：v13 全部正式评测输出与 Oracle 归因 JSON 已统一归档于 `.local-output/v13-archive/`（含 `archive_index.json`），提交镜像包保存于 `.local-output/submissions/apt-agent_v13.tar`。

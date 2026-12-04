@@ -33,6 +33,69 @@ def ip_class(ip: str) -> str:
     return "ext"
 
 
+LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
+TERM_EVENT_TYPES = frozenset({"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"})
+SKELETON_EVENT_TYPES = frozenset(
+    {
+        "eCAR:PROCESS:CREATE",
+        "eCAR:PROCESS:TERMINATE",
+        "eCAR:USER_SESSION:LOGIN",
+        "Sysmon:1",
+        "Sysmon:5",
+        "WinSec:4688",
+        "WinSec:4689",
+        "WinSec:4624",
+    }
+)
+_CLUSTER_TOKEN_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
+_ALIAS_TOKEN_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
+
+
+def safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    text = str(value).strip()
+    if not text or text == "-":
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return int(float(text))
+        except ValueError:
+            return default
+
+
+def norm_path(path: str) -> str:
+    return (path or "").strip().replace("\\", "/").lower()
+
+
+def path_basename(path: str) -> str:
+    if not path:
+        return ""
+    return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def normalize_cluster_id(raw: Any) -> str:
+    s = str(raw or "").strip().upper()
+    if not s:
+        return ""
+    m = _CLUSTER_TOKEN_RE.search(s)
+    return f"C{int(m.group(1)):03d}" if m else s
+
+
+def normalize_alias_token(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = _ALIAS_TOKEN_RE.fullmatch(s)
+    return f"E{int(m.group(1))}" if m else s.upper()
+
+
 def short_user(user: str) -> str:
     low = (user or "").strip().lower()
     if "\\" in low:
@@ -160,7 +223,7 @@ class NormalizedEvent:
                 cmd_cap = max(120, max_len - 220)
                 cmd_text = self.command_line if len(self.command_line) <= cmd_cap else self.command_line[: cmd_cap - 3] + "..."
                 fields.append(f"cmd={cmd_text}")
-                fields.append(f"decoded={decoded_ps[:120]}")
+                fields.append(f"decoded={decoded_ps[:200]}")
             else:
                 cmd_cap = max(180, max_len - 150) if has_net_or_url else max(220, max_len - 90)
                 cmd_text = self.command_line if len(self.command_line) <= cmd_cap else self.command_line[: cmd_cap - 3] + "..."

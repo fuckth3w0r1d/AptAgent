@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import bisect
-import re
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from typing import Any
@@ -13,16 +12,18 @@ from submission_agent.env.templates import (
     build_image_key,
     build_template_key,
     hash_template,
-    ip_class,
 )
 from submission_agent.env.witness_extractor import classify_process_events
-from submission_agent.schema import decode_ps_encoded_command
+from submission_agent.schema import (
+    LATERAL_PORTS,
+    decode_ps_encoded_command,
+    ip_class,
+    normalize_alias_token,
+    normalize_cluster_id,
+)
 from submission_agent.tools.basket import EvidenceBasket
 from submission_agent.tools.protocol import ToolBatchResult, ToolRegistry, ToolSpec
 
-_LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
-_CLUSTER_NUM_RE = re.compile(r"C0*(\d+)", re.IGNORECASE)
-_ALIAS_NUM_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
 _SYS_FILE_PREFIXES = (
     "c:/windows/system32/",
     "c:/windows/syswow64/",
@@ -105,22 +106,6 @@ def _parse_ts(value: float | int | str | None) -> float | None:
         return dt.timestamp()
     except ValueError:
         return None
-
-
-def _normalize_cluster_id(raw: Any) -> str:
-    s = str(raw or "").strip().upper()
-    if not s:
-        return ""
-    m = _CLUSTER_NUM_RE.search(s)
-    if m:
-        return f"C{int(m.group(1)):03d}"
-    return s
-
-
-def _normalize_alias_arg(raw: Any) -> str:
-    s = str(raw or "").strip()
-    m = _ALIAS_NUM_RE.fullmatch(s)
-    return f"E{int(m.group(1))}" if m else s.upper()
 
 
 def _format_match_facets(graph: ScenarioEntityGraph, pids: list[str]) -> str:
@@ -234,7 +219,7 @@ class ForensicToolbox:
                     include_ambient=bool(a.get("include_ambient", False)),
                 ),
                 key_normalizer=lambda a: {
-                    "cluster_id": _normalize_cluster_id(a.get("cluster_id") or a.get("id") or ""),
+                    "cluster_id": normalize_cluster_id(a.get("cluster_id") or a.get("id") or ""),
                     "offset": int(a.get("offset", 0) or 0),
                     "limit": int(a.get("limit", 40) or 40),
                     "include_ambient": bool(a.get("include_ambient", False)),
@@ -329,7 +314,7 @@ class ForensicToolbox:
                     limit=int(a.get("limit", 30) or 30),
                 ),
                 key_normalizer=lambda a: {
-                    "alias": _normalize_alias_arg(a.get("alias") or a.get("event_alias") or ""),
+                    "alias": normalize_alias_token(a.get("alias") or a.get("event_alias") or ""),
                     "limit": int(a.get("limit", 30) or 30),
                 },
             )
@@ -365,7 +350,7 @@ class ForensicToolbox:
                     max_chars=int(a.get("max_chars", 2400) or 2400),
                 ),
                 key_normalizer=lambda a: {
-                    "alias": _normalize_alias_arg(a.get("alias") or a.get("event_alias") or ""),
+                    "alias": normalize_alias_token(a.get("alias") or a.get("event_alias") or ""),
                     "max_chars": int(a.get("max_chars", 2400) or 2400),
                 },
             )
@@ -373,7 +358,7 @@ class ForensicToolbox:
 
     def _is_lateral_event(self, ev: Any) -> bool:
         et = ev.event_type
-        if et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ev.dst_port in _LATERAL_PORTS and ip_class(ev.dst_ip) == "int":
+        if et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ev.dst_port in LATERAL_PORTS and ip_class(ev.dst_ip) == "int":
             return True
         if et in {"WinSec:4624", "WinSec:4625", "WinSec:4648", "WinSec:5140", "WinSec:5145", "eCAR:USER_SESSION:LOGIN"} and ip_class(ev.src_ip) in {"int", "ext"}:
             return True
@@ -381,7 +366,7 @@ class ForensicToolbox:
             return True
         if (
             ev.source_type in {"zeek_conn", "zeek_smb_files", "zeek_smb_mapping", "zeek_dce_rpc", "zeek_ssh", "zeek_rdp"}
-            and (ev.dst_port in _LATERAL_PORTS or ev.source_type != "zeek_conn")
+            and (ev.dst_port in LATERAL_PORTS or ev.source_type != "zeek_conn")
         ):
             return True
         return any(
@@ -414,7 +399,7 @@ class ForensicToolbox:
         limit: int = 40,
         include_ambient: bool = False,
     ) -> tuple[str, int, int]:
-        cid = _normalize_cluster_id(cluster_id)
+        cid = normalize_cluster_id(cluster_id)
         cluster = self.graph.get_cluster(cid)
         if cluster is None:
             return f"inspect_cluster({cluster_id!r}): cluster not found (total clusters={len(self.graph.clusters)}).", 0, 0

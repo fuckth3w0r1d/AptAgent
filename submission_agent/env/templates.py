@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from submission_agent.schema import NormalizedEvent, ip_class, short_user
+from submission_agent.schema import LATERAL_PORTS, NormalizedEvent, ip_class, safe_int, short_user
 
 _GUID_RE = re.compile(r"\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -128,7 +128,6 @@ _COMMON_PORTS = frozenset(
         "8443",
     }
 )
-_LATERAL_CONN_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 
 
 def _replace_ipv4(match: re.Match[str]) -> str:
@@ -300,25 +299,6 @@ def _norm_ua(ua: str) -> str:
     return normalize_text(low, max_len=60)
 
 
-def _safe_int(value: object, default: int = 0) -> int:
-    if isinstance(value, bool) or value is None:
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    text = str(value).strip()
-    if not text or text == "-":
-        return default
-    try:
-        return int(text)
-    except ValueError:
-        try:
-            return int(float(text))
-        except ValueError:
-            return default
-
-
 _INFRA_ENTITY_DOMAIN_SUFFIXES = (
     ".amazonaws.com",
     ".cloudfront.net",
@@ -465,12 +445,12 @@ def build_template_key(
         if stream == "conn":
             dcls = ip_class(event.dst_ip)
             scls = ip_class(event.src_ip)
-            orig_b = _safe_int(event.extra.get("orig_bytes"))
+            orig_b = safe_int(event.extra.get("orig_bytes"))
             dp = event.dst_port
             if dcls == "ext":
                 size_b = "big" if orig_b >= 500_000 else "std"
                 return f"zeek:conn|{scls}|{dcls}:{_port_bucket(dp)}|{size_b}"
-            if dcls == "int" and dp in _LATERAL_CONN_PORTS:
+            if dcls == "int" and dp in LATERAL_PORTS:
                 return f"zeek:conn|{scls}|int:{dp}|lat"
             return None
         if stream == "dns":

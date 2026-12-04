@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+
+from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
+
+
+def select_deterministic_clusters(graph: ScenarioEntityGraph) -> list[EntityCluster]:
+    chosen: list[EntityCluster] = []
+    deferred_novel: list[EntityCluster] = []
+    for c in graph.clusters[:16]:
+        core_len = len(c.core_witness_ids or c.event_ids)
+        if core_len > 250 and not c.has_novel_image:
+            continue
+        if c.cadence_tag == "PERIODIC_BG" and c.max_rule_score < 0.90:
+            continue
+        if c.repeat_count >= 2 and c.max_rule_score < 0.88 and not c.has_novel_image:
+            continue
+        if c.repeat_count >= 4 and c.max_rule_score < 0.92:
+            continue
+        distinct_rules = len({h.rule_id for h in c.rule_hits})
+        has_second_signal = (
+            c.has_novel_image
+            or distinct_rules >= 2
+            or len(c.modalities) >= 2
+            or len(c.hosts) >= 2
+        )
+        if (
+            c.max_rule_score >= 0.90
+            or (c.max_rule_score >= 0.85 and has_second_signal)
+            or (c.has_novel_image and c.max_rule_score >= 0.78)
+        ):
+            chosen.append(c)
+        elif (
+            c.has_novel_image
+            and len(c.process_keys) >= 2
+            and c.score >= 4.0
+            and core_len <= 60
+        ):
+            deferred_novel.append(c)
+    if chosen and deferred_novel:
+        compromised_hosts = {h for c in chosen for h in c.hosts}
+        for c in deferred_novel:
+            if any(h in compromised_hosts for h in c.hosts):
+                chosen.append(c)
+    return chosen[:6]
+
+
+def find_companion_clusters(
+    graph: ScenarioEntityGraph | None,
+    selected_clusters: list[EntityCluster],
+) -> list[EntityCluster]:
+    if graph is None:
+        return []
+    compromised_hosts = {
+        h for c in selected_clusters for h in c.hosts if h and not graph.is_sensor_host(h)
+    }
+    if not compromised_hosts:
+        return []
+    used_cids = {c.cluster_id for c in selected_clusters}
+    companions: list[EntityCluster] = []
+    for cand in graph.clusters[:60]:
+        if cand.cluster_id in used_cids:
+            continue
+        if cand.cadence_tag == "PERIODIC_BG" and cand.max_rule_score < 0.90:
+            continue
+        if len(cand.core_witness_ids or cand.event_ids) > 60:
+            continue
+        if not any(h in compromised_hosts for h in cand.hosts):
+            continue
+        if (
+            cand.max_rule_score >= 0.82
+            or (
+                cand.has_novel_image
+                and (len(cand.process_keys) >= 2 or len(cand.modalities) >= 2 or cand.score >= 3.5)
+            )
+        ):
+            companions.append(cand)
+            used_cids.add(cand.cluster_id)
+            if len(companions) >= 2:
+                break
+    return companions
+
+
+def is_overlapping_same_host_newbin_stage(
+    graph: ScenarioEntityGraph,
+    cand: EntityCluster,
+    anchors: list[EntityCluster],
+) -> bool:
+    if (
+        not cand.has_novel_image
+        or cand.cadence_tag == "PERIODIC_BG"
+        or len(cand.process_keys) < 2
+        or cand.score < 4.0
+        or len(cand.core_witness_ids or cand.event_ids) > 60
+    ):
+        return False
+    cand_hosts = {h for h in cand.hosts if h and not graph.is_sensor_host(h)}
+    if not cand_hosts:
+        return False
+    for anc in anchors:
+        if anc.max_rule_score < 0.85:
+            continue
+        anc_hosts = {h for h in anc.hosts if h and not graph.is_sensor_host(h)}
+        if not (cand_hosts & anc_hosts):
+            continue
+        if (
+            cand.start_ts is None
+            or cand.end_ts is None
+            or anc.start_ts is None
+            or anc.end_ts is None
+            or (cand.start_ts <= anc.end_ts + 3600.0 and cand.end_ts >= anc.start_ts - 3600.0)
+        ):
+            return True
+    return False
+
+
+def is_corroborated_deterministic_stage(
+    graph: ScenarioEntityGraph,
+    cand: EntityCluster,
+    anchors: list[EntityCluster],
+) -> bool:
+    if (
+        cand.cadence_tag == "PERIODIC_BG"
+        or cand.max_rule_score < 0.85
+        or len({h.rule_id for h in cand.rule_hits}) < 2
+        or len(cand.core_witness_ids or cand.event_ids) > 60
+    ):
+        return False
+    is_sensor_only = bool(cand.hosts) and all(graph.is_sensor_host(h) for h in cand.hosts)
+    cand_hosts = {h for h in cand.hosts if h and not graph.is_sensor_host(h)}
+    for anc in anchors:
+        if anc.max_rule_score < 0.85:
+            continue
+        anc_hosts = {h for h in anc.hosts if h and not graph.is_sensor_host(h)}
+        if not is_sensor_only and not (cand_hosts & anc_hosts):
+            continue
+        if (
+            cand.start_ts is None
+            or cand.end_ts is None
+            or anc.start_ts is None
+            or anc.end_ts is None
+            or (cand.start_ts <= anc.end_ts + 7200.0 and cand.end_ts >= anc.start_ts - 7200.0)
+        ):
+            return True
+    return False
+
+
+def run_parallel_slots[T](
+    count: int,
+    worker: Callable[[int], T],
+    *,
+    default_on_error: T,
+) -> list[T]:
+    if count <= 0:
+        return []
+    if count == 1:
+        try:
+            return [worker(0)]
+        except Exception:
+            return [default_on_error]
+    results: list[T] = []
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        futs = [pool.submit(worker, i) for i in range(count)]
+        for fut in futs:
+            try:
+                results.append(fut.result())
+            except Exception:
+                results.append(default_on_error)
+    return results
