@@ -7,8 +7,8 @@ from typing import Any
 
 from submission_agent.context.assembler import build_adjudicator_bundle
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
-from submission_agent.env.witness_extractor import cap_physical_ids
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
+from submission_agent.env.models import cluster_core_ids
+from submission_agent.env.witness_extractor import cap_physical_ids, is_security_sensitive_registry
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import (
     find_companion_clusters,
@@ -17,10 +17,30 @@ from submission_agent.orchestration.cluster_selection import (
     run_parallel_slots,
 )
 from submission_agent.orchestration.state import InvestigationProposal, InvestigationState
-from submission_agent.schema import ScenarioPrediction
+from submission_agent.schema import ScenarioPrediction, ip_class
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.orchestration.adjudicate")
+
+
+_SPRAWL_CORE_STEP_TYPES = frozenset(
+    {"WinSec:4625", "Sysmon:13", "WinSec:4697", "WinSec:4698", "WinSec:4769"}
+)
+_FILE_DROP_TYPES = frozenset({"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE"})
+
+
+def _cluster_has_core_step_signal(graph: ScenarioEntityGraph, cluster: EntityCluster) -> bool:
+    for pid in cluster_core_ids(cluster):
+        ev = graph.events.get(pid)
+        if ev is None:
+            continue
+        if ev.event_type in _SPRAWL_CORE_STEP_TYPES:
+            return True
+        if ev.event_type.startswith("zeek:") and pid in graph.rule_hits_by_id:
+            return True
+        if ev.source_type == "syslog" and ip_class(ev.src_ip) == "ext":
+            return True
+    return False
 
 
 def _collect_protected_lifecycle_ids(
@@ -29,6 +49,8 @@ def _collect_protected_lifecycle_ids(
 ) -> set[str]:
     protected: set[str] = set()
     for c in clusters:
+        c_core = cluster_core_ids(c)
+        c_core_set = set(c_core)
         for pkey in c.process_keys:
             node = graph.procs.get(pkey)
             if node is None:
@@ -38,6 +60,16 @@ def _collect_protected_lifecycle_ids(
                 continue
             protected.update(node.create_ids)
             protected.update(node.term_ids)
+            if node.has_novel_image:
+                drops = [
+                    aid
+                    for aid in node.action_ids
+                    if aid in c_core_set
+                    and (aev := graph.events.get(aid)) is not None
+                    and aev.event_type in _FILE_DROP_TYPES
+                ]
+                if 0 < len(drops) <= 3:
+                    protected.update(drops)
         if c.has_novel_image and 0 < len(c.login_ids) + len(c.ancestor_ids) <= 8:
             has_linux_session = any(
                 (ev := graph.events.get(lid)) is not None
@@ -47,6 +79,29 @@ def _collect_protected_lifecycle_ids(
             if has_linux_session:
                 protected.update(c.login_ids)
                 protected.update(c.ancestor_ids)
+        reg13_pids: list[str] = []
+        auth4625_pids: list[str] = []
+        strong_rule_pids: list[str] = []
+        for pid in c_core:
+            ev = graph.events.get(pid)
+            if ev is None:
+                continue
+            hits = graph.rule_hits_by_id.get(pid, ())
+            if hits and max(h.score for h in hits) >= 0.85:
+                strong_rule_pids.append(pid)
+            if ev.event_type == "Sysmon:13" and (hits or is_security_sensitive_registry(ev.target_path)):
+                reg13_pids.append(pid)
+            elif ev.event_type == "WinSec:4625":
+                auth4625_pids.append(pid)
+            elif ev.event_type.startswith("zeek:") and hits:
+                protected.add(pid)
+        if 0 < len(reg13_pids) <= 3:
+            protected.update(reg13_pids)
+        if auth4625_pids:
+            protected.add(auth4625_pids[0])
+            protected.add(auth4625_pids[-1])
+        if 0 < len(strong_rule_pids) <= 8:
+            protected.update(strong_rule_pids)
     return protected
 
 
@@ -68,7 +123,7 @@ def _run_adjudicator_vote(
     comp_set = set(companion_cids or ())
     det_anchor_set = set(det_anchor_cids or ())
     primary_only_clusters = [c for c in proposal.confirmed_clusters if c.cluster_id not in comp_set]
-    total_core_events = sum(len(c.core_witness_ids or c.event_ids) for c in proposal.confirmed_clusters) + len(
+    total_core_events = sum(len(cluster_core_ids(c)) for c in proposal.confirmed_clusters) + len(
         proposal.extra_pids
     )
     is_trivial_high_conf = (
@@ -104,12 +159,19 @@ def _run_adjudicator_vote(
         attack_summary=proposal.attack_summary,
         pid_to_clusters=toolbox.pid_to_clusters,
         challenge_summary=state.challenge.summary if state.challenge.ran else "",
+        max_events=state.max_events,
+    )
+    use_strong_panel = state.tier == 1 and rem_b >= 0.35 and rem_s >= 80.0
+    slot_prefs = (
+        [("deepseek-v4.1-flash",), ("glm-5.3", "glm-5.3-flash"), ("deepseek-v4.1-flash", "glm-5.3-flash")]
+        if use_strong_panel
+        else [("deepseek-v4.1-flash",), ("glm-5.3-flash", "glm-5.3"), ("deepseek-v4.1-flash", "glm-5.3-flash")]
     )
     panel = router.pick_diverse_panel(
         "adjudicator",
         count=v_count,
-        strong_tier=state.tier == 1 and rem_b >= 0.35 and rem_s >= 80.0,
-        family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
+        strong_tier=use_strong_panel,
+        slot_preferences=slot_prefs,
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
@@ -125,7 +187,7 @@ def _run_adjudicator_vote(
             messages=msgs,
             model=mdl,
             effort_override="low",
-            max_tokens_override=4096,
+            max_tokens_override=6144,
             scenario_budget_remaining_cny=state.remaining_budget(),
             max_wait_seconds=75.0,
             deadline=stage_deadline,
@@ -198,22 +260,28 @@ def _run_adjudicator_vote(
 
     linked_all_cids = {str(lk[k]) for lk in graph.cross_cluster_links for k in ("src", "dst")}
     comp_keep_thresh = max(2, math.ceil(v_valid * 2 / 3)) if v_valid >= 2 else 1
-    sprawl_mode = len(proposal.confirmed_clusters) > 6 and attack_votes >= 2
-    strict_sprawl_thresh = max(2, math.ceil(attack_votes * 2 / 3))
+    sprawl_mode = len(proposal.confirmed_clusters) >= 6 and attack_votes >= 2
+    strict_sprawl_thresh = attack_votes if attack_votes >= 2 else 1
     kept_clusters: list[EntityCluster] = []
     for c in proposal.confirmed_clusters:
         if c.cluster_id in comp_set:
             continue
         votes = cluster_keep_votes[c.cluster_id]
-        if sprawl_mode and c.max_rule_score < 0.80 and not c.has_novel_image:
+        sprawl_exempt = (
+            c.max_rule_score >= 0.75
+            or c.has_novel_image
+            or _cluster_has_core_step_signal(graph, c)
+        )
+        if sprawl_mode and not sprawl_exempt:
             keep_ok = votes >= strict_sprawl_thresh
         elif attack_votes <= 1:
             keep_ok = votes >= 1
         elif attack_votes == 2:
             has_anchor = (
-                c.max_rule_score >= 0.80
+                c.max_rule_score >= 0.75
                 or c.has_novel_image
                 or c.cluster_id in linked_all_cids
+                or _cluster_has_core_step_signal(graph, c)
             )
             keep_ok = votes >= 2 or (votes == 1 and has_anchor)
         else:
@@ -266,7 +334,7 @@ def _run_adjudicator_vote(
                 voted_excl_pids.add(pid)
 
     kept_cids = {c.cluster_id for c in kept_clusters}
-    kept_cluster_pids = {pid for c in kept_clusters for pid in (c.core_witness_ids or c.event_ids)}
+    kept_cluster_pids = {pid for c in kept_clusters for pid in cluster_core_ids(c)}
     pruned_only_pids = {
         pid
         for c in proposal.confirmed_clusters
@@ -388,14 +456,21 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
                     extra_audit_clusters.append(c)
                     comp_cids.add(c.cluster_id)
         for dc in state.deterministic_clusters:
-            if dc.cluster_id in existing_cids or dc.cadence_tag == "PERIODIC_BG":
+            if dc.cadence_tag == "PERIODIC_BG":
                 continue
             distinct_rules = len({h.rule_id for h in dc.rule_hits})
-            if dc.max_rule_score >= 0.86 or distinct_rules >= 2:
-                existing_cids.add(dc.cluster_id)
-                extra_audit_clusters.append(dc)
-                comp_cids.add(dc.cluster_id)
+            is_sensor_recon = (
+                dc.max_rule_score >= 0.83
+                and bool(dc.hosts)
+                and all(graph.is_sensor_host(h) for h in dc.hosts)
+                and any(h.rule_id == "RECON_NET_SCAN_BURST" for h in dc.rule_hits)
+            )
+            if dc.max_rule_score >= 0.85 or distinct_rules >= 2 or is_sensor_recon:
                 det_anchor_cids.add(dc.cluster_id)
+                if dc.cluster_id not in existing_cids:
+                    existing_cids.add(dc.cluster_id)
+                    extra_audit_clusters.append(dc)
+                    comp_cids.add(dc.cluster_id)
         if extra_audit_clusters:
             basket.register_visible_clusters([c.cluster_id for c in extra_audit_clusters], is_initial=False)
             comp_pids = {pid for c in extra_audit_clusters for pid in c.event_ids}
@@ -454,7 +529,7 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
     seen_all: set[str] = set()
     explicit_include = set(expanded_extra)
     for c in final_clusters:
-        src_ids = c.core_witness_ids or c.event_ids
+        src_ids = cluster_core_ids(c)
         for pid in src_ids:
             if pid not in effective_excluded and pid not in seen_all:
                 seen_all.add(pid)
@@ -476,7 +551,7 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
         kept_set = set(kept_ids)
         effective_excluded = effective_excluded | {pid for pid in all_confirmed_ids if pid not in kept_set}
         final_clusters = [
-            c for c in final_clusters if any(pid in kept_set for pid in (c.core_witness_ids or c.event_ids))
+            c for c in final_clusters if any(pid in kept_set for pid in cluster_core_ids(c))
         ]
         expanded_extra = [pid for pid in expanded_extra if pid in kept_set]
         all_confirmed_ids = kept_ids

@@ -50,10 +50,8 @@ def calibrate_max_tokens(effort: str, requested: int) -> int:
     req = max(512, int(requested))
     if eff in {"high", "max"}:
         return max(req, 8192)
-    if eff == "medium":
+    if eff in {"medium", "low"}:
         return max(req, 6144)
-    if eff == "low":
-        return max(req, 4096)
     return max(req, 1536)
 
 
@@ -80,9 +78,33 @@ class ModelRouter:
     ) -> None:
         self.client = client
         self.config = config
-        self.available_models = [str(m).strip() for m in available_models if str(m).strip()]
+        raw_models = [str(m).strip() for m in available_models if str(m).strip()]
+        raw_excl = config.llm.get("excluded_models")
+        self._excluded_models: set[str] = (
+            {str(m).strip().lower() for m in raw_excl if str(m).strip()}
+            if isinstance(raw_excl, list)
+            else {"hy4", "hy4-flash"}
+        )
+        raw_allowed = config.llm.get("allowed_families")
+        self._allowed_families: set[str] = (
+            {str(f).strip().lower() for f in raw_allowed if str(f).strip()}
+            if isinstance(raw_allowed, list)
+            else {FAMILY_DEEPSEEK, FAMILY_GLM}
+        )
+        filtered = [m for m in raw_models if self._is_model_permitted(m)]
+        self.available_models = filtered if filtered else raw_models
         self._lock = threading.Lock()
         self._empty_counts: dict[tuple[str, str], int] = {}
+
+    def _is_model_permitted(self, model_name: str) -> bool:
+        low = model_name.strip().lower()
+        base = low.rsplit("/", 1)[-1]
+        if low in self._excluded_models or base in self._excluded_models:
+            return False
+        fam = model_family(model_name)
+        if fam == FAMILY_HY4 and FAMILY_HY4 not in self._allowed_families:
+            return False
+        return not (self._allowed_families and fam not in self._allowed_families)
 
     def _active_models(self, *, exclude: set[str] | None = None) -> list[str]:
         excl = {m.strip().lower() for m in (exclude or set())}
@@ -119,14 +141,27 @@ class ModelRouter:
         count: int,
         strong_tier: bool = False,
         family_sequence: Sequence[str] | None = None,
+        slot_preferences: Sequence[Sequence[str]] | None = None,
     ) -> list[str]:
         n = max(1, int(count))
         pool = self._active_models()
         if not pool:
             return []
         role_cfg = self.config.resolve_llm_role(role)
+        if slot_preferences:
+            slot_chosen: list[str] = []
+            for idx in range(n):
+                prefs = list(slot_preferences[idx % len(slot_preferences)])
+                for extra in role_cfg.models:
+                    if extra not in prefs:
+                        prefs.append(extra)
+                picked = select_available_model(pool, prefs)
+                if picked:
+                    slot_chosen.append(picked)
+            return slot_chosen[:n]
+
         fam_map = _FAMILY_PREFERRED_STRONG if strong_tier else _FAMILY_PREFERRED_FLASH
-        seq = list(family_sequence) if family_sequence else [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
+        seq = list(family_sequence) if family_sequence else [FAMILY_DEEPSEEK, FAMILY_GLM]
 
         fam_models: dict[str, str] = {}
         for fam in (FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4):
@@ -150,9 +185,13 @@ class ModelRouter:
 
         if len(chosen) < n:
             fallback_cycle: list[str] = []
-            for fam in (FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4):
+            for fam in (FAMILY_DEEPSEEK, FAMILY_GLM):
                 if fam in fam_models and fam_models[fam] not in fallback_cycle:
                     fallback_cycle.append(fam_models[fam])
+            for m in role_cfg.models:
+                picked = select_available_model(pool, [m])
+                if picked and picked not in fallback_cycle:
+                    fallback_cycle.append(picked)
             primary = select_available_model(pool, role_cfg.models)
             if primary and primary not in fallback_cycle:
                 fallback_cycle.insert(0, primary)
@@ -278,7 +317,10 @@ class ModelRouter:
             if rem_budget is not None and rem_budget <= 0.02:
                 break
             spec = get_model_spec(current_model)
-            is_empty_trunc = resp is not None and not resp.content.strip()
+            err_low = (outcome.error or "").lower()
+            is_empty_trunc = (resp is not None and not resp.content.strip()) or (
+                "empty-content" in err_low or "empty reasoning" in err_low
+            )
             if is_empty_trunc and eff != "none" and spec.supports_none_off:
                 current_effort_override = "none"
                 continue

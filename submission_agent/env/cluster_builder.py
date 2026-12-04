@@ -37,6 +37,17 @@ from submission_agent.schema import LATERAL_PORTS, ip_class, norm_path, path_bas
 if TYPE_CHECKING:
     from submission_agent.env.graph_builder import ScenarioEntityGraph
 
+_LATERAL_OS_DAEMONS = CONTAINER_BASENAMES | frozenset(
+    {
+        "searchindexer.exe",
+        "searchfilterhost.exe",
+        "searchprotocolhost.exe",
+        "dllhost.exe",
+        "lsass.exe",
+        "system",
+    }
+)
+
 
 def _match_unambiguous_writer(
     entries: list[tuple[float | None, str, str]],
@@ -569,6 +580,7 @@ def _bridge_lateral_movement(
             matched_logon_ids: set[str] = set()
             matched_login_users: set[str] = set()
             matched_logins: list[str] = []
+            matched_logins_by_sip: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
             for sip in attempt_src_ips:
                 l_idx = logins_ts_by_host_src.get((target_host, sip))
                 if l_idx is None:
@@ -580,6 +592,7 @@ def _bridge_lateral_movement(
                     lpid = lpids[i]
                     lev = graph.events[lpid]
                     matched_logins.append(lpid)
+                    matched_logins_by_sip[sip].append((abs(lts[i] - ft), lpid, lev.logon_id))
                     if lev.logon_id and lev.logon_id not in SYSTEM_LOGON_IDS:
                         matched_logon_ids.add(lev.logon_id)
                     lsu = short_user(lev.user)
@@ -609,7 +622,18 @@ def _bridge_lateral_movement(
                         and tnode.logon_id not in matched_logon_ids
                     ):
                         continue
-                    t_high = tnode.has_novel_image or any(h.score >= 0.85 for h in tnode.rule_hits)
+                    t_img_base = path_basename(tnode.image)
+                    t_pimg_base = path_basename(tnode.parent_image)
+                    t_strong_rule = any(h.score >= 0.85 for h in tnode.rule_hits)
+                    t_high = tnode.has_novel_image or t_strong_rule
+                    if t_img_base in _LATERAL_OS_DAEMONS and not t_strong_rule and not tnode.has_novel_image:
+                        continue
+                    if tnode.logon_id in SYSTEM_LOGON_IDS and not (
+                        t_pimg_base in REMOTE_EXEC_PARENTS
+                        or t_img_base in REMOTE_EXEC_PARENTS
+                        or t_high
+                    ):
+                        continue
                     win = 90.0 if t_high else 60.0
                     in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
                     t_su = short_user(tnode.user)
@@ -625,12 +649,31 @@ def _bridge_lateral_movement(
                         and t_high
                         and tnode.create_ts is not None
                         and -2.0 <= (tnode.create_ts - ft) <= 45.0
-                        and path_basename(tnode.parent_image) in {"wsmprovhost.exe", "wmiprvse.exe", "sshd", "services.exe"}
+                        and t_pimg_base in {"wsmprovhost.exe", "wmiprvse.exe", "sshd", "services.exe"}
                     ):
                         seen_tkeys.add(tkey)
                         target_procs.append(tkey)
             if matched_logins and (target_procs or has_lateral_rule):
-                for lpid in matched_logins:
+                target_proc_logon_ids = {
+                    graph.procs[tk].logon_id
+                    for tk in target_procs
+                    if graph.procs[tk].logon_id and graph.procs[tk].logon_id not in SYSTEM_LOGON_IDS
+                }
+                selected_logins: list[str] = []
+                seen_sel: set[str] = set()
+                for sip_logins in matched_logins_by_sip.values():
+                    sip_logins.sort(key=lambda item: (item[0], item[1]))
+                    direct_logins = [
+                        lpid for _, lpid, lid in sip_logins if lid and lid in target_proc_logon_ids
+                    ]
+                    chosen_logins = (
+                        direct_logins[:4] if direct_logins else [lpid for _, lpid, _ in sip_logins[:2]]
+                    )
+                    for lpid in chosen_logins:
+                        if lpid not in seen_sel:
+                            seen_sel.add(lpid)
+                            selected_logins.append(lpid)
+                for lpid in selected_logins:
                     if lpid not in lateral_login_ids_by_proc[pkey]:
                         lateral_login_ids_by_proc[pkey].append(lpid)
                     claimed_event_ids.add(lpid)
@@ -703,12 +746,14 @@ def _bridge_unclaimed_zeek(
 
     unclaimed_zeek_uids = [u for u in sorted(seed_zeek_uids) if u not in claimed_zeek_uids]
     high_zeek_by_int_ip: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    high_zeek_by_pair: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
     for zuid in unclaimed_zeek_uids:
         znode = f"Z:{zuid}"
         dsu.find(znode)
         matched_proc_dists: dict[str, float] = {}
         z_is_high = False
         z_int_ips: set[str] = set()
+        z_pairs: set[tuple[str, str]] = set()
         z_min_ts: float | None = None
         for zpid in graph._expand_zeek_uid(zuid):
             claimed_event_ids.add(zpid)
@@ -716,8 +761,11 @@ def _bridge_unclaimed_zeek(
             zts = zev.timestamp
             if zts is not None and (z_min_ts is None or zts < z_min_ts):
                 z_min_ts = zts
-            if any(h.score >= 0.80 for h in graph.rule_hits_by_id.get(zpid, ())):
+            z_hits = graph.rule_hits_by_id.get(zpid, ())
+            if any(h.score >= 0.80 for h in z_hits):
                 z_is_high = True
+                if zev.src_ip and zev.dst_ip:
+                    z_pairs.add((zev.src_ip, zev.dst_ip))
             for cand_ip in (zev.src_ip, zev.dst_ip):
                 if cand_ip and ip_class(cand_ip) == "int":
                     z_int_ips.add(cand_ip)
@@ -738,19 +786,24 @@ def _bridge_unclaimed_zeek(
                         matched_proc_dists[pkey] = dist
         for pkey, _ in sorted(matched_proc_dists.items(), key=lambda item: (item[1], item[0]))[:2]:
             dsu.union(znode, f"P:{pkey}")
-        if z_is_high and z_int_ips:
+        if z_is_high:
+            ts_key = z_min_ts if z_min_ts is not None else 0.0
             for iip in z_int_ips:
-                high_zeek_by_int_ip[iip].append((z_min_ts if z_min_ts is not None else 0.0, znode))
+                high_zeek_by_int_ip[iip].append((ts_key, znode))
+            if not z_int_ips:
+                for pair in z_pairs:
+                    high_zeek_by_pair[pair].append((ts_key, znode))
 
-    for items in high_zeek_by_int_ip.values():
-        if len(items) < 2:
-            continue
-        items.sort(key=lambda x: (x[0], x[1]))
-        prev_ts, prev_node = items[0]
-        for cur_ts, cur_node in items[1:]:
-            if abs(cur_ts - prev_ts) <= 1800.0:
-                dsu.union(prev_node, cur_node)
-            prev_ts, prev_node = cur_ts, cur_node
+    for group_map in (high_zeek_by_int_ip, high_zeek_by_pair):
+        for items in group_map.values():
+            if len(items) < 2:
+                continue
+            items.sort(key=lambda x: (x[0], x[1]))
+            prev_ts, prev_node = items[0]
+            for cur_ts, cur_node in items[1:]:
+                if abs(cur_ts - prev_ts) <= 1800.0:
+                    dsu.union(prev_node, cur_node)
+                prev_ts, prev_node = cur_ts, cur_node
 
     return proc_owned_ids
 

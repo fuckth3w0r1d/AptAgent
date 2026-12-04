@@ -420,3 +420,84 @@ AptAgent v11 完成五层单向无环架构构建（`app/`、`orchestration/`、
 - **元数据与纯净度核查**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`；容器 `/opt/contest` 仅含 `configs/` 与 `submission_agent/`，不含 `.env` 或任何临时文件。
 - **断网只读冒烟测试**：以 `--network none` + `-v ./train:/data:ro` + `AGENT_PROFILE=rule_only` 运行 `apt-agent:v13`，退出码 `0`、`verified=True`、总耗时 `111.77s`；`ANSWER_PATH` 仅产出 `2024-05-30-apt28/`、`apt29-adfs/`、`uat4356/` 与 0 字节 `done.txt`，经官方评分器 `scoring/score_predictions_v2.py` 校验精确得分 **95.00**（`100.00 / 100.00 / 85.00`）。
 - **产物路径**：v13 全部正式评测输出与 Oracle 归因 JSON 已统一归档于 `.local-output/v13-archive/`（含 `archive_index.json`），提交镜像包保存于 `.local-output/submissions/apt-agent_v13.tar`。
+
+## 11. AptAgent v14（全线禁用 `hy4` 与 DS+GLM 统一路由 + 解析构图纠错 + 核心见证与战术校准）评测记录
+
+### 11.1 版本核心改动与工程特性
+
+围绕消除本地与赛场模型路由漂移、修复高影响确定性构图与解析缺陷、恢复被过度降级的关键攻防见证以及提升未知攻击链的多阶段召回与战术稳定性，AptAgent v14 完成了七项系统性升级：
+
+1. **全线禁用 `hy4`/`hy4-flash` 与 DS+GLM 双家族统一路由**（`configs/default.json`、`llm/router.py`、`llm/client.py`、`orchestration/nodes/{triage,blindspot_audit,investigate,challenge,adjudicate,ta_attribute}.py`）：
+   - 在配置与路由器层显式限定 `allowed_families=["deepseek", "glm"]` 与 `excluded_models=["hy4", "hy4-flash"]`，彻底消除线上平台五模型与本地三模型之间的路由分裂；全部 `low` 推理档位 `max_tokens` 下限统一提升至 `6144`，并加入 SSE 空正文长思考上限保护与即时 `effort=none` 降档回退。
+   - 依据实测吞吐与零超时稳定性，将大上下文决策节点（`triage` 3 票、`challenge` 单票、`adjudicate` 3 票）及 5 票 `ta_attribute` 在档位 1 下统一编排为 `deepseek-v4.1-flash(low)` 与 `glm-5.3(low)` 跨家族协同组合，`glm-5.3-flash` 仅作为低预算档位后备；同时将 `triage` 攻击判定收口为严格多数决（`attack_votes > benign_votes`）。
+2. **三项确定性解析、构图与空核心簇缺陷修复**（`parsers/windows_xml.py`、`env/graph_builder.py`、`env/cluster_builder.py`、`env/models.py`、`env/cluster_ranking.py`）：
+   - `windows_xml.py` 禁止将 `<Execution ProcessID>` 回填至 Sysmon/Security 主体 `pid`，仅保留在 `extra["exec_pid"]`；`graph_builder.py` 优先按 Sysmon `ProcessGuid` 精确挂载并禁止跨 GUID 或不同可执行文件名之间的进程误合并。
+   - `cluster_builder.py` 横向移动桥排除操作系统常驻后台服务进程（`svchost.exe`/`lsass.exe`/`services.exe` 等），对 `SYSTEM` 会话强制要求远程执行父进程或高置信规则锚点，并限制每对主机的 `WinSec:4624` 附加数量，同时合并同外网 IP 对的高置信 Zeek 簇。
+   - 引入统一原语 `cluster_core_ids(cluster)` 并在排序、选簇、提示词装配、终审与物理裁剪全链路复用，确保 `core_witness_ids` 为空而 `ambient_ids` 非空的纯噪声簇不再回退暴露全量 `event_ids`。
+3. **核心见证保护与通用 OS 噪声精细治理**（`env/witness_extractor.py`）：
+   - 恢复 RPC `135` 至横向核心端口，保护非容器核心进程对正常低频连接、新镜像启动初期关键 `Sysmon:7`、非常规外网 `Sysmon:22` 与可执行/载荷文件写入的核心可见性；同时将无规则本地/反向解析 `Sysmon:22`、非新镜像的本地回环与 IPv6 链路本地流、`.NET` 编译器临时文件、PowerShell 模块分析缓存以及常规系统进程发出的 `Sysmon:8` 远线程稳定过滤至 `ambient_ids`。
+4. **检测规则扩充与受控分组终审**（`detectors/universal_rules.py`、`detectors/sequence_detectors.py`、`context/assembler.py`、`context/prompts.py`、`orchestration/nodes/{challenge,adjudicate}.py`、`orchestration/cluster_selection.py`）：
+   - 修复 `PERSIST_REGISTRY_RUN` 漏判高风险 LOLBin 载荷问题并排除同目录厂商自更新项（`0.88`）；新增 Linux 提权远程载荷拉取规则 `EXEC_LINUX_SUDO_REMOTE_FETCH`（`0.85`）；在 `ZeekReconBurstDetector` 中增加低端口/DNS 爆发分支（`0.83`）与无 IP 高置信终端锚点对齐，并在 `select_deterministic_clusters` 补充已失陷主机的同宿强规则与网络侦察阶段。
+   - `assembler.py` 将终审明细上限提至 160 条，将 `EVENT GROUPS` 严格限定为无规则重复模块/文件/DNS 事件并按父目录细分且展示首尾样本，防止批量排除伤及攻击步骤；`prompts.py` 消除基于 `max_rule < 0.85` 的良性先验偏置，明确孤立无终端失陷佐证的网络上传归属常规流量。
+   - `adjudicate.py` 扩展受保护关键生命周期集合（含新镜像少量落盘、敏感 `Sysmon:13`、爆破 `4625` 首尾、命中规则的 Zeek 与强规则事件），修正 3 票制下 `sprawl_mode` 对零规则非新镜像旁观簇的一致同意门槛，并将全部确定性高危阶段与锚定网络侦察簇纳入终审防遗弃锚点集；`challenge.py` 仅向终审透传零规则非新镜像簇的弃用建议。
+5. **非运维 `TA0005` 语义恢复、强主规则战术兜底与稀疏链补查**（`detectors/ta_semantics.py`、`orchestration/ta_calibrator.py`、`orchestration/nodes/investigate.py`）：
+   - 在 `ta_semantics.py` 与 `prompts.py` 中对非 WinRM/Ansible 包装壳的混淆/隐藏执行 PowerShell 恢复 `TA0005` 语义支持；在 `ta_calibrator.py` 增加高置信单战术主规则防漏回填（`score >= 0.86`）并平滑 5 票与 2 票统计边界；在 `investigate.py` 为核心事件稀疏或信源单一的攻击提案增加至多一轮跨源/时序补查。
+
+### 11.2 单元测试与全量评测总览
+
+- **静态检查与单元测试**：`ruff check submission_agent scripts tests` 零告警；`python -m unittest discover -s tests -v` 共 **45/45** 项全部通过（新增 `tests/test_v14_features.py` 6 项专项测试，覆盖零 `hy4` 路由与 6144 token 下限、`exec_pid` 隔离与跨 GUID 防合并、横向桥系统守护进程排除、空核心簇防回流、`PERSIST_REGISTRY_RUN` / `EXEC_LINUX_SUDO_REMOTE_FETCH` / DNS 侦察爆发规则，以及 `EVENT GROUPS` 保护与 `TA0005` 主规则兜底）。
+- **零 `hy4` 与超时稳定性审计**：全部正式在线评测（`train`、`bench_dev`、`bench_blind` 留一法与 `bench_blind` 生产默认配置）中 `hy4` 与 `hy4-flash` 调用次数严格为 **0 次**；14 场景 `bench_dev_online` 全部 188 次模型调用实现 **0 次超时**。
+
+| 评测基准集 | 评测配置 | 场景数 | v13 离线 | **v14 离线** | v13 在线 | **v14 在线** | v14 在线良性满分 | v14 在线 `O2-NoFP` | v14 在线耗时 (s) | v14 在线费用 (元) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 官方 A 榜 `train/` | `leave_one_out` | 3 | 95.00 | **95.00** (+0.00) | 95.00 | **95.00** (+0.00) | —（75/0/0） | — | 158.9 | 1.7557 |
+| 权威开发集 `data/bench_dev/` | `leave_one_out` | 14 | 76.94 | **77.73** (+0.79) | 82.29 | **80.28** (-2.01) | **4/4 (100.00)** | **96.52** | 494.5 | 9.8165 |
+| 锁定黑盒集 `data/bench_blind/` | `leave_one_out` | 7 | 64.00 | **72.79** (+8.79) | 65.37 | **73.08** (+7.71) | **2/2 (100.00)** | **95.41** | 317.7 | 4.9614 |
+| **21 场景合并（`dev` + `blind`）** | `leave_one_out` | **21** | **72.63** | **76.08 (+3.45)** | **76.65** | **77.88 (+1.23)** | **6/6 (100.00)** | **96.15** | **812.2** | **14.7780** |
+| 生产一致验收 `data/bench_blind/` | `default`（含 A 榜先验） | 7 | — | — | — | **71.88** | **2/2 (100.00)** | **95.35** | 294.7 | 5.0958 |
+
+### 11.3 权威开发集 `data/bench_dev/`（14 场景 LOO）冻结版在线明细
+
+| 开发场景 | v14 离线 | **v14 在线** | 在线 F1_TA (h/s/g) | 在线 F1_ID (TP/FP/FN) | 在线步骤 | 在线 `O2-NoFP` | 在线费用 (元) |
+| --- | ---: | ---: | --- | --- | --- | ---: | ---: |
+| `dev-01-apt29-eval-day1` | 51.13 | **52.98** | 0.857 (6/6/8) | 0.376 (66/194/25) | 8/9 | 89.59 | 1.2472 |
+| `dev-02-oilrig-ecar-exfil` | 69.29 | **70.11** | **1.000 (6/6/6)** | 0.573 (51/76/0) | **7/7** | 100.00 | 1.1518 |
+| `dev-03-msf-comsvcs-lsass` | 67.88 | **66.01** | 0.769 (5/6/7) | 0.613 (23/29/0) | **5/5** | 93.08 | 0.8194 |
+| `dev-04-empire-dcsync-wmi` | 76.87 | **71.52** | 0.923 (6/7/6) | 0.626 (36/43/0) | **6/6** | 97.69 | 0.9806 |
+| `dev-05-impair-vs-stealth` | 89.71 | **89.71** | **1.000 (3/3/3)** | 0.853 (87/30/0) | **5/5** | 100.00 | 1.0119 |
+| `dev-06-proxylogon-webshell` | 61.27 | **61.21** | 0.909 (5/6/5) | 0.485 (16/34/0) | **4/4** | 97.27 | 0.8633 |
+| `dev-07-cyberclear-linux-web-privesc` | 73.87 | **97.69** | 0.923 (6/7/6) | **1.000 (25/0/0)** | **5/5** | 97.69 | 0.7038 |
+| `dev-08-cyberclear-linux-ssh-ransom` | 56.94 | **94.49** | 0.833 (5/6/6) | **0.974 (19/0/1)** | **5/5** | 94.49 | 0.6933 |
+| `dev-09-covenant-winrm-wmi-persist` | 62.59 | **49.25** | 0.667 (3/5/4) | 0.418 (14/39/0) | **3/3** | 90.00 | 0.8461 |
+| `dev-10-dapt-recon-rubeus-psexec` | 78.67 | **70.97** | 0.714 (5/8/6) | 0.708 (23/19/0) | **5/5** | 91.43 | 0.7811 |
+| `dev-11-benign-win-apt-ops` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1920 |
+| `dev-12-benign-vagrant-edge-fp-trap` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1852 |
+| `dev-13-benign-it-admin-change` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1799 |
+| `dev-14-benign-exchange-enterprise` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1609 |
+| **MEAN（14 场景）** | **77.73** | **80.28** | — | **360 / 464 / 26** | **53/54 (98.1%)** | **96.52** | **9.8165** |
+
+### 11.4 锁定黑盒集 `data/bench_blind/`（7 场景 LOO）冻结版在线明细与 Oracle 归因
+
+| 黑盒场景 | v14 离线 | **v14 在线** | 在线 F1_TA (h/s/g) | 在线 F1_ID (TP/FP/FN) | 在线步骤 | 在线 `O2-NoFP` | 在线费用 (元) |
+| --- | ---: | ---: | --- | --- | --- | ---: | ---: |
+| `blind-01-msf-dumpert-direct-syscall` | 64.50 | **54.15** | 0.667 (3/4/5) | 0.488 (10/21/0) | **4/4** | 90.00 | 0.8209 |
+| `blind-02-purplesharp-ad-winrm` | 45.89 | **50.18** | **1.000 (4/4/4)** | 0.288 (16/75/4) | 4/5 | 92.22 | 1.1924 |
+| `blind-03-cobaltstrike-dcom-namedpipe` | 49.35 | **50.27** | 0.667 (4/6/6) | 0.425 (37/96/4) | **4/4** | 88.97 | 1.2167 |
+| `blind-04-linux-exfil-impact-combo` | 87.75 | **100.00** | **1.000 (8/8/8)** | **1.000 (15/0/0)** | **5/5** | 100.00 | 0.6690 |
+| `blind-05-stealth-evasion-lolbin-chain` | 62.00 | **56.94** | 0.889 (4/5/4) | 0.432 (8/21/0) | **5/5** | 96.67 | 0.6670 |
+| `blind-06-benign-pandalab-workstation` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.1924 |
+| `blind-07-benign-dev-soc-mixed` | 100.00 | **100.00** | 1.000 (0/0/0) | 1.000 (0/0/0) | 0/0 | 100.00 | 0.2032 |
+| **MEAN（7 场景）** | **72.79** | **73.08** | — | **86 / 213 / 8** | **22/23 (95.7%)** | **95.41** | **4.9614** |
+
+- **关键结论与红线核验**：
+  - **盲测泛化大幅跃升**：`bench_blind` 离线均分由 `64.00` 升至 **`72.79`（`+8.79`）**，在线均分由 `65.37` 升至 **`73.08`（`+7.71`）**，盲测误报总数由 `357` 压缩至 **`213`（降幅 40.3%）**，漏报总数由 `20` 压缩至 **`8`（降幅 60.0%）**，步骤召回率由 `19/23 (82.6%)` 跃升至 **`22/23 (95.7%)`**，`O2-NoFP` 达 **`95.41`（`+5.24`）**，其中 `blind-04` 达到 **`100.00`（8/8/8 战术、15/0/0、5/5 步骤）**。
+  - **零误报与 A 榜防回退红线**：全部 6 个纯良性场景（`dev-11..14`、`blind-06..07`）离线与在线均为 **`100.00`（0 FP）**，`train` 离线与在线均保持 **`95.00`（75/0/0、23/23 步骤）**；生产默认配置（`--profile default`，启用 A 榜先验）在 `bench_blind` 上取得 **`71.88`**（`22/23` 步骤、`O2-NoFP = 95.35`、2/2 良性满分），确认先验无副作用。
+  - **B 榜 21 场景效率与预算裕度**：合计总墙钟耗时 **`812.2s`（13.54 分钟）**，远低于 25 分钟工程目标与 60 分钟赛场上限；合计总费用 **`14.78 元`**，低于 15 元工程目标与 21 元安全红线。
+  - **归档路径**：v14 全部正式评测输出与 Oracle 归因 JSON 已统一归档于 `.local-output/v14-archive/`（含 `archive_index.json`）。
+
+### 11.5 Docker 官方契约打包与断网只读冒烟验收
+
+- **提交镜像导出**：`IMAGE_NAME=apt-agent TAG=v14 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 成功构建并导出 `.local-output/submissions/apt-agent_v14.tar`（**45 MB**）。
+- **元数据与纯净度核查**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`；容器 `/opt/contest` 仅含 `configs/` 与 `submission_agent/`，不含 `.env` 或任何临时文件。
+- **断网只读冒烟测试**：以 `--network none` + `-v ./train:/data:ro` + `AGENT_PROFILE=rule_only` 运行 `apt-agent:v14`，退出码 `0`、`verified=True`、总耗时 `101.21s`；`ANSWER_PATH` 仅产出 `2024-05-30-apt28/`、`apt29-adfs/`、`uat4356/` 与 0 字节 `done.txt`，经官方评分器 `scoring/score_predictions_v2.py` 校验精确得分 **95.00**（`100.0 / 100.0 / 85.0`）。
+- **产物路径**：提交镜像包保存于 `.local-output/submissions/apt-agent_v14.tar`，正式评测产物归档于 `.local-output/v14-archive/`。

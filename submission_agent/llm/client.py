@@ -302,7 +302,14 @@ class OpenAICompatClient:
                     req_start = time.monotonic()
                     req_deadline = min(effective_call_deadline, req_start + req_timeout)
                     content_grace = min(15.0, max(0.0, effective_ceiling - req_deadline))
-                    empty_reason_cap = max(24000, int(max_tokens * 5.2)) if cur_effort != "none" else None
+                    if cur_effort == "none":
+                        empty_reason_cap = None
+                    elif cur_effort == "low" and "glm-5.3-flash" in model_key:
+                        empty_reason_cap = 9000
+                    elif cur_effort == "low":
+                        empty_reason_cap = 20000
+                    else:
+                        empty_reason_cap = max(24000, int(max_tokens * 5.2))
 
                     with urllib.request.urlopen(request, timeout=sock_timeout) as resp:
                         ctype = ""

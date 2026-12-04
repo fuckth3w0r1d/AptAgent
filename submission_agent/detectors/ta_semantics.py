@@ -7,6 +7,7 @@ from submission_agent.schema import (
     LATERAL_PORTS,
     CandidateHit,
     NormalizedEvent,
+    decode_ps_encoded_command,
     ip_class,
     path_basename,
     safe_int,
@@ -60,6 +61,22 @@ _PERSIST_CMD_TOKENS = (
     "ld.so.preload",
     "/etc/systemd/system/",
     "/etc/cron",
+)
+_BENIGN_RT_CALLER_BASES = frozenset(
+    {
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "dllhost.exe",
+        "searchindexer.exe",
+        "taskhostw.exe",
+        "wmiprvse.exe",
+        "dwm.exe",
+        "microsoftedgeupdate.exe",
+        "googleupdate.exe",
+    }
 )
 _LOLBIN_PROXY_BASES = frozenset(
     {
@@ -162,6 +179,80 @@ _SECURITY_SVC_TOKENS = (
 )
 
 
+_PS_OBFUSCATION_PAYLOAD_TOKENS = (
+    "http://",
+    "https://",
+    "downloadstring",
+    "downloadfile",
+    "downloaddata",
+    "invoke-expression",
+    "iex ",
+    "iex(",
+    "invoke-webrequest",
+    "net.webclient",
+    "frombase64string",
+    "start-bitstransfer",
+    "amsi",
+    "virtualalloc",
+    "reflection.assembly",
+    "tcpclient",
+    "mimikatz",
+    "sekurlsa",
+    "lsass",
+    "schtasks",
+    "bypass",
+    "hidden",
+)
+_PS_HIDDEN_FLAGS = ("-windowstyle hidden", "-w hidden", "-win hidden", "-window hidden")
+_PS4104_OBF_TOKENS = (
+    "frombase64string",
+    "virtualalloc",
+    "amsi",
+    "downloadstring",
+    "downloaddata",
+    "invoke-expression",
+    "reflection.assembly",
+    "[byte[]]",
+    "-w hidden",
+    "-windowstyle hidden",
+)
+
+
+def _is_benign_ops_ps_wrapper(ev: NormalizedEvent, decoded_low: str) -> bool:
+    if path_basename(ev.parent_image) != "wsmprovhost.exe":
+        return False
+    if not decoded_low:
+        return False
+    has_ops_sig = (
+        ("$exec_wrapper_str" in decoded_low and "chcp.com 65001" in decoded_low)
+        or ("powercfg" in decoded_low and "[console]::inputencoding" in decoded_low)
+    )
+    if not has_ops_sig:
+        return False
+    return not any(
+        bad in decoded_low
+        for bad in ("downloadstring", "downloadfile", "http://", "https://", "amsi", "virtualalloc", "mimikatz", "lsass")
+    )
+
+
+def _has_non_ops_obfuscated_ps(ev: NormalizedEvent, cmd_low: str) -> bool:
+    if ev.event_type == "WinPS:4104":
+        if ev.extra.get("script_block_continuation"):
+            return False
+        script_low = str(ev.extra.get("ScriptBlockText") or ev.command_line or "").lower()
+        return any(tok in script_low for tok in _PS4104_OBF_TOKENS)
+    if not any(tok in cmd_low for tok in ("powershell", "pwsh", " -enc", " /enc", " -ec ", " /ec ")):
+        return False
+    decoded = decode_ps_encoded_command(ev.command_line or "") or ""
+    decoded_low = decoded.lower()
+    if _is_benign_ops_ps_wrapper(ev, decoded_low):
+        return False
+    if any(flag in cmd_low for flag in _PS_HIDDEN_FLAGS):
+        return True
+    has_enc = any(tok in cmd_low for tok in (" -enc", " /enc", "-encodedcommand", " -ec ", " /ec "))
+    return bool(has_enc and decoded_low and any(tok in decoded_low for tok in _PS_OBFUSCATION_PAYLOAD_TOKENS))
+
+
 def hit_primary_and_secondary(hit: CandidateHit) -> tuple[str, tuple[str, ...]]:
     prim = hit.primary_tactic or (hit.tactics[0] if hit.tactics else "")
     secs = hit.secondary_tactics or (hit.tactics[1:] if len(hit.tactics) > 1 else ())
@@ -240,13 +331,19 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
     is_artifact_del = et == "eCAR:FILE:DELETE" and any(tok in tgt_low for tok in ("bash_history", "\\var\\log\\", ".evtx"))
     orig_fn = str(ev.extra.get("OriginalFileName") or "").strip().lower()
     is_masq = bool(orig_fn and img_base and orig_fn != img_base)
-    is_lolbin_proxy = img_base in _LOLBIN_PROXY_BASES or any(tok in cmd_low for tok in _LOLBIN_PROXY_CMDS)
-    if (
+    is_remote_thread = (
         et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}
+        and img_base not in _BENIGN_RT_CALLER_BASES
+    )
+    is_lolbin_proxy = img_base in _LOLBIN_PROXY_BASES or any(tok in cmd_low for tok in _LOLBIN_PROXY_CMDS)
+    is_obf_ps = _has_non_ops_obfuscated_ps(ev, cmd_low)
+    if (
+        is_remote_thread
         or is_sideload_mod
         or is_artifact_del
         or is_masq
         or is_lolbin_proxy
+        or is_obf_ps
         or any(
             tok in cmd_low
             for tok in (

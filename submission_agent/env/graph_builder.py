@@ -767,24 +767,35 @@ class ScenarioEntityGraph:
                     graph.rule_hits_by_id[hit.physical_id].append(hit)
 
         anchor_ips_ts: dict[str, list[float]] = defaultdict(list)
+        unmapped_anchor_ts: list[float] = []
         for pid, r_hits in graph.rule_hits_by_id.items():
             if not any(h.score >= 0.80 and h.rule_id != "RECON_NET_SCAN_BURST" for h in r_hits):
                 continue
             ev = graph.events.get(pid)
             if ev is None or ev.timestamp is None:
                 continue
+            had_ip = False
             for ip in (ev.src_ip, ev.dst_ip):
-                if ip and ip_class(ip) == "int":
+                if ip and ip_class(ip) in {"int", "ext"}:
                     anchor_ips_ts[ip].append(ev.timestamp)
+                    had_ip = True
             if ev.host:
                 for hip in graph.host_to_ips.get(ev.host.lower(), ()):
-                    if ip_class(hip) == "int":
+                    if ip_class(hip) in {"int", "ext"}:
                         anchor_ips_ts[hip].append(ev.timestamp)
+                        had_ip = True
+            if (
+                not had_ip
+                and not ev.source_type.startswith("zeek_")
+                and any(h.score >= 0.85 and h.rule_id != "RECON_NET_SCAN_BURST" for h in r_hits)
+            ):
+                unmapped_anchor_ts.append(ev.timestamp)
         novel_pids = set(graph.novelty_scores)
         for hit in zeek_recon_det.finalize(
             valid_pids,
             anchor_ips_ts=anchor_ips_ts,
             novel_pids=novel_pids,
+            unmapped_anchor_ts=unmapped_anchor_ts or None,
         ):
             existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
             if hit.rule_id not in existing_rids:
@@ -1220,25 +1231,30 @@ class ScenarioEntityGraph:
         max_delta: float = 5.0,
         image_hint: str = "",
     ) -> str | None:
+        if not pid:
+            return None
         cands = self.procs_by_host_pid.get((host, pid))
         if not cands:
             return None
-        if len(cands) == 1 and ts is None:
-            return cands[0]
         hint_base = path_basename(image_hint)
+        if len(cands) == 1 and ts is None:
+            cand_node = self.procs[cands[0]]
+            if is_create and hint_base and cand_node.image and path_basename(cand_node.image) != hint_base:
+                return None
+            return cands[0]
         best_key: str | None = None
         best_dist = float("inf")
         for pkey in cands:
             node = self.procs[pkey]
             if is_create:
+                if hint_base and node.image and path_basename(node.image) != hint_base:
+                    continue
                 if node.create_ts is None or ts is None:
                     dist = 0.0
                 else:
                     dist = abs(ts - node.create_ts)
                     if dist > max_delta:
                         continue
-                if hint_base and node.image and path_basename(node.image) != hint_base:
-                    dist += 10.0
                 if dist < best_dist:
                     best_dist = dist
                     best_key = pkey
@@ -1273,14 +1289,20 @@ class ScenarioEntityGraph:
             if ev.action != "1":
                 others.append(ev)
                 continue
-            pkey = self._match_proc_by_pid_time(
-                ev.host,
-                ev.pid,
-                ev.timestamp,
-                is_create=True,
-                max_delta=5.0,
-                image_hint=ev.image_path,
-            )
+            pkey = self.proc_by_sysmon_guid.get((ev.host, ev.object_id)) if ev.object_id else None
+            if pkey is None and ev.pid:
+                cand = self._match_proc_by_pid_time(
+                    ev.host,
+                    ev.pid,
+                    ev.timestamp,
+                    is_create=True,
+                    max_delta=5.0,
+                    image_hint=ev.image_path,
+                )
+                if cand is not None:
+                    cand_node = self.procs[cand]
+                    if not (cand_node.sysmon_guid and ev.object_id and cand_node.sysmon_guid != ev.object_id):
+                        pkey = cand
             if pkey is not None:
                 node = self.procs[pkey]
                 node.create_ids.append(ev.physical_id)
@@ -1295,7 +1317,7 @@ class ScenarioEntityGraph:
                 node = ProcessNode(
                     key=pkey,
                     host=ev.host,
-                    sysmon_guid=guid,
+                    sysmon_guid=ev.object_id,
                     parent_sysmon_guid=ev.actor_id,
                     pid=ev.pid,
                     ppid=ev.ppid,
@@ -1316,12 +1338,16 @@ class ScenarioEntityGraph:
         for ev in others:
             pkey = self.proc_by_sysmon_guid.get((ev.host, ev.object_id)) if ev.object_id else None
             if pkey is None and ev.pid:
-                pkey = self._match_proc_by_pid_time(
+                cand = self._match_proc_by_pid_time(
                     ev.host,
                     ev.pid,
                     ev.timestamp,
                     is_term=(ev.action == "5"),
                 )
+                if cand is not None:
+                    cand_node = self.procs[cand]
+                    if not (cand_node.sysmon_guid and ev.object_id and cand_node.sysmon_guid != ev.object_id):
+                        pkey = cand
             if pkey is None:
                 if (
                     ev.action == "7"
@@ -1390,13 +1416,17 @@ class ScenarioEntityGraph:
                 if ev.src_ip and ip_class(ev.src_ip) in {"int", "ext"}:
                     self.logins_by_host_src_ip[(ev.host, ev.src_ip)].append(ev.physical_id)
             elif eid == "4688":
-                pkey = self._match_proc_by_pid_time(
-                    ev.host,
-                    ev.pid,
-                    ev.timestamp,
-                    is_create=True,
-                    max_delta=5.0,
-                    image_hint=ev.image_path,
+                pkey = (
+                    self._match_proc_by_pid_time(
+                        ev.host,
+                        ev.pid,
+                        ev.timestamp,
+                        is_create=True,
+                        max_delta=5.0,
+                        image_hint=ev.image_path,
+                    )
+                    if ev.pid
+                    else None
                 )
                 if pkey is not None:
                     self.procs[pkey].create_ids.append(ev.physical_id)
@@ -1418,7 +1448,7 @@ class ScenarioEntityGraph:
                     self.procs[pkey] = node
                     if ev.pid:
                         self.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
-            elif eid == "4689":
+            elif eid == "4689" and ev.pid:
                 pkey = self._match_proc_by_pid_time(
                     ev.host,
                     ev.pid,

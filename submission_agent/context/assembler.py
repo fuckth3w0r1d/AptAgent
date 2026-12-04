@@ -16,6 +16,7 @@ from submission_agent.context.prompts import (
 from submission_agent.context.skills import render_skills_block, select_skills_for_scenario
 from submission_agent.detectors.ta_semantics import build_semantic_ta_pool
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
+from submission_agent.env.models import cluster_core_ids
 from submission_agent.env.templates import ip_class
 
 if TYPE_CHECKING:
@@ -23,7 +24,19 @@ if TYPE_CHECKING:
     from submission_agent.tools.basket import EvidenceBasket
     from submission_agent.tools.forensic_tools import ForensicToolbox
 
-from submission_agent.schema import SKELETON_EVENT_TYPES, TERM_EVENT_TYPES, path_basename
+from submission_agent.schema import SKELETON_EVENT_TYPES, TERM_EVENT_TYPES, norm_path, path_basename
+
+_GROUPABLE_NOISE_EVENT_TYPES = frozenset(
+    {
+        "Sysmon:7",
+        "eCAR:MODULE:LOAD",
+        "Sysmon:11",
+        "eCAR:FILE:READ",
+        "eCAR:FILE:CREATE",
+        "eCAR:FILE:WRITE",
+        "Sysmon:22",
+    }
+)
 
 
 def _fmt_step_time(ts: float | None) -> str:
@@ -60,7 +73,7 @@ def build_triage_messages(
             rule_tags = sorted({h.rule_id for h in c.rule_hits})
             bin_flag = ", NEW_BIN" if c.has_novel_image else ""
             cad_flag = f", {c.cadence_tag}" if c.cadence_tag else ""
-            src_ids = c.core_witness_ids or c.event_ids
+            src_ids = cluster_core_ids(c)
             lines.append(
                 f"=== CANDIDATE {c.cluster_id} (hosts={','.join(c.hosts)}, core={len(src_ids)}/{len(c.event_ids)}{bin_flag}{cad_flag}) ==="
             )
@@ -188,7 +201,7 @@ def build_investigator_initial_messages(
             rule_tags = sorted({h.rule_id for h in c.rule_hits})
             bin_flag = ", NEW_BIN" if c.has_novel_image else ""
             cad_flag = f", {c.cadence_tag}" if c.cadence_tag else ""
-            src_ids = c.core_witness_ids or c.event_ids
+            src_ids = cluster_core_ids(c)
             lines.append(
                 f"=== CANDIDATE {c.cluster_id} (hosts={','.join(c.hosts)}, core={len(src_ids)}/{len(c.event_ids)}{bin_flag}{cad_flag}) ==="
             )
@@ -276,7 +289,7 @@ def render_evidence_bundle_with_groups(
     cluster_pos: list[dict[str, int]] = []
     all_cluster_pids: set[str] = set()
     for c in confirmed_clusters:
-        src_ids = c.core_witness_ids if (use_core_witness_only and c.core_witness_ids) else c.event_ids
+        src_ids = cluster_core_ids(c) if use_core_witness_only else c.event_ids
         ev_ids = [pid for pid in src_ids if pid not in excluded_pids and pid not in all_cluster_pids]
         all_cluster_pids.update(ev_ids)
         cluster_clean.append(ev_ids)
@@ -293,30 +306,43 @@ def render_evidence_bundle_with_groups(
     group_to_pids: dict[str, list[str]] = {}
     group_lines: list[str] = []
     if include_groups:
-        raw_groups: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
+        raw_groups: dict[tuple[str, str, str, str, str], list[str]] = defaultdict(list)
         for c, ev_ids in zip(confirmed_clusters, cluster_clean, strict=False):
             for pid in ev_ids:
                 if pid in graph.rule_hits_by_id:
                     continue
                 ev = graph.events.get(pid)
-                if ev is None:
+                if ev is None or ev.event_type not in _GROUPABLE_NOISE_EVENT_TYPES:
                     continue
                 img = path_basename(ev.image_path) or ev.source_type or "-"
-                raw_groups[(c.cluster_id, ev.host or "-", img, ev.event_type or "-")].append(pid)
+                n_tgt = norm_path(ev.target_path)
+                parent_dir = n_tgt.rsplit("/", 1)[0] if "/" in n_tgt else "-"
+                raw_groups[(c.cluster_id, ev.host or "-", img, ev.event_type or "-", parent_dir)].append(pid)
         ranked_groups = sorted(
             ((key, pids) for key, pids in raw_groups.items() if len(pids) >= 4),
             key=lambda item: (-len(item[1]), item[0]),
         )[:24]
         if ranked_groups:
             group_lines.append(
-                "=== EVENT GROUPS (100% coverage of repeating rule-free events; cite G# in exclude_group_ids to bulk-exclude benign groups) ==="
+                "=== EVENT GROUPS (repeating rule-free module/file/DNS events; cite G# in exclude_group_ids ONLY if samples are clearly routine background noise) ==="
             )
-            for idx, ((cid, host, img, etype), pids) in enumerate(ranked_groups, start=1):
+            for idx, ((cid, host, img, etype, parent_dir), pids) in enumerate(ranked_groups, start=1):
                 gid = f"G{idx}"
                 group_to_pids[gid] = pids
-                sample_aliases = [basket.register_event(pid) for pid in pids[:2]]
+                first_pid = pids[0]
+                last_pid = pids[-1]
+                sample_pids = [first_pid] if last_pid == first_pid else [first_pid, last_pid]
+                sample_parts: list[str] = []
+                for spid in sample_pids:
+                    alias = basket.register_event(spid)
+                    sev = graph.events.get(spid)
+                    detail = (sev.target_path or sev.domain or "") if sev is not None else ""
+                    if detail:
+                        sample_parts.append(f"{alias}({detail[-48:]})")
+                    else:
+                        sample_parts.append(alias)
                 group_lines.append(
-                    f"  {gid}: cluster={cid} host={host} img={img} type={etype} count={len(pids)} samples={','.join(sample_aliases)}"
+                    f"  {gid}: cluster={cid} host={host} img={img} type={etype} dir={parent_dir[-60:]} count={len(pids)} samples={', '.join(sample_parts)}"
                 )
 
     n_clusters = len(confirmed_clusters)
@@ -456,7 +482,7 @@ def build_auto_baseline_summary(
                 queried_doms.append(d)
 
     for c in confirmed_clusters[:6]:
-        for pid in (c.core_witness_ids or c.event_ids)[:20]:
+        for pid in cluster_core_ids(c)[:20]:
             _collect_from_pid(pid)
     for pid in extra_pids[:20]:
         _collect_from_pid(pid)
@@ -510,8 +536,8 @@ def build_challenge_messages(
         extra_pids=extra_pids,
         excluded_pids=excluded_pids,
         pid_to_clusters=pid_to_clusters,
-        max_events=80,
-        max_line_len=340,
+        max_events=120,
+        max_line_len=360,
     )
     user_text = (
         f"{overview}\n\n"
@@ -538,6 +564,7 @@ def build_adjudicator_bundle(
     attack_summary: str,
     pid_to_clusters: dict[str, list[str]],
     challenge_summary: str = "",
+    max_events: int = 160,
 ) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
     overview = graph.render_scenario_overview()
     bundle, group_to_pids = render_evidence_bundle_with_groups(
@@ -547,7 +574,7 @@ def build_adjudicator_bundle(
         extra_pids=extra_pids,
         excluded_pids=excluded_pids,
         pid_to_clusters=pid_to_clusters,
-        max_events=120,
+        max_events=max_events,
         max_line_len=360,
         include_groups=True,
     )
@@ -559,7 +586,7 @@ def build_adjudicator_bundle(
         f"Proposed extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
         f"{challenge_block}\n"
         f"<TELEMETRY_DATA>\n{bundle}\n</TELEMETRY_DATA>\n\n"
-        'Audit this proposed attack strictly for false positives, unrelated benign clusters, or repeating benign event groups (cite G# in exclude_group_ids). Return action="verdict" directly.'
+        'Audit this proposed attack for false positives, unrelated benign clusters, or clearly routine repeating background groups (cite G# in exclude_group_ids only when samples confirm benign noise). Return action="verdict" directly.'
     )
     return (
         [

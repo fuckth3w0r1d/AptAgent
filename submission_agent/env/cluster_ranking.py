@@ -8,6 +8,7 @@ from submission_agent.env.models import (
     CONTAINER_BASENAMES,
     IPV4_RE,
     EntityCluster,
+    cluster_core_ids,
     format_duration,
     norm_ext_domain,
     normalize_pattern_cmd,
@@ -443,6 +444,8 @@ def materialize_cluster(
         + (0.20 if has_ext_flow else 0.0)
         + (0.40 if len(hosts) >= 2 else 0.0)
     )
+    if not ordered_core_ids and ordered_amb_ids:
+        score *= 0.15
 
     sig, card = build_cluster_card(
         graph,
@@ -516,7 +519,7 @@ def dedupe_and_rank_clusters(
             seen_ids: set[str] = set()
             combined_core_set: set[str] = set()
             for member in group:
-                combined_core_set.update(member.core_witness_ids or member.event_ids)
+                combined_core_set.update(cluster_core_ids(member))
                 for pid in member.event_ids:
                     if pid not in seen_ids and pid in graph.events:
                         seen_ids.add(pid)
@@ -624,7 +627,7 @@ def build_cross_cluster_links(graph: ScenarioEntityGraph) -> None:
         else:
             seen_i: set[str] = set()
             seen_d: set[str] = set()
-            for pid in c.core_witness_ids or c.event_ids:
+            for pid in cluster_core_ids(c):
                 ev = graph.events.get(pid)
                 if ev is None:
                     continue
@@ -731,7 +734,7 @@ def cluster_pattern_key(graph: ScenarioEntityGraph, cluster: EntityCluster) -> s
         if parts:
             return "P|" + "||".join(sorted(set(parts))[:2])
     ev_parts: list[str] = []
-    for pid in (cluster.core_witness_ids or cluster.event_ids)[:3]:
+    for pid in cluster_core_ids(cluster)[:3]:
         ev = graph.events.get(pid)
         if ev is None:
             continue
@@ -757,7 +760,7 @@ def cluster_anomaly_info(
         bare_ip_tls = 0
         min_ext_hits = 999999
         rare_ext = 0
-        for pid in cluster.core_witness_ids or cluster.event_ids:
+        for pid in cluster_core_ids(cluster):
             ev = graph.events.get(pid)
             if ev is None:
                 continue
@@ -958,7 +961,7 @@ def select_stratified_clusters(
             bucket_key = next((m for m in c.modalities if m in direct_mods), "")
             if not bucket_key and any(
                 graph.events[pid].event_type in _LOW_RULE_EVENT_TYPES
-                for pid in (c.core_witness_ids or c.event_ids)[:16]
+                for pid in cluster_core_ids(c)[:16]
                 if pid in graph.events
             ):
                 bucket_key = "winsec_high"

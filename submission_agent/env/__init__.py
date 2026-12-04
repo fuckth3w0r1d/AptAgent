@@ -21,7 +21,11 @@ from submission_agent.env.templates import (
     normalize_text,
     short_user,
 )
-from submission_agent.env.witness_extractor import cap_physical_ids, classify_process_events
+from submission_agent.env.witness_extractor import (
+    cap_physical_ids,
+    classify_process_events,
+    cluster_core_ids,
+)
 
 __all__ = [
     "DEFAULT_PRIOR_PATH",
@@ -38,6 +42,7 @@ __all__ = [
     "cap_physical_ids",
     "classify_cadence",
     "classify_process_events",
+    "cluster_core_ids",
     "compile_host_pattern",
     "discover_scenario_host_pattern",
     "hash_template",

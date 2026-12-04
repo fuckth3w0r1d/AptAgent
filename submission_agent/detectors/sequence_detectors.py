@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 
-from submission_agent.schema import CandidateHit, NormalizedEvent, ip_class, short_user
+from submission_agent.schema import CandidateHit, NormalizedEvent, ip_class, safe_int, short_user
 
 _DYNAMIC_WEB_EXT_RE = re.compile(
     r"\.(?:php|jsp|jspx|asp|aspx|cgi|ashx|do|action)(?:$|\?)|/(?:api|admin|console|portal|shell|upload|cmd|exec)",
@@ -245,6 +245,7 @@ class PersistenceInstallSequenceDetector:
 
 
 _RECON_SKIP_PORTS = frozenset({53, 67, 68, 123, 137, 138, 1900, 5353, 5355})
+_LOW_PORT_BURST_SKIP = frozenset({67, 68, 123, 137, 138, 1900, 5353, 5355})
 _RECON_FAIL_STATES = frozenset({"S0", "REJ", "RSTO", "RSTR", "SH", "SHR"})
 
 
@@ -254,6 +255,7 @@ class ZeekReconBurstDetector:
         self.anchor_window = anchor_window
         self._ext_to_int: dict[tuple[str, str], list[tuple[float, int, str]]] = defaultdict(list)
         self._fail_scan: dict[tuple[str, str], list[tuple[float, int, str]]] = defaultdict(list)
+        self._low_port_burst: dict[tuple[str, str, int], list[tuple[float, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.source_type != "zeek_conn" or ev.timestamp is None:
@@ -272,6 +274,11 @@ class ZeekReconBurstDetector:
             return
         if s_cls == "ext" and d_cls == "int" and dp >= 1024 and dp not in _RECON_SKIP_PORTS:
             self._ext_to_int[(ev.src_ip, ev.dst_ip)].append((ev.timestamp, dp, ev.physical_id))
+        if dp < 1024 and dp not in _LOW_PORT_BURST_SKIP:
+            orig_b = safe_int(ev.extra.get("orig_bytes"))
+            resp_b = safe_int(ev.extra.get("resp_bytes"))
+            if orig_b <= 2048 and resp_b <= 4096:
+                self._low_port_burst[(ev.src_ip, ev.dst_ip, dp)].append((ev.timestamp, ev.physical_id))
         state = str(ev.extra.get("conn_state") or "").upper()
         if state in _RECON_FAIL_STATES and dp not in _RECON_SKIP_PORTS:
             self._fail_scan[(ev.src_ip, ev.dst_ip)].append((ev.timestamp, dp, ev.physical_id))
@@ -282,6 +289,7 @@ class ZeekReconBurstDetector:
         *,
         anchor_ips_ts: dict[str, list[float]] | None = None,
         novel_pids: set[str] | None = None,
+        unmapped_anchor_ts: list[float] | None = None,
     ) -> list[CandidateHit]:
         hits: list[CandidateHit] = []
         emitted: set[str] = set()
@@ -364,6 +372,53 @@ class ZeekReconBurstDetector:
                             score=0.83,
                             tactics=tactics,
                             reason=f"Vertical port scan ({len({dp for _, dp, _ in best_win})} distinct ports in 30s) from {src_ip} to {dst_ip}",
+                        )
+                    )
+
+        for (src_ip, dst_ip, dp), lp_rows in self._low_port_burst.items():
+            if len(lp_rows) < 8 or len(lp_rows) > 40:
+                continue
+            lp_rows.sort(key=lambda x: (x[0], x[1]))
+            best_lp_win: list[tuple[float, str]] = []
+            left = 0
+            for right in range(len(lp_rows)):
+                while lp_rows[right][0] - lp_rows[left][0] > 60.0:
+                    left += 1
+                if (right - left + 1) >= 8 and (right - left + 1) > len(best_lp_win):
+                    best_lp_win = lp_rows[left : right + 1]
+            if not best_lp_win:
+                continue
+            if novel_pids is not None:
+                novel_in_win = [item for item in best_lp_win if item[1] in novel_pids]
+                if len(novel_in_win) < 8:
+                    continue
+                best_lp_win = novel_in_win
+            ip_anchored = anchor_ips_ts is None or (
+                _near_anchor(src_ip, best_lp_win[0][0], best_lp_win[-1][0])
+                or _near_anchor(dst_ip, best_lp_win[0][0], best_lp_win[-1][0])
+            )
+            host_unmapped_anchored = bool(
+                not ip_anchored
+                and unmapped_anchor_ts
+                and len(lp_rows) <= 30
+                and any(
+                    (best_lp_win[0][0] - 300.0) <= ats <= (best_lp_win[-1][0] + self.anchor_window)
+                    for ats in unmapped_anchor_ts
+                )
+            )
+            if not ip_anchored and not host_unmapped_anchored:
+                continue
+            for _, pid in best_lp_win[:12]:
+                if pid in valid_pids and pid not in emitted:
+                    emitted.add(pid)
+                    hits.append(
+                        CandidateHit(
+                            physical_id=pid,
+                            detector="sequence_detectors",
+                            rule_id="RECON_NET_SCAN_BURST",
+                            score=0.83,
+                            tactics=("TA0043", "TA0007"),
+                            reason=f"Low-port/DNS probe burst ({len(best_lp_win)} conns in 60s) from {src_ip} to {dst_ip}:{dp}",
                         )
                     )
         return hits

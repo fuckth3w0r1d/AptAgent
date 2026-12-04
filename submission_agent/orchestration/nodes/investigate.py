@@ -5,7 +5,8 @@ from typing import Any
 
 from submission_agent.context.assembler import build_investigator_initial_messages
 from submission_agent.context.compactor import compact_messages
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
+from submission_agent.env.models import cluster_core_ids
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import find_companion_clusters
 from submission_agent.orchestration.ledger import CausalLinkClaim, StepHypothesis
@@ -155,6 +156,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
     tool_turns = 0
     did_companion_expand = False
     did_benign_nudge = False
+    did_sparse_followup = False
     best_attack = initial_best_attack
     is_finalizing_turn = False
 
@@ -162,7 +164,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         "investigator",
         count=1,
         strong_tier=False,
-        family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
+        family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM],
     )
     primary_model = lead_model[0] if lead_model else None
 
@@ -345,6 +347,68 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                 )
                 messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
                 is_finalizing_turn = True
+                continue
+
+        if (
+            not did_sparse_followup
+            and tool_turns < max_tool_turns
+            and state.remaining_seconds() >= 60.0
+            and state.remaining_budget() >= 0.15
+        ):
+            core_pids: list[str] = []
+            seen_core: set[str] = set()
+            for c in confirmed_clusters:
+                for pid in cluster_core_ids(c):
+                    if pid not in excluded_pids and pid not in seen_core:
+                        seen_core.add(pid)
+                        core_pids.append(pid)
+            for pid in extra_pids:
+                if pid not in excluded_pids and pid not in seen_core:
+                    seen_core.add(pid)
+                    core_pids.append(pid)
+            src_types = {graph.events[p].source_type for p in core_pids if p in graph.events}
+            if (len(core_pids) <= 8 or len(src_types) <= 1) and len(graph.store) > len(core_pids) + 20:
+                did_sparse_followup = True
+                comp_hosts = sorted(
+                    {
+                        graph.events[p].host
+                        for p in core_pids
+                        if p in graph.events
+                        and graph.events[p].host
+                        and not graph.is_sensor_host(graph.events[p].host)
+                    }
+                )
+                comp_users = sorted(
+                    {graph.events[p].user for p in core_pids if p in graph.events and graph.events[p].user}
+                )[:4]
+                comp_ips = sorted(
+                    {
+                        ip
+                        for p in core_pids
+                        if p in graph.events
+                        for ip in (graph.events[p].src_ip, graph.events[p].dst_ip)
+                        if ip and ip not in {"127.0.0.1", "::1"}
+                    }
+                )[:4]
+                ts_list = [
+                    graph.events[p].timestamp
+                    for p in core_pids
+                    if p in graph.events and graph.events[p].timestamp is not None
+                ]
+                t_hint = f"around ts={int(min(ts_list))}..{int(max(ts_list))}" if ts_list else ""
+                messages.append({"role": "assistant", "content": _serialize_turn(data)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your confirmed attack chain is currently sparse ({len(core_pids)} core events across {len(src_types)} source type(s): {sorted(src_types)}). "
+                            f"Run ONE focused forward/backward check with search_host_timeline, search_indicator, or list_clusters "
+                            f"for compromised host(s)={comp_hosts[:4]}, user(s)={comp_users}, ip(s)={comp_ips} {t_hint} to verify whether related syslog, bash_history, "
+                            "nearby Zeek anomalies, or dropped artifacts were missed. If the chain is complete, submit action=\"finalize\" immediately."
+                        ),
+                    }
+                )
+                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
                 continue
 
         state.proposal = best_attack

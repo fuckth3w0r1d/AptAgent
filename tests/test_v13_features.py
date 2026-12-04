@@ -41,9 +41,9 @@ def _b64_utf16le(script: str) -> str:
 
 class TestV13Features(unittest.TestCase):
     def test_v13_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v13")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v14")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v13")
+        self.assertEqual(cfg.analyzer, "aptagent_v14")
 
     def test_v13_core_witness_noise_filters_and_mscoreei_preservation(self) -> None:
         graph = ScenarioEntityGraph("v13-witness")
@@ -242,11 +242,16 @@ class TestV13Features(unittest.TestCase):
         self.assertFalse(is_noisy_core_module_load(node.image, ev_mscoreei.target_path))
 
         core, ambient = classify_process_events(graph, node, is_container=False)
-        for pid in ("c1", "m_mscoreei", "m_ecar_kb", "f_bat", "d_rare", "fl_445"):
+        for pid in ("c1", "m_mscoreei", "m_ecar_kb", "f_bat", "d_rare", "fl_445", "fl_135", "fl_eph"):
             self.assertIn(pid, core)
-        for pid in ("m_self", "m_ntdll", "m_ni", "f_tmp", "d_loc", "fl_135", "fl_eph"):
+        for pid in ("m_self", "m_ntdll", "m_ni", "f_tmp", "d_loc"):
             self.assertIn(pid, ambient)
             self.assertNotIn(pid, core)
+
+        core_cont, amb_cont = classify_process_events(graph, node, is_container=True)
+        for pid in ("fl_135", "fl_eph"):
+            self.assertIn(pid, amb_cont)
+            self.assertNotIn(pid, core_cont)
 
     def test_v13_cap_physical_ids_prioritizes_sensitive_5145(self) -> None:
         graph = ScenarioEntityGraph("v13-cap")
@@ -331,9 +336,26 @@ class TestV13Features(unittest.TestCase):
         hits_amsi = evaluate_universal_rules(ev_amsi)
         self.assertTrue(any("TA0005" in h.tactics for h in hits_amsi))
 
-        sem_bare = build_semantic_ta_pool(["ps1"], events_by_id={"ps1": ev_exec}, rule_hits_by_id={"ps1": hits_exec})
-        self.assertIn("TA0002", sem_bare)
-        self.assertNotIn("TA0005", sem_bare)
+        sem_obf = build_semantic_ta_pool(["ps1"], events_by_id={"ps1": ev_exec}, rule_hits_by_id={"ps1": hits_exec})
+        self.assertIn("TA0002", sem_obf)
+        self.assertIn("TA0005", sem_obf)
+
+        enc_ops = _b64_utf16le("&chcp.com 65001 > $null\n$exec_wrapper_str = [System.Console]::In.ReadToEnd()")
+        ev_ops = NormalizedEvent(
+            physical_id="ps_ops",
+            filepath="sysmon.xml",
+            linenumber=3,
+            source_type="sysmon",
+            host="wks01",
+            timestamp=110.0,
+            event_type="Sysmon:1",
+            action="1",
+            image_path=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            parent_image=r"C:\Windows\System32\wsmprovhost.exe",
+            command_line=f"powershell.exe -EncodedCommand {enc_ops}",
+        )
+        sem_ops = build_semantic_ta_pool(["ps_ops"], events_by_id={"ps_ops": ev_ops}, rule_hits_by_id={})
+        self.assertNotIn("TA0005", sem_ops)
 
     def test_v13_grouped_adjudication_and_session_and_sensor_protections(self) -> None:
         graph = ScenarioEntityGraph("v13-adj")

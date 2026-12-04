@@ -3,7 +3,6 @@ from __future__ import annotations
 import time
 
 from submission_agent.context.assembler import build_challenge_messages
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.ledger import CounterEvidence
 from submission_agent.orchestration.state import ChallengeOutcome, InvestigationState
@@ -23,7 +22,7 @@ def _detect_challenge_trigger(state: InvestigationState) -> str:
     if 0 < state.triage.attack_votes < state.triage.total_valid:
         reasons.append("disputed_triage")
     if prop.verdict == "attack":
-        if not any(c.max_rule_score >= 0.85 for c in prop.confirmed_clusters):
+        if not any(c.max_rule_score >= 0.78 for c in prop.confirmed_clusters):
             reasons.append("zero_strong_rule_attack")
         hosts = {
             h
@@ -85,25 +84,22 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         pid_to_clusters=toolbox.pid_to_clusters,
         trigger_reason=trigger,
     )
-    high_risk_trigger = any(
-        tag in trigger
-        for tag in ("zero_strong_rule_attack", "blindspot_escalated", "disputed_triage")
-    )
-    fam_seq = (
-        [FAMILY_GLM, FAMILY_HY4, FAMILY_DEEPSEEK]
-        if high_risk_trigger
-        else [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
+    use_strong_glm = state.tier == 1 and state.remaining_budget() >= 0.35
+    slot_prefs = (
+        [("glm-5.3", "glm-5.3-flash", "deepseek-v4.1-flash")]
+        if use_strong_glm
+        else [("glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash")]
     )
     panel = router.pick_diverse_panel(
         "challenge",
         count=1,
-        strong_tier=state.tier == 1 and state.remaining_budget() >= 0.35 and high_risk_trigger,
-        family_sequence=fam_seq,
+        strong_tier=use_strong_glm,
+        slot_preferences=slot_prefs,
     )
     challenger_model = panel[0] if panel else None
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 65.0,
+        time.monotonic() + 70.0,
     )
 
     res = router.call_structured(
@@ -111,9 +107,9 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         messages=msgs,
         model=challenger_model,
         effort_override="low",
-        max_tokens_override=4096,
+        max_tokens_override=6144,
         scenario_budget_remaining_cny=state.remaining_budget(),
-        max_wait_seconds=55.0,
+        max_wait_seconds=60.0,
         deadline=stage_deadline,
         scenario_name=graph.scenario_name,
         valid_clusters={c.cluster_id for c in target_clusters},
@@ -132,23 +128,23 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     raw_objs = data.get("objections")
     objections = [str(o).strip() for o in raw_objs if str(o).strip()] if isinstance(raw_objs, list) else []
     excl_pids = set(basket.resolve_aliases(data.get("exclude_event_aliases")))
-    challenger_kept, _ = basket.resolve_clusters(
+    excl_aliases = sorted(basket.pid_to_alias[p] for p in excl_pids if p in basket.pid_to_alias)
+    c_clusters, _ = basket.resolve_clusters(
         data.get("confirmed_clusters"),
         allowed_ids={c.cluster_id for c in target_clusters},
     )
-    kept_set = {c.cluster_id for c in challenger_kept}
-    dropped_cids = (
-        [c.cluster_id for c in target_clusters if c.cluster_id not in kept_set]
-        if c_verdict == "attack" and kept_set
-        else []
-    )
-    excl_aliases = sorted(basket.pid_to_alias[p] for p in excl_pids if p in basket.pid_to_alias)
+    c_keep_ids = {c.cluster_id for c in c_clusters}
+    dropped_noise_cids = [
+        c.cluster_id
+        for c in target_clusters
+        if c.cluster_id not in c_keep_ids and c.max_rule_score < 0.75 and not c.has_novel_image
+    ]
     conflict = c_verdict != prop.verdict
     summary_parts = [f"challenger_model={res.model}", f"verdict={c_verdict}", f"trigger={trigger}"]
-    if dropped_cids:
-        summary_parts.append(f"suggested_drop_clusters={dropped_cids}")
     if objections:
         summary_parts.append("objections=" + "; ".join(objections[:3]))
+    if c_verdict == "attack" and dropped_noise_cids:
+        summary_parts.append(f"suggested_drop_zero_rule_clusters={dropped_noise_cids[:8]}")
     if excl_aliases:
         summary_parts.append(f"suggested_exclude_aliases={excl_aliases[:20]}")
     summary_str = " | ".join(summary_parts)

@@ -189,6 +189,7 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "C2_DNS_TUNNEL_SUSPICIOUS",
         "C2_BITS_EXTERNAL_TRANSFER",
         "C2_SUSPICIOUS_PORT",
+        "EXEC_LINUX_SUDO_REMOTE_FETCH",
         "RECON_WEB_SCAN_BURST",
         "RECON_NET_SCAN_BURST",
     }
@@ -350,6 +351,34 @@ _REG_SUSPICIOUS_VAL_TOKENS = (
     "http://",
     "https://",
 )
+_REG_LOLBIN_VAL_TOKENS = (
+    "powershell",
+    "pwsh",
+    "cmd.exe",
+    "rundll32",
+    "mshta",
+    "wscript",
+    "cscript",
+    "regsvr32",
+    "certutil",
+    "bitsadmin",
+    "msiexec",
+)
+_LINUX_REMOTE_FETCH_CMD_RE = re.compile(
+    r"(?:^|[\s;/|&])(?:/[^\s]*/)?(?:wget|curl)\b",
+    re.IGNORECASE,
+)
+_LINUX_FETCH_PAYLOAD_RE = re.compile(
+    r"(?:\.(?:deb|rpm|sh|py|bin|tar\.gz|tgz|appimage)(?:$|\s|[\"';&|])|\s-[Oo]\s|\s--output(?:=|\s)|\bhttps?_proxy=|\|\s*(?:ba)?sh\b)",
+    re.IGNORECASE,
+)
+_LINUX_PKG_REPO_MARKERS = (
+    "/etc/apt/sources.list",
+    "/etc/apt/trusted.gpg",
+    "/etc/yum.repos.d/",
+    "/usr/share/keyrings/",
+    "apt-key",
+)
 _REG_OS_WRITERS = frozenset({"svchost.exe", "services.exe", "trustedinstaller.exe", "msiexec.exe", "tiworker.exe"})
 _PRIV_LINUX_USERS = frozenset({"", "root", "0", "shadow"})
 
@@ -375,6 +404,33 @@ def _is_same_appdata_bundle(image_path: str, dll_path: str) -> bool:
             if pf_parts and pf_parts[0] == dll_parts[1]:
                 return True
     return False
+
+
+def _extract_command_exe_path(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text[0] in {'"', "'"}:
+        q = text[0]
+        end = text.find(q, 1)
+        if end > 1:
+            return text[1:end].strip()
+    return text.split(None, 1)[0].strip().strip('"\'')
+
+
+def _is_same_appdata_self_autorun(image_path: str, details_raw: str) -> bool:
+    exe_path = _extract_command_exe_path(details_raw)
+    if not image_path or not exe_path:
+        return False
+    img = image_path.replace("\\", "/").lower()
+    exe = exe_path.replace("\\", "/").lower()
+    if any(tok in exe for tok in ("/temp/", "/tmp/", "/downloads/", "/public/")):
+        return False
+    if "/appdata/" not in img or "/appdata/" not in exe:
+        return False
+    img_parts = [p for p in img.split("/appdata/", 1)[1].split("/") if p]
+    exe_parts = [p for p in exe.split("/appdata/", 1)[1].split("/") if p]
+    return len(img_parts) >= 4 and len(exe_parts) >= 4 and img_parts[:3] == exe_parts[:3]
 
 
 def _has_external_ip(text: str) -> bool:
@@ -843,16 +899,42 @@ def _eval_registry_rules(event: NormalizedEvent) -> list[CandidateHit] | None:
     if et != "Sysmon:12" and tgt_win and _REG_RUN_KEY_RE.search(tgt_win):
         img_base = path_basename(event.image_path)
         is_ifeo = "\\image file execution options\\" in tgt_low
-        is_benign_os_val = bool(
-            details
-            and (
-                details.startswith(("c:\\windows\\system32\\", '"c:\\windows\\system32\\', "c:\\program files\\windows defender\\"))
-                or (img_base in _REG_OS_WRITERS and not any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS))
+        has_susp_tok = any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS)
+        uses_lolbin = any(tok in details for tok in _REG_LOLBIN_VAL_TOKENS)
+        is_self_appdata_autorun = (
+            not is_ifeo
+            and not uses_lolbin
+            and "http://" not in details
+            and "https://" not in details
+            and _is_same_appdata_self_autorun(event.image_path, details)
+        )
+        is_susp_val = is_ifeo or ((has_susp_tok or uses_lolbin) and not is_self_appdata_autorun)
+        is_benign_os_val = (
+            False
+            if is_susp_val
+            else bool(
+                is_self_appdata_autorun
+                or (
+                    details
+                    and (
+                        details.startswith(
+                            ("c:\\windows\\system32\\", '"c:\\windows\\system32\\', "c:\\program files\\windows defender\\")
+                        )
+                        or img_base in _REG_OS_WRITERS
+                    )
+                )
             )
         )
-        if is_ifeo or not is_benign_os_val:
-            is_susp_val = is_ifeo or any(tok in details for tok in _REG_SUSPICIOUS_VAL_TOKENS)
-            return [_hit(event, "PERSIST_REGISTRY_RUN", 0.87 if is_susp_val else 0.83, ("TA0003",), f"Registry autorun/IFEO persistence modification: {event.target_path[:120]}")]
+        if not is_benign_os_val:
+            return [
+                _hit(
+                    event,
+                    "PERSIST_REGISTRY_RUN",
+                    0.88 if is_susp_val else 0.83,
+                    ("TA0003",),
+                    f"Registry autorun/IFEO persistence modification: {event.target_path[:120]}",
+                )
+            ]
     return []
 
 
@@ -1057,6 +1139,36 @@ def _eval_command_rules(event: NormalizedEvent, cmd_text: str) -> list[Candidate
         hits.append(_hit(event, "PERSIST_MECHANISM", 0.83, ("TA0003",), f"Custom Linux systemd service enabled/started: {m_sys_en.group(1)}"))
 
     cmd_low = cmd_text.lower()
+    is_linux_elevated = (
+        (event.source_type == "syslog" and event.action.lower() == "sudo")
+        or (
+            event.source_type in {"bash_history", "auditd", "ecar"}
+            and not event.image_path.lower().startswith("c:")
+            and (
+                "sudo " in cmd_low
+                or event.user.strip().lower() in {"root", "0"}
+            )
+        )
+    )
+    if (
+        is_linux_elevated
+        and _LINUX_REMOTE_FETCH_CMD_RE.search(cmd_text)
+        and not _CURL_UPLOAD_RE.search(cmd_text)
+        and ("http://" in cmd_low or "https://" in cmd_low)
+        and _has_external_url_or_ip(cmd_text)
+        and _LINUX_FETCH_PAYLOAD_RE.search(cmd_text)
+        and not any(tok in cmd_low for tok in _LINUX_PKG_REPO_MARKERS)
+    ):
+        hits.append(
+            _hit(
+                event,
+                "EXEC_LINUX_SUDO_REMOTE_FETCH",
+                0.85,
+                ("TA0011", "TA0002"),
+                f"Elevated Linux remote payload fetch: {cmd_text[:110]}",
+            )
+        )
+
     if any(tok in cmd_low for tok in ("powershell", "pwsh", " -enc", " /enc", " -ec ", " /ec ")):
         decoded = decode_ps_encoded_command(cmd_text)
         if decoded and _PS_SUSPICIOUS_DECODED_RE.search(decoded):

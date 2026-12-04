@@ -5,7 +5,6 @@ import time
 from collections import Counter
 
 from submission_agent.context.assembler import build_triage_messages
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, model_family
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import run_parallel_slots
 from submission_agent.orchestration.state import InvestigationState, TriageOutcome
@@ -13,12 +12,25 @@ from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.orchestration.triage")
 
+_TRIAGE_STRONG_PREFS: tuple[tuple[str, ...], ...] = (
+    ("deepseek-v4.1-flash",),
+    ("glm-5.3", "glm-5.3-flash"),
+    ("deepseek-v4.1-flash", "glm-5.3-flash"),
+)
+_TRIAGE_FAST_PREFS: tuple[tuple[str, ...], ...] = (
+    ("deepseek-v4.1-flash",),
+    ("glm-5.3-flash", "glm-5.3"),
+    ("deepseek-v4.1-flash",),
+)
+
 
 def _select_triage_k(state: InvestigationState) -> int:
     rem_s = state.remaining_seconds()
     rem_b = state.remaining_budget()
-    if rem_s > 80.0 and rem_b >= 0.08:
+    if rem_s > 75.0 and rem_b >= 0.08:
         return 3
+    if rem_s > 45.0 and rem_b >= 0.04:
+        return 2
     return 1
 
 
@@ -36,7 +48,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
     k = _select_triage_k(state)
     message_batches: list[list[dict[str, str]]] = []
     for sample_idx in range(k):
-        use_supp = (k >= 4 and sample_idx in {1, 2}) or (k == 3 and sample_idx == 1)
+        use_supp = (k == 3 and sample_idx == 1) or (k == 2 and sample_idx == 1)
         msgs = build_triage_messages(
             graph=graph,
             basket=basket,
@@ -50,25 +62,29 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         )
         message_batches.append(msgs)
 
-    fam_seq = [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_DEEPSEEK]
-    panel = router.pick_diverse_panel("triage", count=k, strong_tier=False, family_sequence=fam_seq)
+    use_strong_triage = state.tier == 1 and state.remaining_budget() >= 0.30
+    panel = router.pick_diverse_panel(
+        "triage",
+        count=k,
+        strong_tier=use_strong_triage,
+        slot_preferences=_TRIAGE_STRONG_PREFS if use_strong_triage else _TRIAGE_FAST_PREFS,
+    )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 55.0,
+        time.monotonic() + 70.0,
     )
     valid_cids = set(basket.visible_cluster_ids)
 
     def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
         mdl = panel[slot_idx] if slot_idx < len(panel) else None
-        fam = model_family(mdl or "")
-        resolved_eff, _ = router.resolve_effort_and_tokens("triage", mdl or "")
+        resolved_eff, _ = router.resolve_effort_and_tokens("triage", mdl or "", effort_override="low")
         max_toks = 2048 if resolved_eff == "none" else 6144
-        wait_cap = 40.0 if fam == FAMILY_GLM else 50.0
+        wait_cap = 40.0 if "glm-5.3-flash" in (mdl or "").lower() else 55.0
         res = router.call_structured(
             role="triage",
             messages=message_batches[slot_idx],
             model=mdl,
-            effort_override=None,
+            effort_override="low",
             max_tokens_override=max_toks,
             scenario_budget_remaining_cny=state.remaining_budget(),
             max_wait_seconds=wait_cap,
@@ -124,7 +140,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         state.triage = TriageOutcome(status="failed")
         return state
 
-    is_attack = attack_votes >= 2 if total_valid >= 2 else attack_votes >= 1
+    is_attack = attack_votes > benign_votes
     if not is_attack:
         all_leads = [
             cid
@@ -154,7 +170,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
                 confidence=avg_b,
             )
     else:
-        cluster_thresh = max(2, math.ceil(attack_votes / 2)) if attack_votes >= 2 else 1
+        cluster_thresh = max(2, math.ceil(attack_votes * 2 / 3)) if attack_votes >= 2 else 1
         ranked_confirm = sorted(confirm_votes.items(), key=lambda item: (-item[1], item[0]))
         consensus_ids = [cid for cid, cnt in ranked_confirm if cnt >= cluster_thresh]
         if not consensus_ids:

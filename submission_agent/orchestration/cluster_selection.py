@@ -4,13 +4,19 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
+from submission_agent.env.models import cluster_core_ids
 
 
 def select_deterministic_clusters(graph: ScenarioEntityGraph) -> list[EntityCluster]:
     chosen: list[EntityCluster] = []
+    deferred_same_host_rule: list[EntityCluster] = []
+    deferred_sensor_recon: list[EntityCluster] = []
     deferred_novel: list[EntityCluster] = []
     for c in graph.clusters[:16]:
-        core_len = len(c.core_witness_ids or c.event_ids)
+        core_ids = cluster_core_ids(c)
+        if not core_ids:
+            continue
+        core_len = len(core_ids)
         if core_len > 250 and not c.has_novel_image:
             continue
         if c.cadence_tag == "PERIODIC_BG" and c.max_rule_score < 0.90:
@@ -33,14 +39,33 @@ def select_deterministic_clusters(graph: ScenarioEntityGraph) -> list[EntityClus
         ):
             chosen.append(c)
         elif (
+            c.max_rule_score >= 0.85
+            and c.repeat_count < 2
+            and core_len <= 60
+        ):
+            deferred_same_host_rule.append(c)
+        elif (
+            c.max_rule_score >= 0.83
+            and core_len <= 30
+            and c.hosts
+            and all(graph.is_sensor_host(h) for h in c.hosts)
+            and any(h.rule_id == "RECON_NET_SCAN_BURST" for h in c.rule_hits)
+        ):
+            deferred_sensor_recon.append(c)
+        elif (
             c.has_novel_image
             and len(c.process_keys) >= 2
             and c.score >= 4.0
             and core_len <= 60
         ):
             deferred_novel.append(c)
-    if chosen and deferred_novel:
-        compromised_hosts = {h for c in chosen for h in c.hosts}
+    if chosen:
+        compromised_hosts = {h for c in chosen for h in c.hosts if h and not graph.is_sensor_host(h)}
+        for c in deferred_same_host_rule:
+            if any(h in compromised_hosts for h in c.hosts):
+                chosen.append(c)
+        for c in deferred_sensor_recon:
+            chosen.append(c)
         for c in deferred_novel:
             if any(h in compromised_hosts for h in c.hosts):
                 chosen.append(c)
@@ -65,7 +90,8 @@ def find_companion_clusters(
             continue
         if cand.cadence_tag == "PERIODIC_BG" and cand.max_rule_score < 0.90:
             continue
-        if len(cand.core_witness_ids or cand.event_ids) > 60:
+        cand_core = cluster_core_ids(cand)
+        if not cand_core or len(cand_core) > 60:
             continue
         if not any(h in compromised_hosts for h in cand.hosts):
             continue
@@ -88,12 +114,14 @@ def is_overlapping_same_host_newbin_stage(
     cand: EntityCluster,
     anchors: list[EntityCluster],
 ) -> bool:
+    cand_core = cluster_core_ids(cand)
     if (
         not cand.has_novel_image
         or cand.cadence_tag == "PERIODIC_BG"
         or len(cand.process_keys) < 2
         or cand.score < 4.0
-        or len(cand.core_witness_ids or cand.event_ids) > 60
+        or not cand_core
+        or len(cand_core) > 60
     ):
         return False
     cand_hosts = {h for h in cand.hosts if h and not graph.is_sensor_host(h)}
@@ -121,14 +149,26 @@ def is_corroborated_deterministic_stage(
     cand: EntityCluster,
     anchors: list[EntityCluster],
 ) -> bool:
+    cand_core = cluster_core_ids(cand)
+    is_sensor_only = bool(cand.hosts) and all(graph.is_sensor_host(h) for h in cand.hosts)
+    is_sensor_recon = (
+        is_sensor_only
+        and cand.max_rule_score >= 0.83
+        and len(cand_core) <= 30
+        and any(h.rule_id == "RECON_NET_SCAN_BURST" for h in cand.rule_hits)
+    )
+    has_strong_corroboration = (
+        (cand.max_rule_score >= 0.85 and len({h.rule_id for h in cand.rule_hits}) >= 2)
+        or (cand.max_rule_score >= 0.88 and not is_sensor_only)
+        or is_sensor_recon
+    )
     if (
         cand.cadence_tag == "PERIODIC_BG"
-        or cand.max_rule_score < 0.85
-        or len({h.rule_id for h in cand.rule_hits}) < 2
-        or len(cand.core_witness_ids or cand.event_ids) > 60
+        or not has_strong_corroboration
+        or not cand_core
+        or len(cand_core) > 60
     ):
         return False
-    is_sensor_only = bool(cand.hosts) and all(graph.is_sensor_host(h) for h in cand.hosts)
     cand_hosts = {h for h in cand.hosts if h and not graph.is_sensor_host(h)}
     for anc in anchors:
         if anc.max_rule_score < 0.85:

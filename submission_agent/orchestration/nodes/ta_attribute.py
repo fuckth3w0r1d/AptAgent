@@ -4,7 +4,6 @@ import time
 from typing import Any
 
 from submission_agent.context.assembler import build_ta_specialist_messages
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.orchestration.cluster_selection import run_parallel_slots
 from submission_agent.orchestration.state import InvestigationState
 from submission_agent.orchestration.ta_calibrator import (
@@ -37,9 +36,11 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
     rem_b = state.remaining_budget()
     if router is None or not state.can_use_llm:
         t_count = 0
-    elif rem_s > 45.0 and rem_b >= 0.05:
+    elif rem_s > 60.0 and rem_b >= 0.10:
+        t_count = 5
+    elif rem_s > 35.0 and rem_b >= 0.05:
         t_count = 3
-    elif rem_s >= 22.0 and rem_b >= 0.012:
+    elif rem_s >= 20.0 and rem_b >= 0.012:
         t_count = 1
     else:
         t_count = 0
@@ -69,18 +70,29 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 max_events=120,
                 include_draft=False,
             )
-            batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft]
+            if t_count == 5:
+                batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft, msgs_with_draft, msgs_no_draft]
+            else:
+                batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft]
 
-        fam_seq = [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
+        use_strong_glm = state.tier == 1 and rem_b >= 0.12 and rem_s >= 50.0
+        glm_strong_slot = ("glm-5.3", "glm-5.3-flash") if use_strong_glm else ("glm-5.3-flash", "glm-5.3")
+        slot_prefs = [
+            ("deepseek-v4.1-flash",),
+            glm_strong_slot,
+            ("deepseek-v4.1-flash", "glm-5.3-flash"),
+            glm_strong_slot,
+            ("deepseek-v4.1-flash", "glm-5.3-flash"),
+        ]
         panel = router.pick_diverse_panel(
             "ta_specialist",
             count=t_count,
-            strong_tier=state.tier == 1 and rem_b >= 0.35 and rem_s >= 90.0,
-            family_sequence=fam_seq,
+            strong_tier=use_strong_glm,
+            slot_preferences=slot_prefs,
         )
         stage_deadline = min(
             state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-            time.monotonic() + 90.0,
+            time.monotonic() + 100.0,
         )
 
         def _ta_slot(idx: int) -> Any:
@@ -90,7 +102,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 messages=batches[idx],
                 model=mdl,
                 effort_override="low",
-                max_tokens_override=4096,
+                max_tokens_override=6144,
                 scenario_budget_remaining_cny=state.remaining_budget(),
                 max_wait_seconds=65.0,
                 deadline=stage_deadline,

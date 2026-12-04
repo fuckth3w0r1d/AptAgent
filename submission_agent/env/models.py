@@ -294,6 +294,14 @@ class EntityCluster:
     search_text: str = ""
 
 
+def cluster_core_ids(cluster: EntityCluster) -> list[str]:
+    if cluster.core_witness_ids:
+        return cluster.core_witness_ids
+    if cluster.ambient_ids:
+        return []
+    return cluster.event_ids
+
+
 class DisjointSet:
     def __init__(self) -> None:
         self.parent: dict[str, str] = {}

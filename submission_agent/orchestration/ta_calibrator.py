@@ -19,6 +19,46 @@ from submission_agent.schema import (
 from submission_agent.validation import TACTIC_RE, VALID_ATTACK_V19_TACTICS
 
 HIGH_PRIOR_TACTICS = frozenset({"TA0002"})
+_BACKFILL_EXCLUDED_RULES = frozenset({"RECON_WEB_SCANNER", "C2_SUSPICIOUS_PORT"})
+_BACKFILL_MULTI_TA_PRIMARY_RULES = frozenset({"EVASION_DLL_STAGING_SYSTEM"})
+
+
+def _backfill_strong_anchor_tactics(
+    out: dict[str, list[str]],
+    *,
+    confirmed_ids: list[str],
+    events_by_id: dict[str, NormalizedEvent],
+    rule_hits_by_id: dict[str, list[CandidateHit]],
+    semantic_pool: dict[str, list[str]],
+    ta_evidence_limit: int,
+    pid_to_cluster: dict[str, str] | None = None,
+) -> None:
+    strong_by_ta: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    for pid in confirmed_ids:
+        for hit in rule_hits_by_id.get(pid, ()):
+            if hit.score < 0.86 or hit.rule_id in _BACKFILL_EXCLUDED_RULES:
+                continue
+            if len(hit.tactics) != 1 and hit.rule_id not in _BACKFILL_MULTI_TA_PRIMARY_RULES:
+                continue
+            prim, _ = hit_primary_and_secondary(hit)
+            if prim and prim in VALID_ATTACK_V19_TACTICS:
+                strong_by_ta[prim].append((hit.score, pid))
+    for ta, scored in sorted(strong_by_ta.items()):
+        if ta in out:
+            continue
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        ranked = [pid for _, pid in scored]
+        sem_ids = semantic_pool.get(ta, [])
+        picked = select_diverse_evidence(
+            ranked,
+            events_by_id=events_by_id,
+            fallback_pool=sem_ids,
+            preferred_ids=(set(ranked) | set(sem_ids)) or None,
+            pid_to_cluster=pid_to_cluster,
+            limit=ta_evidence_limit,
+        )
+        if picked:
+            out[ta] = picked
 
 
 def _step_bucket(ev: NormalizedEvent) -> tuple[str, str, int]:
@@ -319,6 +359,16 @@ def calibrate_llm_tactics(
         if picked:
             out[ta] = picked
 
+    _backfill_strong_anchor_tactics(
+        out,
+        confirmed_ids=confirmed_ids,
+        events_by_id=events_by_id,
+        rule_hits_by_id=rule_hits_by_id,
+        semantic_pool=semantic_pool,
+        ta_evidence_limit=ta_evidence_limit,
+        pid_to_cluster=pid_to_cluster,
+    )
+
     if not out:
         out = _fallback_tactics(
             primary_rule_tactics_map=primary_rule_tactics_map,
@@ -434,9 +484,9 @@ def aggregate_voted_tactics(
             votes >= general_vote_thresh and avg_conf >= 0.82 and max_same_non_term >= 2
         )
         if has_primary_rule or has_exec_anchor:
-            passed = votes >= rule_vote_thresh or (n_samples == 3 and votes == 1 and avg_conf >= 0.80)
+            passed = votes >= rule_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.80)
         elif has_support:
-            passed = votes >= general_vote_thresh
+            passed = votes >= general_vote_thresh or (n_samples == 2 and votes >= 1 and avg_conf >= 0.85)
         elif has_focused_model_consensus:
             passed = True
         else:
@@ -478,6 +528,16 @@ def aggregate_voted_tactics(
         )
         if picked:
             out[ta] = picked
+
+    _backfill_strong_anchor_tactics(
+        out,
+        confirmed_ids=confirmed_ids,
+        events_by_id=events_by_id,
+        rule_hits_by_id=rule_hits_by_id,
+        semantic_pool=semantic_pool,
+        ta_evidence_limit=ta_evidence_limit,
+        pid_to_cluster=pid_to_cluster,
+    )
 
     if not out:
         out = _fallback_tactics(

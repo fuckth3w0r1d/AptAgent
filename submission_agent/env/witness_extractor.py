@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from submission_agent.env.models import cluster_core_ids
 from submission_agent.schema import (
     SKELETON_EVENT_TYPES,
     TERM_EVENT_TYPES,
@@ -135,13 +136,32 @@ _NOISY_CACHE_MARKERS = (
     "/windows/servicestate/",
     "/usoprivate/",
     "/powershell/startupprofiledata-",
+    "/powershell/moduleanalysiscache",
     "/recent/customdestinations/",
     "/clr_v4.0/usagelogs/",
     "/wmi/rtbackup/",
     "-sigs/",
     "mousocoreworker",
 )
-_NOISY_FILE_WRITE_EXTS = (".tmp", ".temp", ".cs", ".cmdline", ".out", ".err", ".pdb", ".etl", ".log")
+_BENIGN_REMOTE_THREAD_CALLERS = frozenset(
+    {
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "dllhost.exe",
+        "searchindexer.exe",
+        "taskhostw.exe",
+        "wmiprvse.exe",
+        "dwm.exe",
+        "microsoftedgeupdate.exe",
+        "googleupdate.exe",
+    }
+)
+_NOISY_FILE_WRITE_EXTS = (".pdb", ".etl", ".cmdline", ".err")
+_COMPILER_IMAGE_BASES = frozenset({"csc.exe", "cvtres.exe", "vbc.exe", "msbuild.exe"})
+_COMPILER_TEMP_EXTS = (".tmp", ".out", ".cs", ".pdb", ".etl", ".cmdline", ".err")
 _NOISY_CORE_DLL_BASES = frozenset(
     {
         "ntdll.dll",
@@ -154,7 +174,7 @@ _NOISY_CORE_DLL_BASES = frozenset(
     }
 )
 _INFRA_INT_PORTS = frozenset({"53", "88", "123", "135", "137", "138", "389", "636", "3268", "3269"})
-_CORE_LATERAL_PORTS = frozenset({"22", "139", "445", "3389", "5985", "5986"})
+_CORE_LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
 _SENSITIVE_5145_MARKERS = ("admin$", "c$", "ipc$", "sysvol", ".exe", ".dll", ".ps1", ".bat", "psexec", "ntds", "lsass")
 _NON_TERM_SKELETON_TYPES = SKELETON_EVENT_TYPES - TERM_EVENT_TYPES
 _USER_DROP_SUBDIRS = frozenset({"temp", "tmp", "downloads", "public", "desktop"})
@@ -293,10 +313,28 @@ def classify_process_events(
                 _add_ambient(aid)
             continue
         if aev.event_type == "Sysmon:22":
-            if graph.is_rare_ext_domain(aev.domain):
+            dom_low = (aev.domain or "").strip().lower().rstrip(".")
+            is_local_dom = (
+                not dom_low
+                or dom_low == "localhost"
+                or "." not in dom_low
+                or dom_low.endswith((".local", ".internal", ".lan", ".home", ".arpa"))
+            )
+            if graph.is_rare_ext_domain(aev.domain) or (
+                not is_container
+                and not is_local_dom
+                and (node.is_create_seed or node.has_novel_image or bool(node.rule_hits))
+                and aid in graph.novelty_scores
+            ):
                 _add_core(aid)
             else:
                 _add_ambient(aid)
+            continue
+        if aev.event_type in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"} and (
+            path_basename(aev.image_path) in _BENIGN_REMOTE_THREAD_CALLERS
+            or img_base in _BENIGN_REMOTE_THREAD_CALLERS
+        ):
+            _add_ambient(aid)
             continue
         if aev.event_type in _CORE_DIRECT_TYPES:
             _add_core(aid)
@@ -324,14 +362,24 @@ def classify_process_events(
             )
             is_noisy_write_ext = bool(
                 npath
+                and not node.has_novel_image
+                and not node.rule_hits
                 and aev.event_type in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}
                 and npath.endswith(_NOISY_FILE_WRITE_EXTS)
+            )
+            is_compiler_temp = bool(
+                npath
+                and img_base in _COMPILER_IMAGE_BASES
+                and not node.rule_hits
+                and ("/temp/" in npath or "/tmp/" in npath)
+                and npath.endswith(_COMPILER_TEMP_EXTS)
             )
             is_noisy_cache = bool(
                 npath
                 and (
                     is_self_or_sys_read
                     or is_noisy_write_ext
+                    or is_compiler_temp
                     or any(m in npath for m in _NOISY_CACHE_MARKERS)
                     or is_same_vendor_non_exec
                     or (
@@ -396,15 +444,24 @@ def classify_process_events(
         if (mtgt := norm_path(mev.target_path)) and mtgt.startswith(_SYS_LIB_PREFIXES)
     )
     selective_sysmon7 = 0 < sysmon7_sys_count <= 8 and total_sys_mods <= 12
-    startup_sys_mods: list[tuple[int, float, str]] = []
+    is_novel_attack_proc = not is_container and node.has_novel_image
+    startup_sys_mods: list[tuple[int, int, float, str]] = []
     for mev in node.module_events:
         if mev.physical_id in graph.rule_hits_by_id:
             _add_core(mev.physical_id)
             continue
-        if mev.source_type == "sysmon" and is_noisy_core_module_load(node.image, mev.target_path):
-            _add_ambient(mev.physical_id)
-            continue
         tgt_norm = norm_path(mev.target_path)
+        near_create = (
+            node.create_ts is not None
+            and mev.timestamp is not None
+            and -1.0 <= (mev.timestamp - node.create_ts) <= 5.0
+        )
+        is_noisy_core = mev.source_type == "sysmon" and is_noisy_core_module_load(node.image, mev.target_path)
+        if is_noisy_core:
+            is_self_or_ni = bool(tgt_norm and ((img_norm and tgt_norm == img_norm) or tgt_norm.endswith(".ni.dll")))
+            if is_self_or_ni or not (is_novel_attack_proc and near_create and total_sys_mods < 10):
+                _add_ambient(mev.physical_id)
+                continue
         is_sys_lib = bool(
             tgt_norm
             and (tgt_norm.startswith(_SYS_LIB_PREFIXES) or _is_same_vendor_bundle_path(node.image, tgt_norm))
@@ -412,26 +469,21 @@ def classify_process_events(
         if not is_sys_lib:
             _add_core(mev.physical_id)
             continue
-        if selective_sysmon7 and (mev.source_type == "sysmon" or tgt_norm in node.sysmon7_targets):
+        if not is_noisy_core and selective_sysmon7 and (mev.source_type == "sysmon" or tgt_norm in node.sysmon7_targets):
             _add_core(mev.physical_id)
             continue
         if total_sys_mods >= 10:
             _add_ambient(mev.physical_id)
             continue
-        near_create = (
-            node.create_ts is not None
-            and mev.timestamp is not None
-            and -1.0 <= (mev.timestamp - node.create_ts) <= 5.0
-        )
         if near_create:
             in_sysmon = 0 if (tgt_norm in node.sysmon7_targets or mev.source_type == "sysmon") else 1
             delta = abs((mev.timestamp or 0.0) - (node.create_ts or 0.0))
-            startup_sys_mods.append((in_sysmon, delta, mev.physical_id))
+            startup_sys_mods.append((1 if is_noisy_core else 0, in_sysmon, delta, mev.physical_id))
         else:
             _add_ambient(mev.physical_id)
 
-    startup_sys_mods.sort(key=lambda item: (item[0], item[1], item[2]))
-    for idx, (_, _, mpid) in enumerate(startup_sys_mods):
+    startup_sys_mods.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    for idx, (_, _, _, mpid) in enumerate(startup_sys_mods):
         if idx < 4:
             _add_core(mpid)
         else:
@@ -449,15 +501,27 @@ def classify_process_events(
     include_all_flows = (
         not is_container
         and not busy_flows
-        and (node.is_create_seed or any(h.score >= 0.85 for h in node.rule_hits))
+        and (node.is_create_seed or node.has_novel_image or any(h.score >= 0.85 for h in node.rule_hits))
     )
     for fev in node.flow_events:
         has_flow_rule = fev.physical_id in graph.rule_hits_by_id
         dst_cls = ip_class(fev.dst_ip)
         dst_port_num = safe_int(fev.dst_port)
-        is_routine_local_or_infra = not has_flow_rule and (
-            dst_cls == "local"
-            or (dst_cls == "int" and (fev.dst_port in _INFRA_INT_PORTS or dst_port_num >= 49152))
+        dst_low = (fev.dst_ip or "").strip().lower()
+        is_loopback_or_linklocal = dst_cls == "local" or dst_low.startswith("fe80:")
+        is_routine_local_or_infra = (
+            not has_flow_rule
+            and (
+                (is_loopback_or_linklocal and not node.has_novel_image)
+                or (
+                    not include_all_flows
+                    and (is_container or busy_flows)
+                    and (
+                        dst_cls == "local"
+                        or (dst_cls == "int" and (fev.dst_port in _INFRA_INT_PORTS or dst_port_num >= 49152))
+                    )
+                )
+            )
         )
         if is_routine_local_or_infra:
             _add_ambient(fev.physical_id)
@@ -539,11 +603,7 @@ def cap_physical_ids(
     explicit_include = set(extra_ids) | set(must_keep_ids)
 
     for c in clusters:
-        source_ids = (
-            c.core_witness_ids
-            if (use_core_witness_only and c.core_witness_ids)
-            else c.event_ids
-        )
+        source_ids = cluster_core_ids(c) if use_core_witness_only else c.event_ids
         c_ids = [pid for pid in source_ids if pid not in excluded_pids]
         if use_core_witness_only and c.ambient_ids and explicit_include:
             for pid in c.ambient_ids:

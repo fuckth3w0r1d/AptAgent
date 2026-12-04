@@ -13,7 +13,7 @@ from submission_agent.env.templates import (
     build_template_key,
     hash_template,
 )
-from submission_agent.env.witness_extractor import classify_process_events
+from submission_agent.env.witness_extractor import classify_process_events, cluster_core_ids
 from submission_agent.schema import (
     LATERAL_PORTS,
     decode_ps_encoded_command,
@@ -410,11 +410,7 @@ class ForensicToolbox:
 
         off = max(0, int(offset))
         lim = max(1, min(40, int(limit)))
-        source_ids = (
-            cluster.event_ids
-            if include_ambient or not cluster.core_witness_ids
-            else cluster.core_witness_ids
-        )
+        source_ids = cluster.event_ids if include_ambient else cluster_core_ids(cluster)
         total = len(source_ids)
         sliced = source_ids[off : off + lim]
         before_ev = len(self.basket.alias_to_pid)

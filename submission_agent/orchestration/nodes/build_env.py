@@ -4,6 +4,7 @@ import time
 
 from submission_agent.env.baseline import CrossScenarioBaseline
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
+from submission_agent.env.models import cluster_core_ids
 from submission_agent.env.witness_extractor import cap_physical_ids
 from submission_agent.llm.router import ModelRouter
 from submission_agent.orchestration.cluster_selection import select_deterministic_clusters
@@ -34,7 +35,7 @@ def emit_deterministic_prediction(
         )
     pid_to_cluster: dict[str, str] = {}
     for c in chosen:
-        for pid in c.core_witness_ids or c.event_ids:
+        for pid in cluster_core_ids(c):
             if pid not in pid_to_cluster:
                 pid_to_cluster[pid] = c.cluster_id
     final_ids = cap_physical_ids(
@@ -66,7 +67,7 @@ def _select_initial_clusters_and_strong(
     max_clusters: int,
     max_events: int,
 ) -> tuple[bool, list[EntityCluster], list[EntityCluster]]:
-    total_core = sum(len(c.core_witness_ids or c.event_ids) for c in graph.clusters)
+    total_core = sum(len(cluster_core_ids(c)) for c in graph.clusters)
     is_compact = 0 < len(graph.clusters) <= 4 and total_core <= max_events
     initial_clusters = (
         list(graph.clusters)
@@ -77,7 +78,8 @@ def _select_initial_clusters_and_strong(
     strong_signal = [
         c
         for c in graph.clusters
-        if c.cadence_tag != "PERIODIC_BG"
+        if cluster_core_ids(c)
+        and c.cadence_tag != "PERIODIC_BG"
         and (
             c.max_rule_score >= 0.90
             or (
@@ -131,7 +133,7 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
     state.ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
     state.max_physical_ids = int(out_cfg.get("max_physical_ids", 260))
     state.max_clusters = int(ctx.config.harness.get("max_clusters_in_prompt", 75))
-    state.max_events = int(ctx.config.harness.get("max_events_in_adjudicator", 120))
+    state.max_events = int(ctx.config.harness.get("max_events_in_adjudicator", 160))
     state.rem_budget = max(0.0, float(ctx.scenario_budget_cny))
     state.scenario_deadline = (
         float(ctx.scenario_deadline)
