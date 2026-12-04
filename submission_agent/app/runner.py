@@ -212,11 +212,68 @@ def run_scenarios(
     failures = 0
     run_meta: dict[str, dict[str, Any]] = {}
 
+    def _estimate_graph_complexity_weight(prebuilt: ScenarioEntityGraph | None) -> float:
+        if prebuilt is None:
+            return 1.0
+        if not prebuilt.clusters:
+            return 0.65
+        strong = [
+            c
+            for c in prebuilt.clusters
+            if c.cadence_tag != "PERIODIC_BG"
+            and (c.max_rule_score >= 0.84 or (c.max_rule_score >= 0.78 and c.has_novel_image))
+        ]
+        if not strong:
+            return 0.85
+        hosts = {
+            h
+            for c in strong[:8]
+            for h in c.hosts
+            if h and not prebuilt.is_sensor_host(h)
+        }
+        top_core = sum(len(c.core_witness_ids or c.event_ids) for c in strong[:6])
+        if len(hosts) >= 2 or len(strong) >= 4 or top_core >= 100:
+            return 1.20
+        if len(strong) <= 2 and top_core <= 45 and len(hosts) <= 1:
+            return 0.90
+        return 1.0
+
     def _run_one(idx: int, name: str, index_path: Path, data_dir: Path) -> tuple[str, bool, dict[str, Any]]:
         nonlocal remaining_counter, unstarted_counter, completed_spent_cny
         target_dir = answer_root / name
         scenario_spent_reported = 0.0
         ctx: ScenarioRunContext | None = None
+        with state_lock:
+            remaining_preview = max(1, remaining_counter)
+        scenario_time_limit = budget.allocate_scenario_time_seconds(
+            remaining_preview,
+            scenario_workers=scenario_workers,
+        )
+        scenario_start = time.monotonic()
+        scenario_deadline = min(
+            budget.deadline_monotonic - 5.0,
+            scenario_start + scenario_time_limit,
+        )
+        prebuilt_graph: ScenarioEntityGraph | None = None
+        prebuilt_graph_s = 0.0
+        if (
+            graph_pool is not None
+            and index_path.is_file()
+            and index_path.stat().st_size >= _PROCESS_GRAPH_MIN_INDEX_BYTES
+        ):
+            rem_slice = max(0.0, scenario_deadline - time.monotonic())
+            graph_budget_s = max(15.0, min(rem_slice - 5.0, scenario_time_limit * 0.65))
+            try:
+                fut = graph_pool.submit(
+                    _build_graph_worker,
+                    (name, str(index_path), str(data_dir), baseline.slice_for_scenario(name), graph_budget_s),
+                )
+                prebuilt_graph, prebuilt_graph_s = fut.result()
+            except Exception as err:
+                logger.warning("[%s] 进程池构图失败，回退至线程内构图: %s", name, err)
+                prebuilt_graph = None
+                prebuilt_graph_s = 0.0
+        comp_weight = _estimate_graph_complexity_weight(prebuilt_graph)
         with state_lock:
             remaining = max(1, remaining_counter)
             unstarted = max(1, unstarted_counter)
@@ -229,47 +286,21 @@ def run_scenarios(
                 default_per_scenario_cny=cfg.per_scenario_budget_cny,
                 available_pool_cny=uncommitted_pool,
                 scenario_workers=scenario_workers,
+                complexity_weight=comp_weight,
             )
             active_allocs[name] = scenario_budget
             unstarted_counter = max(0, unstarted_counter - 1)
-        scenario_time_limit = budget.allocate_scenario_time_seconds(
-            remaining,
-            scenario_workers=scenario_workers,
-        )
-        scenario_start = time.monotonic()
-        scenario_deadline = min(
-            budget.deadline_monotonic - 5.0,
-            scenario_start + scenario_time_limit,
-        )
         try:
             logger.info(
-                "[%d/%d] scenario=%s budget=%.4f CNY time_slice=%.0fs tier=%d",
+                "[%d/%d] scenario=%s budget=%.4f CNY (w=%.2f) time_slice=%.0fs tier=%d",
                 idx + 1,
                 total,
                 name,
                 scenario_budget,
+                comp_weight,
                 scenario_time_limit,
                 budget.execution_tier(remaining, scenario_workers=scenario_workers),
             )
-            prebuilt_graph: ScenarioEntityGraph | None = None
-            prebuilt_graph_s = 0.0
-            if (
-                graph_pool is not None
-                and index_path.is_file()
-                and index_path.stat().st_size >= _PROCESS_GRAPH_MIN_INDEX_BYTES
-            ):
-                rem_slice = max(0.0, scenario_deadline - time.monotonic())
-                graph_budget_s = max(15.0, min(rem_slice - 5.0, scenario_time_limit * 0.65))
-                try:
-                    fut = graph_pool.submit(
-                        _build_graph_worker,
-                        (name, str(index_path), str(data_dir), baseline.slice_for_scenario(name), graph_budget_s),
-                    )
-                    prebuilt_graph, prebuilt_graph_s = fut.result()
-                except Exception as err:
-                    logger.warning("[%s] 进程池构图失败，回退至线程内构图: %s", name, err)
-                    prebuilt_graph = None
-                    prebuilt_graph_s = 0.0
 
             ctx = ScenarioRunContext(
                 scenario_name=name,

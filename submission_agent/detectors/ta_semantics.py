@@ -252,7 +252,14 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
     ua_low = str(ev.extra.get("user_agent") or "").lower()
     img_base = path_basename(ev.image_path)
 
-    if src in {"web_access", "zeek_http"} and any(tok in ua_low for tok in _SCANNER_UA_TOKENS):
+    if (
+        (src in {"web_access", "zeek_http"} and any(tok in ua_low for tok in _SCANNER_UA_TOKENS))
+        or (
+            src == "zeek_conn"
+            and ip_class(ev.src_ip) == "ext"
+            and str(ev.extra.get("conn_state") or "").upper() in {"S0", "REJ", "RSTO", "RSTOS0"}
+        )
+    ):
         tactics.append("TA0043")
 
     if et in _EXEC_EVENT_TYPES:
@@ -304,13 +311,38 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
         or "chmod u+s" in cmd_low
         or "/etc/sudoers" in cmd_low
         or et in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}
+        or img_base in {"fodhelper.exe", "eventvwr.exe", "computerdefaults.exe", "sdclt.exe", "slui.exe"}
+        or any(tok in cmd_low for tok in ("getsystem", "token::elevate", "sedebugprivilege", "seimpersonateprivilege", "ms-settings\\shell\\open\\command"))
     ):
         tactics.append("TA0004")
 
+    is_writable_or_staging_dll = any(
+        tok in tgt_low
+        for tok in (
+            "\\users\\",
+            "\\appdata\\",
+            "\\temp\\",
+            "\\tmp\\",
+            "\\downloads\\",
+            "\\public\\",
+            "\\programdata\\",
+            "\\windows\\adfs\\",
+            "/tmp/",
+            "/dev/shm/",
+            "/var/tmp/",
+        )
+    )
+    is_unsigned_dll = str(ev.extra.get("Signed") or "").strip().lower() == "false"
+    is_gac_or_defender = any(
+        tok in tgt_low
+        for tok in ("\\windows defender\\", "\\microsoft.net\\", "\\assembly\\", "\\winsxs\\", "\\windowsapps\\")
+    )
     is_sideload_mod = (
         et in {"eCAR:MODULE:LOAD", "Sysmon:7"}
         and bool(tgt_low)
         and not tgt_low.startswith(("c:\\windows\\system32\\", "c:\\windows\\syswow64\\", "c:\\program files"))
+        and not is_gac_or_defender
+        and (is_writable_or_staging_dll or is_unsigned_dll)
     )
     is_artifact_del = et == "eCAR:FILE:DELETE" and any(tok in tgt_low for tok in ("bash_history", "\\var\\log\\", ".evtx"))
     orig_fn = str(ev.extra.get("OriginalFileName") or "").strip().lower()
@@ -382,12 +414,31 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
     ):
         tactics.append("TA0010")
 
+    is_routine_pkg_ext = img_base in {
+        "msiexec.exe",
+        "trustedinstaller.exe",
+        "wuauclt.exe",
+        "apt",
+        "apt-get",
+        "yum",
+        "dnf",
+        "pip",
+        "pip3",
+        "npm",
+        "cargo",
+        "git",
+        "dpkg",
+    }
     is_non_browser_ext = (
-        (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and img_base not in _BROWSER_BASES)
+        (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and img_base not in _BROWSER_BASES and not is_routine_pkg_ext)
         or (src.startswith("zeek_") and src not in {"zeek_smtp", "zeek_dns"})
         or et == "WinBits:59"
     )
-    if (is_non_browser_ext and ip_class(ev.dst_ip) == "ext" and not is_big_ext_upload) or src == "zeek_x509":
+    pipe_low = str(ev.extra.get("PipeName") or ev.target_path or "").strip().lower()
+    is_c2_pipe = et in {"Sysmon:17", "Sysmon:18"} and any(
+        sig in pipe_low for sig in ("msagent_", "msse-", "postex_", "status_", "mojo.5688.8052")
+    )
+    if (is_non_browser_ext and ip_class(ev.dst_ip) == "ext" and not is_big_ext_upload) or src == "zeek_x509" or is_c2_pipe:
         tactics.append("TA0011")
 
     if any(tok in cmd_low for tok in _IMPACT_CMD_TOKENS):

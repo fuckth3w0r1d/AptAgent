@@ -20,7 +20,6 @@ class TestRunnerContract(unittest.TestCase):
             data_root = root / "data_root"
             answer_root = root / "answer_root"
 
-            # Scenario 1: Attack with cross-source eCAR + Sysmon records on same host/pid/ts
             s1 = data_root / "scenario_attack"
             s1_host = s1 / "data" / "WKS-01.example.local"
             s1_host.mkdir(parents=True)
@@ -103,7 +102,6 @@ class TestRunnerContract(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Scenario 2: Purely benign scenario
             s2 = data_root / "scenario_benign"
             s2_host = s2 / "data" / "SRV-01.example.local"
             s2_host.mkdir(parents=True)
@@ -135,15 +133,12 @@ class TestRunnerContract(unittest.TestCase):
             self.assertTrue(pred_s1_path.is_file())
             self.assertTrue(pred_s2_path.is_file())
 
-            # Check no extra files were written to ANSWER_PATH
             top_entries = sorted(p.name for p in answer_root.iterdir())
             self.assertEqual(top_entries, ["done.txt", "scenario_attack", "scenario_benign"])
 
-            # Verify benign scenario yields clean empty prediction
             pred_s2 = json.loads(pred_s2_path.read_text(encoding="utf-8"))
             self.assertEqual(pred_s2, {"ta_physical_ids": {}, "physical_id_set": []})
 
-            # Score attack scenario with official v2 scorer
             report = evaluate_files(gold_s1, pred_s1_path)
             self.assertEqual(report["status"], "ok")
             self.assertAlmostEqual(report["score"], 100.0, places=4)

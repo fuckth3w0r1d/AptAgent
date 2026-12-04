@@ -47,6 +47,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
 
     sample_outputs: list[Any] = []
     if t_count >= 1 and router is not None:
+        ledger_sum = state.ledger.render_compact_summary()
         msgs_with_draft = build_ta_specialist_messages(
             graph=graph,
             basket=basket,
@@ -54,6 +55,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             attack_summary=attack_summary,
             draft_tactics=draft_tactics,
             pid_to_clusters=toolbox.pid_to_clusters,
+            ledger_summary=ledger_sum,
             max_events=160,
             include_draft=True,
         )
@@ -67,6 +69,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 attack_summary=attack_summary,
                 draft_tactics=draft_tactics,
                 pid_to_clusters=toolbox.pid_to_clusters,
+                ledger_summary=ledger_sum,
                 max_events=160,
                 include_draft=False,
             )
@@ -76,13 +79,13 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft]
 
         use_strong_glm = state.tier == 1 and rem_b >= 0.16 and rem_s >= 50.0
-        use_dual_glm = use_strong_glm and rem_b >= 0.22
+        use_dual_glm = use_strong_glm and rem_b >= 0.36 and len(confirmed_ids) <= 85
         glm_slot = ("glm-5.3", "hy4", "glm-5.3-flash") if use_strong_glm else ("hy4", "glm-5.3-flash", "deepseek-v4.1-flash")
         hy4_slot = ("hy4", "deepseek-v4.1-flash", "glm-5.3") if use_strong_glm else ("deepseek-v4.1-flash", "hy4", "glm-5.3-flash")
         fifth_slot = (
-            ("glm-5.3", "deepseek-v4.1-flash", "hy4")
+            ("glm-5.3", "hy4", "deepseek-v4.1-flash")
             if use_dual_glm
-            else ("deepseek-v4.1-flash", "glm-5.3-flash", "hy4")
+            else ("hy4", "deepseek-v4.1-flash", "glm-5.3-flash")
         )
         slot_prefs = [
             ("deepseek-v4.1-flash",),
@@ -104,23 +107,34 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
 
         def _ta_slot(idx: int) -> Any:
             mdl = panel[idx] if idx < len(panel) else None
-            res = router.call_structured(
-                role="ta_specialist",
-                messages=batches[idx],
-                model=mdl,
-                effort_override="low",
-                max_tokens_override=6144,
-                scenario_budget_remaining_cny=state.remaining_budget(),
-                max_wait_seconds=65.0,
-                deadline=stage_deadline,
-                scenario_name=graph.scenario_name,
-                allow_fallback=True,
-                allow_repair=True,
+            slot_reserve = state.reserve_scenario_budget(
+                0.055 if (mdl and "glm-5.3" in mdl.lower() and "flash" not in mdl.lower()) else 0.02
             )
-            state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
-            if res.ok and isinstance(res.data, dict) and res.data.get("tactics") is not None:
-                return res.data.get("tactics")
-            return None
+            try:
+                res = router.call_structured(
+                    role="ta_specialist",
+                    messages=batches[idx],
+                    model=mdl,
+                    effort_override="low",
+                    max_tokens_override=6144,
+                    scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
+                    max_wait_seconds=65.0,
+                    deadline=stage_deadline,
+                    scenario_name=graph.scenario_name,
+                    allow_fallback=True,
+                    allow_repair=True,
+                )
+                state.record_llm_usage(
+                    res.cost_cny,
+                    calls=1 if res.response is not None else 0,
+                    released_reservation=slot_reserve,
+                )
+                if res.ok and isinstance(res.data, dict) and res.data.get("tactics") is not None:
+                    return res.data.get("tactics")
+                return None
+            except Exception:
+                state.release_scenario_budget(slot_reserve)
+                raise
 
         raw_outs = run_parallel_slots(len(batches), _ta_slot, default_on_error=None)
         sample_outputs.extend(val for val in raw_outs if val is not None)

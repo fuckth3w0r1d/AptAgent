@@ -388,12 +388,14 @@ def apply_smb_ad_and_slow_session_bridges(
                         )
 
     for (dst_h, src_ip), login_pids in graph.logins_by_host_src_ip.items():
-        src_h = graph.resolve_ip_host(src_ip)
-        if not src_h or src_h == dst_h or graph.is_sensor_host(src_h) or graph.is_sensor_host(dst_h):
+        if graph.is_sensor_host(dst_h):
             continue
         for lpid in login_pids:
             lev = graph.events.get(lpid)
             if lev is None or lev.timestamp is None:
+                continue
+            src_h = graph.resolve_ip_host(src_ip, lev.timestamp)
+            if not src_h or src_h == dst_h or graph.is_sensor_host(src_h):
                 continue
             su = short_user(lev.user)
             if not su:

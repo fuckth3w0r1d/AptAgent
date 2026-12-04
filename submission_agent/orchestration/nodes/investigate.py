@@ -53,15 +53,25 @@ def _record_ledger_claims(state: InvestigationState, data: dict[str, Any]) -> No
 
 
 def _record_baseline_outputs(state: InvestigationState, rendered_text: str) -> None:
-    for raw_line in rendered_text.splitlines():
-        line = raw_line.strip()
+    lines = rendered_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx].strip()
         if not line.startswith("get_entity_baseline(") or line.startswith("get_entity_baseline error"):
+            idx += 1
             continue
         end_idx = line.find(")")
+        block_parts = [line]
+        idx += 1
+        while idx < len(lines) and (lines[idx].startswith("  ") or lines[idx].startswith("\t")):
+            detail = lines[idx].strip()
+            if detail:
+                block_parts.append(detail)
+            idx += 1
         if end_idx > len("get_entity_baseline("):
             key = line[len("get_entity_baseline(") : end_idx].strip()
             if key:
-                state.ledger.record_entity_baseline(key[:120], line[:240])
+                state.ledger.record_entity_baseline(key[:120], " | ".join(block_parts)[:420])
 
 
 def _is_complex_investigation(
@@ -218,6 +228,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
     did_companion_expand = False
     did_benign_nudge = False
     did_sparse_followup = False
+    did_turn0_retry = False
     best_attack = initial_best_attack
     is_finalizing_turn = False
 
@@ -229,18 +240,18 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
     )
     primary_model = lead_model[0] if lead_model else None
 
-    for _ in range(max_tool_turns + 4):
+    for _ in range(max_tool_turns + 5):
         rem_s = state.remaining_seconds()
         if rem_s <= 16.0 or state.remaining_budget() < 0.01:
             break
-        effort = "low"
+        effort = "none" if (did_turn0_retry and tool_turns == 0) else "low"
         max_toks = 6144 if is_finalizing_turn else 4096
         timeout_s = 85.0 if is_finalizing_turn else 70.0
         turn_model = primary_model
         if (
             is_finalizing_turn
             and state.tier == 1
-            and state.remaining_budget() >= 0.35
+            and state.remaining_budget() >= 0.55
             and rem_s >= 75.0
             and _is_complex_investigation(state, basket, preexpand_clusters or [], best_attack)
         ):
@@ -269,6 +280,15 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         )
         state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
         if not res.ok or not res.data:
+            if (
+                tool_turns == 0
+                and not did_turn0_retry
+                and state.remaining_seconds() >= 40.0
+                and state.remaining_budget() >= 0.05
+            ):
+                did_turn0_retry = True
+                logger.warning("[%s] Investigator turn-0 failed (%s); retrying with effort=none.", graph.scenario_name, res.error)
+                continue
             logger.warning("[%s] Investigator turn failed: %s", graph.scenario_name, res.error)
             break
 
@@ -278,7 +298,11 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
 
         if action == "query" and isinstance(calls, list) and calls:
             tool_min_rem = min(70.0, max(35.0, (state.ctx.scenario_time_limit_seconds or 300.0) * 0.22))
-            if tool_turns >= max_tool_turns or state.remaining_seconds() < tool_min_rem:
+            if (
+                tool_turns >= max_tool_turns
+                or state.remaining_seconds() < tool_min_rem
+                or (tool_turns >= 2 and state.remaining_budget() < 0.25)
+            ):
                 messages.append({"role": "assistant", "content": _serialize_turn(data)})
                 messages.append(
                     {
@@ -291,6 +315,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
 
             batch = toolbox.execute_batch(calls, max_calls=4, max_total_chars=12000)
             _record_baseline_outputs(state, batch.rendered_text)
+            _record_ledger_claims(state, data)
             tool_turns += 1
             messages.append({"role": "assistant", "content": _serialize_turn(data)})
             if batch.executed_calls == 0 and batch.cached_calls > 0:

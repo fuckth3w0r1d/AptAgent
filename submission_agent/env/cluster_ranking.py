@@ -572,6 +572,13 @@ def dedupe_and_rank_clusters(
                     rep.has_bare_ip_tls,
                     rep.search_text,
                 ) = build_cluster_member_index(core_evs)
+        is_c2_beacon_like = (
+            rep.has_self_signed_ip_cert
+            or rep.has_bare_ip_tls
+            or any(graph.is_rare_ext_ip(ip) for ip in rep.ext_ips)
+        )
+        if cadence_tag == "PERIODIC_BG" and is_c2_beacon_like:
+            cadence_tag = ""
         if cadence_tag:
             rep.cadence_tag = cadence_tag
             if rep.max_rule_score < 0.85 and not rep.has_novel_image:
@@ -952,8 +959,9 @@ def select_stratified_clusters(
             "bash_history",
             "syslog",
             "zeek_other",
+            "lotl_proc",
         )
-        direct_mods = frozenset(mod_order) - {"winsec_high", "zeek_other"}
+        direct_mods = frozenset(mod_order) - {"winsec_high", "zeek_other", "lotl_proc"}
         by_mod: dict[str, list[EntityCluster]] = defaultdict(list)
         for c in pool:
             if c.cluster_id in seen:
@@ -967,6 +975,13 @@ def select_stratified_clusters(
                 bucket_key = "winsec_high"
             if not bucket_key and any(m in _LOW_RULE_MODALITIES for m in c.modalities):
                 bucket_key = "zeek_other"
+            if (
+                not bucket_key
+                and c.cadence_tag != "PERIODIC_BG"
+                and (c.has_novel_image or c.max_novelty >= 0.72)
+                and any(m in {"ecar", "sysmon", "win_security"} for m in c.modalities)
+            ):
+                bucket_key = "lotl_proc"
             if bucket_key:
                 by_mod[bucket_key].append(c)
         for cands in by_mod.values():

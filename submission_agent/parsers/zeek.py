@@ -142,7 +142,17 @@ def parse_zeek_record(
         "client",
         "share_type",
         "domainname",
+        "hostname",
+        "server_dns_computer_name",
         "success",
+        "orig_fuids",
+        "resp_fuids",
+        "referrer",
+        "validation_status",
+        "issuer",
+        "auth_success",
+        "hassh",
+        "fuids",
     ):
         val = raw.get(key)
         if val not in (None, "", "-", []):

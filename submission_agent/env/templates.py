@@ -472,7 +472,7 @@ def build_template_key(
             self_signed = bool(subj and iss and subj == iss)
             cn_is_ip = bool(re.search(r"CN=(?:\d{1,3}\.){3}\d{1,3}\b", subj, re.IGNORECASE))
             if self_signed and cn_is_ip:
-                return "zeek:x509|self_signed_ip"
+                return f"zeek:x509|self_signed_ip|{subj.lower()[:60]}"
             tag = "self" if self_signed else "ca"
             return f"zeek:x509|{tag}|{_nt(subj, 100)}"
         if stream == "smtp":

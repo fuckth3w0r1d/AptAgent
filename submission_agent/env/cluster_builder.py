@@ -1117,6 +1117,37 @@ def collect_session_ancestors_and_logins(
     return ancestor_ids, login_ids
 
 
+_INJECT_BG_SOURCES = frozenset(
+    {"msmpeng.exe", "csrss.exe", "lsass.exe", "services.exe", "svchost.exe", "smss.exe", "wininit.exe", "wmiprvse.exe"}
+)
+
+
+def _bridge_process_injections(
+    graph: ScenarioEntityGraph,
+    seed_proc_keys: set[str],
+    dsu: DisjointSet,
+) -> None:
+    for src_pk, tgt_pk, ev_type in graph.proc_injection_edges:
+        if ev_type not in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}:
+            continue
+        if src_pk not in graph.procs or tgt_pk not in graph.procs:
+            continue
+        snode = graph.procs[src_pk]
+        tnode = graph.procs[tgt_pk]
+        src_strong = snode.has_novel_image or any(h.score >= 0.80 for h in snode.rule_hits)
+        tgt_strong = tnode.has_novel_image or any(h.score >= 0.80 for h in tnode.rule_hits)
+        if not src_strong and path_basename(snode.image) in _INJECT_BG_SOURCES:
+            continue
+        if not tgt_strong and path_basename(tnode.image) in (CONTAINER_BASENAMES | _INJECT_BG_SOURCES):
+            continue
+        if src_pk not in seed_proc_keys and tgt_pk not in seed_proc_keys:
+            continue
+        if src_strong or tgt_strong or (src_pk in seed_proc_keys and tgt_pk in seed_proc_keys):
+            seed_proc_keys.add(src_pk)
+            seed_proc_keys.add(tgt_pk)
+            dsu.union(f"P:{src_pk}", f"P:{tgt_pk}")
+
+
 def build_clusters(graph: ScenarioEntityGraph) -> None:
     seed_proc_keys: set[str] = {k for k, n in graph.procs.items() if n.has_signal()}
     claimed_event_ids: set[str] = set()
@@ -1124,6 +1155,7 @@ def build_clusters(graph: ScenarioEntityGraph) -> None:
 
     dsu = DisjointSet()
     _expand_seed_process_tree(graph, seed_proc_keys, dsu)
+    _bridge_process_injections(graph, seed_proc_keys, dsu)
     _attach_bash_and_sudo_context(graph, seed_proc_keys, claimed_event_ids)
     _merge_interactive_shell_siblings(graph, seed_proc_keys, dsu)
     weak_read_procs, file_prods_by_host = _bridge_file_producers_and_drops(

@@ -49,7 +49,6 @@ def main() -> int:
     fp_sample = sorted(fp_ids)[: args.max_samples]
     fn_sample = sorted(fn_ids)[: args.max_samples]
 
-    # Hydrate events for FP + FN + gold steps for readable diagnostics
     inspect_ids = set(fp_sample) | set(fn_sample)
     for step_ids in gold["storyline_attack_steps"].values():
         inspect_ids.update(step_ids[:2])

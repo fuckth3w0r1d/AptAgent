@@ -71,6 +71,8 @@ class ChallengeOutcome:
     verdict: str = ""
     objections: list[str] = field(default_factory=list)
     exclude_pids: set[str] = field(default_factory=set)
+    confirmed_cluster_ids: list[str] = field(default_factory=list)
+    dropped_cluster_ids: list[str] = field(default_factory=list)
     conflict: bool = False
     summary: str = ""
 
@@ -127,6 +129,7 @@ class InvestigationState:
     llm_calls: int = 0
     spent_cny: float = 0.0
     rem_budget: float = 0.0
+    reserved_scenario_cny: float = 0.0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def remaining_seconds(self) -> float:
@@ -137,10 +140,28 @@ class InvestigationState:
 
     def remaining_budget(self) -> float:
         with self._lock:
-            return self.rem_budget
+            return max(0.0, self.rem_budget - self.reserved_scenario_cny)
 
-    def record_llm_usage(self, cost_cny: float, *, calls: int = 1) -> None:
+    def reserve_scenario_budget(self, amount_cny: float) -> float:
+        amt = max(0.0, float(amount_cny))
         with self._lock:
+            avail = max(0.0, self.rem_budget - self.reserved_scenario_cny)
+            if amt > avail:
+                return 0.0
+            self.reserved_scenario_cny += amt
+            return amt
+
+    def release_scenario_budget(self, amount_cny: float) -> None:
+        amt = max(0.0, float(amount_cny))
+        if amt <= 0.0:
+            return
+        with self._lock:
+            self.reserved_scenario_cny = max(0.0, self.reserved_scenario_cny - amt)
+
+    def record_llm_usage(self, cost_cny: float, *, calls: int = 1, released_reservation: float = 0.0) -> None:
+        with self._lock:
+            if released_reservation > 0.0:
+                self.reserved_scenario_cny = max(0.0, self.reserved_scenario_cny - released_reservation)
             self.llm_calls += max(0, int(calls))
             if cost_cny > 0.0:
                 self.spent_cny += cost_cny

@@ -683,12 +683,19 @@ class ForensicToolbox:
         total = len(scored)
         chosen = sorted(scored[:lim], key=lambda item: (item[1], item[2]))
 
+        alert_hosts = {
+            h.lower()
+            for c in self.graph.clusters
+            if c.cadence_tag != "PERIODIC_BG" and (c.max_rule_score >= 0.75 or c.has_novel_image)
+            for h in c.hosts
+            if h and not self.graph.is_sensor_host(h)
+        }
         related_cids: list[str] = []
         before_ev = len(self.basket.alias_to_pid)
         ips = sorted(self.graph.host_to_ips.get(h_key, ()))
         lines = [
             f"trace_lateral_links(host={h_key}, ips={','.join(ips[:3]) or '-'}) | "
-            f"matched {total} lateral/auth events (showing {len(chosen)}):"
+            f"matched {total} lateral/auth events (showing {len(chosen)}; routine flows to dst_host with no_alert are background unless corroborated on target):"
         ]
         for _, _, pid in chosen:
             ev = self.graph.events[pid]
@@ -701,7 +708,8 @@ class ForensicToolbox:
             if ev.dst_ip:
                 dst_h = self.graph.resolve_ip_host(ev.dst_ip, ev.timestamp)
                 if dst_h:
-                    peer_parts.append(f"dst_host={dst_h}")
+                    tag = "has_alert" if dst_h.lower() in alert_hosts else "no_alert"
+                    peer_parts.append(f"dst_host={dst_h}[{tag}]")
             peer_note = f" ({', '.join(peer_parts)})" if peer_parts else ""
             line = self.basket.format_event_line(pid, max_len=380, is_discovery=True, pid_to_clusters=self.pid_to_clusters)
             if line:

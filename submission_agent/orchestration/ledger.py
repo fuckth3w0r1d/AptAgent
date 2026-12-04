@@ -40,7 +40,6 @@ class InvestigationLedger:
         self.causal_links: list[CausalLinkClaim] = []
         self.entity_baselines: dict[str, str] = {}
         self.blindspot_findings: list[str] = []
-        self.notes: list[str] = []
 
     def add_hypothesis(self, hypothesis: StepHypothesis) -> None:
         self.hypotheses.append(hypothesis)
@@ -71,10 +70,6 @@ class InvestigationLedger:
         if finding:
             self.blindspot_findings.append(finding)
 
-    def add_note(self, note: str) -> None:
-        if note:
-            self.notes.append(note)
-
     def cited_aliases(self) -> set[str]:
         aliases: set[str] = set()
         for h in self.hypotheses:
@@ -92,17 +87,6 @@ class InvestigationLedger:
             pairs.add((lk.src_host, lk.dst_host))
             pairs.add((lk.dst_host, lk.src_host))
         return pairs
-
-    def all_core_aliases(self) -> list[str]:
-        ordered: list[str] = []
-        seen: set[str] = set()
-        for h in self.hypotheses:
-            for a in h.core_aliases:
-                norm = a.strip().upper()
-                if norm and norm not in seen:
-                    seen.add(norm)
-                    ordered.append(norm)
-        return ordered
 
     def render_compact_summary(self, *, max_items: int = 12) -> str:
         lines: list[str] = []

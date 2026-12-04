@@ -23,7 +23,6 @@ class TestParsers(unittest.TestCase):
             net_dir.mkdir(parents=True)
             bh_dir.mkdir(parents=True)
 
-            # 1. eCAR JSONL
             (host_dir / "ecar.json").write_text(
                 json.dumps(
                     {
@@ -45,7 +44,6 @@ class TestParsers(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 2. Sysmon XML (two events)
             (host_dir / "windows_event_sysmon.xml").write_text(
                 """<Events>
 <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
@@ -66,7 +64,6 @@ class TestParsers(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 3. Zeek DNS JSONL
             (net_dir / "dns.json").write_text(
                 json.dumps(
                     {
@@ -83,19 +80,16 @@ class TestParsers(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 4. Syslog RFC5424
             (data_dir / "LNX-01.example.local" / "syslog.log").write_text(
                 "<78>1 2023-12-29T15:00:02.000000Z LNX-01 sudo 555 - - alice : COMMAND=/bin/sh\n",
                 encoding="utf-8",
             )
 
-            # 5. Web access log
             (host_dir / "web_access.log").write_text(
                 '10.1.2.3 - - [29/Dec/2023:15:00:03 +0000] "POST /shell.php HTTP/1.1" 200 512 "-" "curl/8.0"\n',
                 encoding="utf-8",
             )
 
-            # 6. Multi-line bash history
             (bh_dir / "alice.bash_history").write_text(
                 "#1703862010\necho line1 \\\nline2\n#1703862020\nuname -a\n",
                 encoding="utf-8",
@@ -141,7 +135,6 @@ class TestParsers(unittest.TestCase):
             self.assertIn("line2", events["pr-bash-1"].command_line)
             self.assertEqual(events["pr-bash-2"].command_line, "uname -a")
 
-            # Targeted subset hydration
             subset = load_events_by_ids(index_path, data_dir, {"pr-dns", "pr-bash-2"})
             self.assertEqual(set(subset.keys()), {"pr-dns", "pr-bash-2"})
 

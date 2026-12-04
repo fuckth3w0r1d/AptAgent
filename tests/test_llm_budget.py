@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import unittest
 import urllib.error
+from email.message import Message
 from unittest import mock
 
 from submission_agent.config import parse_openai_models
@@ -42,7 +43,6 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
         self.assertEqual(chosen, "hy4-flash")
 
     def test_cost_calculation_matches_rule_example(self) -> None:
-        # Rule 2.4.2 example: hy4 with 247,228 input & 3,391 output ~= 1.544 CNY
         cost = estimate_cost_cny("hy4", 247_228, 3_391)
         self.assertAlmostEqual(cost, 1.544406, places=3)
 
@@ -84,7 +84,7 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
             url="http://localhost:9999/v1/chat/completions",
             code=400,
             msg="Bad Request",
-            hdrs=None,  # type: ignore[arg-type]
+            hdrs=Message(),
             fp=io.BytesIO(err_body),
         )
         with mock.patch("urllib.request.urlopen", side_effect=http_err) as mocked:

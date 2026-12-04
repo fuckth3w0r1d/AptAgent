@@ -41,14 +41,15 @@ def triage_node(state: InvestigationState) -> InvestigationState:
     message_batches: list[list[dict[str, str]]] = []
     for sample_idx in range(k):
         use_supp = (k >= 4 and sample_idx in {1, 2}) or (k == 3 and sample_idx == 1)
+        tail_seed = None if (sample_idx == 0 or (k >= 4 and sample_idx == 1)) else (17 + sample_idx * 31)
         msgs = build_triage_messages(
             graph=graph,
             basket=basket,
             initial_clusters=state.initial_clusters,
             is_compact=state.is_compact,
             pid_to_clusters=toolbox.pid_to_clusters,
-            max_compact_events=state.max_events,
-            shuffle_tail_seed=None if sample_idx == 0 else (17 + sample_idx * 31),
+            max_compact_events=min(state.max_events, 120),
+            shuffle_tail_seed=tail_seed,
             fixed_head=35,
             supplemental_focus=use_supp,
         )
@@ -74,8 +75,8 @@ def triage_node(state: InvestigationState) -> InvestigationState:
     def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
         mdl = panel[slot_idx] if slot_idx < len(panel) else None
         fam = model_family(mdl or "")
-        eff = "none" if (fam == FAMILY_DEEPSEEK and slot_idx == 1) else "low"
-        max_toks = 2048 if eff == "none" else 4096
+        eff = "none" if (fam == FAMILY_DEEPSEEK and slot_idx >= 1) else "low"
+        max_toks = 2048 if eff == "none" else 5120
         wait_cap = 32.0 if "glm-5.3-flash" in (mdl or "").lower() else 60.0
         res = router.call_structured(
             role="triage",

@@ -168,18 +168,18 @@ def select_diverse_evidence(
                 gain = 0.0
                 cid = pid_to_cluster.get(pid) if pid_to_cluster else None
                 if cid and cid not in used_clusters:
-                    gain += 3.0
-                if _step_bucket(ev) not in used_steps:
-                    gain += 3.2
-                if ev.source_type not in used_sources:
                     gain += 2.2
+                if _step_bucket(ev) not in used_steps:
+                    gain += 2.4
+                if ev.source_type not in used_sources:
+                    gain += 1.5
                 if ev.event_type not in TERM_EVENT_TYPES:
-                    gain += 1.0
+                    gain += 1.2
                 if anchor_ids and pid in anchor_ids:
-                    gain += 4.0 if not has_anchor else 1.0
+                    gain += 4.5 if not has_anchor else 1.5
                 if preferred_ids and pid in preferred_ids:
-                    gain += 0.6
-                gain += max(0.0, 0.35 - 0.04 * idx)
+                    gain += 1.4
+                gain += max(0.0, 1.2 - 0.15 * idx)
                 if gain > best_gain:
                     best_gain = gain
                     best_idx = idx
@@ -187,10 +187,21 @@ def select_diverse_evidence(
 
     if primary:
         first_idx = 0
-        for idx, pid in enumerate(primary):
-            if events_by_id[pid].event_type not in TERM_EVENT_TYPES:
-                first_idx = idx
-                break
+        non_term_indices = [
+            idx for idx, pid in enumerate(primary) if events_by_id[pid].event_type not in TERM_EVENT_TYPES
+        ]
+        if non_term_indices:
+            first_idx = non_term_indices[0]
+            if anchor_ids and primary[first_idx] not in anchor_ids:
+                for idx in non_term_indices[:5]:
+                    if primary[idx] in anchor_ids:
+                        first_idx = idx
+                        break
+            elif preferred_ids and primary[first_idx] not in preferred_ids:
+                for idx in non_term_indices[:4]:
+                    if primary[idx] in preferred_ids:
+                        first_idx = idx
+                        break
         _record_pick(primary[first_idx])
         rest_primary = primary[:first_idx] + primary[first_idx + 1 :]
         _fill_from(rest_primary)
@@ -537,7 +548,10 @@ def aggregate_voted_tactics(
             scores_map.keys(),
             key=lambda pid: (
                 1 if (pid in events_by_id and events_by_id[pid].event_type in TERM_EVENT_TYPES) else 0,
-                -mentions_map[pid],
+                -(
+                    mentions_map[pid]
+                    + (1.5 if pid in prim_set else (0.8 if pid in rule_set else (0.3 if pid in sem_set else 0.0)))
+                ),
                 -scores_map[pid],
                 0 if pid in prim_set else 1,
                 0 if pid in rule_set else 1,

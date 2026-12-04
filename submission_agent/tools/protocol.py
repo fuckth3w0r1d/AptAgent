@@ -44,14 +44,6 @@ class ToolRegistry:
     def tool_names(self) -> list[str]:
         return list(self._specs.keys())
 
-    def render_tool_docs(self, *, allowed_tools: set[str] | None = None) -> str:
-        lines: list[str] = []
-        for idx, (name, spec) in enumerate(self._specs.items(), start=1):
-            if allowed_tools is not None and name not in allowed_tools:
-                continue
-            lines.append(f"{idx}. {spec.signature} — {spec.description}")
-        return "\n".join(lines)
-
     def _canonical_cache_key(self, spec: ToolSpec, raw_args: dict[str, Any]) -> str:
         if spec.key_normalizer is not None:
             norm = spec.key_normalizer(raw_args)

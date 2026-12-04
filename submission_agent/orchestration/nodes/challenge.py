@@ -23,7 +23,7 @@ def _detect_challenge_trigger(state: InvestigationState) -> str:
     if 0 < state.triage.attack_votes < state.triage.total_valid:
         reasons.append("disputed_triage")
     if prop.verdict == "attack":
-        if not any(c.max_rule_score >= 0.78 for c in prop.confirmed_clusters):
+        if not any(c.max_rule_score >= 0.85 for c in prop.confirmed_clusters):
             reasons.append("zero_strong_rule_attack")
         hosts = {
             h
@@ -34,7 +34,8 @@ def _detect_challenge_trigger(state: InvestigationState) -> str:
         if len(hosts) >= 2:
             reasons.append("multi_host_proposal")
         if any(
-            c.cadence_tag == "PERIODIC_BG" or len(c.ambient_ids) > len(c.core_witness_ids)
+            c.cadence_tag == "PERIODIC_BG"
+            or (c.max_rule_score < 0.90 and len(c.ambient_ids) > 2 * max(1, len(c.core_witness_ids)))
             for c in prop.confirmed_clusters
         ):
             reasons.append("high_ambient_or_periodic")
@@ -132,10 +133,26 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     objections = [str(o).strip() for o in raw_objs if str(o).strip()] if isinstance(raw_objs, list) else []
     excl_pids = set(basket.resolve_aliases(data.get("exclude_event_aliases")))
     excl_aliases = sorted(basket.pid_to_alias[p] for p in excl_pids if p in basket.pid_to_alias)
+    target_cid_set = {c.cluster_id for c in target_clusters}
+    confirmed_cids: list[str] = []
+    dropped_cids: list[str] = []
+    if c_verdict == "attack" and isinstance(data.get("confirmed_clusters"), list):
+        kept_cs, _ = basket.resolve_clusters(data.get("confirmed_clusters"), allowed_ids=target_cid_set)
+        if kept_cs:
+            confirmed_cids = [c.cluster_id for c in kept_cs]
+            kept_cid_set = set(confirmed_cids)
+            dropped_cids = [c.cluster_id for c in target_clusters if c.cluster_id not in kept_cid_set]
     conflict = c_verdict != prop.verdict
     summary_parts = [f"challenger_model={res.model}", f"verdict={c_verdict}", f"trigger={trigger}"]
     if objections:
         summary_parts.append("objections=" + "; ".join(objections[:3]))
+    zero_rule_dropped = [
+        cid
+        for cid in dropped_cids
+        if (dc := graph.get_cluster(cid)) is not None and dc.max_rule_score < 0.75 and not dc.has_novel_image
+    ]
+    if zero_rule_dropped:
+        summary_parts.append(f"uncorroborated_bystander_clusters={zero_rule_dropped[:6]}")
     if excl_aliases:
         summary_parts.append(f"suggested_exclude_aliases={excl_aliases[:20]}")
     summary_str = " | ".join(summary_parts)
@@ -146,6 +163,8 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         verdict=c_verdict,
         objections=objections,
         exclude_pids=excl_pids,
+        confirmed_cluster_ids=confirmed_cids,
+        dropped_cluster_ids=dropped_cids,
         conflict=conflict,
         summary=summary_str,
     )

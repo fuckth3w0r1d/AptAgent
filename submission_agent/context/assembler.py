@@ -10,6 +10,7 @@ from submission_agent.context.prompts import (
     SYSTEM_BLINDSPOT_AUDIT_PROMPT,
     SYSTEM_CHALLENGE_PROMPT,
     SYSTEM_INVESTIGATOR_PROMPT,
+    SYSTEM_PRECISION_REFINER_PROMPT,
     SYSTEM_TA_SPECIALIST_PROMPT,
     SYSTEM_TRIAGE_PROMPT,
 )
@@ -651,6 +652,8 @@ def build_adjudicator_bundle(
     attack_summary: str,
     pid_to_clusters: dict[str, list[str]],
     challenge_summary: str = "",
+    ledger_summary: str = "",
+    baseline_stats: str = "",
     max_events: int = 180,
     include_groups: bool = False,
 ) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
@@ -667,6 +670,8 @@ def build_adjudicator_bundle(
         include_groups=include_groups,
     )
     challenge_block = f"\nBlue-team challenge review:\n{challenge_summary}\n" if challenge_summary else ""
+    ledger_block = f"\n<INVESTIGATION_LEDGER>\n{ledger_summary[:1000]}\n</INVESTIGATION_LEDGER>\n" if ledger_summary else ""
+    baseline_block = f"\n<BASELINE_STATS>\n{baseline_stats[:1600]}\n</BASELINE_STATS>\n" if baseline_stats else ""
     audit_cue = (
         'Audit this proposed attack for false positives, unrelated benign clusters, or clearly routine repeating background groups (cite G# in exclude_group_ids only when samples confirm benign noise). Return action="verdict" directly.'
         if include_groups
@@ -677,7 +682,9 @@ def build_adjudicator_bundle(
         f"Proposed attack summary: {attack_summary or '-'}\n"
         f"Proposed clusters: {[c.cluster_id for c in confirmed_clusters]}\n"
         f"Proposed extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
-        f"{challenge_block}\n"
+        f"{challenge_block}"
+        f"{ledger_block}"
+        f"{baseline_block}\n"
         f"<TELEMETRY_DATA>\n{bundle}\n</TELEMETRY_DATA>\n\n"
         f"{audit_cue}"
     )
@@ -700,6 +707,8 @@ def build_adjudicator_messages(
     attack_summary: str,
     pid_to_clusters: dict[str, list[str]],
     challenge_summary: str = "",
+    ledger_summary: str = "",
+    baseline_stats: str = "",
     max_events: int = 180,
 ) -> list[dict[str, str]]:
     msgs, _ = build_adjudicator_bundle(
@@ -711,10 +720,136 @@ def build_adjudicator_messages(
         attack_summary=attack_summary,
         pid_to_clusters=pid_to_clusters,
         challenge_summary=challenge_summary,
+        ledger_summary=ledger_summary,
+        baseline_stats=baseline_stats,
         max_events=max_events,
         include_groups=False,
     )
     return msgs
+
+
+def build_precision_refiner_messages(
+    *,
+    graph: ScenarioEntityGraph,
+    basket: EvidenceBasket,
+    confirmed_clusters: list[EntityCluster],
+    all_confirmed_ids: list[str],
+    locked_pids: set[str],
+    pid_to_clusters: dict[str, list[str]],
+    pid_to_proc_key: dict[str, str],
+    attack_summary: str = "",
+    ledger_summary: str = "",
+    max_groups: int = 28,
+) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
+    cluster_by_id = {c.cluster_id: c for c in confirmed_clusters}
+    locked_ordered: list[str] = []
+    grouped_pids: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+
+    for pid in all_confirmed_ids:
+        ev = graph.events.get(pid)
+        if ev is None:
+            continue
+        if pid in locked_pids or bool(graph.rule_hits_by_id.get(pid)):
+            locked_ordered.append(pid)
+            continue
+        cids = pid_to_clusters.get(pid) or []
+        cid = next((x for x in cids if x in cluster_by_id), cids[0] if cids else "-")
+        pkey = pid_to_proc_key.get(pid) or f"host:{ev.host or '-'}"
+        grouped_pids[(cid, pkey, ev.event_type or ev.source_type or "-")].append(pid)
+
+    cand_groups: list[tuple[tuple[str, str, str], list[str]]] = []
+    for gkey, gpids in grouped_pids.items():
+        cid, pkey, etype = gkey
+        cl = cluster_by_id.get(cid)
+        node = graph.procs.get(pkey)
+        is_zero_rule_cluster = cl is not None and cl.max_rule_score < 0.75 and not cl.has_novel_image
+        is_bystander_proc = (
+            node is not None
+            and not node.rule_hits
+            and not node.has_novel_image
+            and len(gpids) >= 2
+        )
+        is_extreme_bulk_noise = (
+            etype in _GROUPABLE_NOISE_EVENT_TYPES
+            and len(gpids) >= 12
+        )
+        if is_zero_rule_cluster or is_bystander_proc or is_extreme_bulk_noise:
+            cand_groups.append((gkey, gpids))
+
+    if not cand_groups:
+        return [], {}
+
+    cand_groups.sort(
+        key=lambda item: (
+            -len(item[1]),
+            graph.events[item[1][0]].timestamp or 0.0,
+            item[0],
+        )
+    )
+    cand_groups = cand_groups[:max_groups]
+
+    locked_lines: list[str] = []
+    locked_ordered.sort(key=lambda p: (graph.events[p].timestamp or 0.0, p))
+    for pid in locked_ordered[:35]:
+        line = basket.format_event_line(pid, max_len=320, is_discovery=False, pid_to_clusters=pid_to_clusters)
+        if line:
+            locked_lines.append("  " + line)
+
+    group_to_pids: dict[str, list[str]] = {}
+    group_lines: list[str] = []
+    for g_idx, ((cid, pkey, etype), gpids) in enumerate(cand_groups, start=1):
+        gid = f"G{g_idx}"
+        gpids_sorted = sorted(gpids, key=lambda p: (graph.events[p].timestamp or 0.0, p))
+        group_to_pids[gid] = gpids_sorted
+        node = graph.procs.get(pkey)
+        first_ev = graph.events[gpids_sorted[0]]
+        last_ev = graph.events[gpids_sorted[-1]]
+        proc_label = path_basename(node.image) if node is not None and node.image else path_basename(first_ev.image_path) or "-"
+        new_bin_tag = " NEW_BIN" if (node is not None and node.has_novel_image) else ""
+        t_span = f"{_fmt_step_time(first_ev.timestamp)}..{_fmt_step_time(last_ev.timestamp)}"
+        cl = cluster_by_id.get(cid)
+        cl_rule_tag = f"cluster_max_rule={cl.max_rule_score:.2f}" if cl is not None else "cluster_max_rule=0.00"
+        group_lines.append(
+            f"[{gid}] count={len(gpids_sorted)} cluster={cid} ({cl_rule_tag}) host={first_ev.host or '-'} "
+            f"proc={proc_label}{new_bin_tag} type={etype} span={t_span}"
+        )
+        sample_idxs = [0]
+        if len(gpids_sorted) >= 3:
+            sample_idxs.append(len(gpids_sorted) // 2)
+        if len(gpids_sorted) >= 2:
+            sample_idxs.append(len(gpids_sorted) - 1)
+        seen_s: set[int] = set()
+        for si in sample_idxs:
+            if si in seen_s:
+                continue
+            seen_s.add(si)
+            sline = basket.format_event_line(
+                gpids_sorted[si],
+                max_len=300,
+                is_discovery=False,
+                pid_to_clusters=pid_to_clusters,
+            )
+            if sline:
+                group_lines.append("  " + sline)
+
+    ledger_block = f"\n<INVESTIGATION_LEDGER>\n{ledger_summary[:800]}\n</INVESTIGATION_LEDGER>\n" if ledger_summary else ""
+    user_text = (
+        f"Confirmed attack summary: {attack_summary or '-'}\n"
+        f"Confirmed clusters: {[c.cluster_id for c in confirmed_clusters]} | "
+        f"Total confirmed events: {len(all_confirmed_ids)} (locked={len(locked_ordered)}, "
+        f"candidate_groups={len(group_to_pids)} covering {sum(len(v) for v in group_to_pids.values())} events)"
+        f"{ledger_block}\n"
+        "<LOCKED_ATTACK_CHAIN>\n" + ("\n".join(locked_lines) or "(none)") + "\n</LOCKED_ATTACK_CHAIN>\n\n"
+        "<CANDIDATE_ZERO_RULE_GROUPS>\n" + "\n".join(group_lines) + "\n</CANDIDATE_ZERO_RULE_GROUPS>\n\n"
+        "Return JSON with exclude_group_ids listing ONLY unmistakably unrelated bystander noise groups (or [] to keep all)."
+    )
+    return (
+        [
+            {"role": "system", "content": SYSTEM_PRECISION_REFINER_PROMPT},
+            {"role": "user", "content": user_text},
+        ],
+        group_to_pids,
+    )
 
 
 def _ta_action_fingerprint(ev: NormalizedEvent) -> tuple[str, str, str]:
@@ -744,6 +879,7 @@ def build_ta_specialist_messages(
     attack_summary: str,
     draft_tactics: list[dict[str, object]],
     pid_to_clusters: dict[str, list[str]],
+    ledger_summary: str = "",
     max_events: int = 160,
     include_draft: bool = True,
 ) -> list[dict[str, str]]:
@@ -941,6 +1077,11 @@ def build_ta_specialist_messages(
         f"Rule-anchored candidate tactics: {sorted(rule_anchored_tas) or ['none']} | "
         f"Semantic-only candidate tactics (require strict direct evidence to accept): {sorted(sem_only_tas) or ['none']}"
     )
+    findings_block = (
+        f"<INVESTIGATION_FINDINGS>\n{ledger_summary[:900]}\n</INVESTIGATION_FINDINGS>\n\n"
+        if ledger_summary
+        else ""
+    )
     draft_line = ""
     if include_draft:
         draft_summary = (
@@ -952,15 +1093,16 @@ def build_ta_specialist_messages(
             or "none"
         )
         draft_line = (
-            f"Draft tactics from investigation (verify critically, drop unsupported ones, add missed ones): {draft_summary}\n"
+            f"\nDraft tactics from investigation (verify critically, drop unsupported ones, add missed ones): {draft_summary}"
         )
     user_text = (
         "Scenario: isolated_enterprise_case\n"
         f"Verified attack chain summary: {attack_summary or '-'}\n"
-        f"{draft_line}"
         f"{cand_summary}\n"
         f"Verified malicious events shown: {len(ordered)} / {len(confirmed_ids)} across {len(buckets)} steps\n\n"
-        "<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>\n\n"
+        f"{findings_block}"
+        "<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>"
+        f"{draft_line}\n\n"
         "Walk through each step above, accept ONLY tactics directly evidenced by concrete malicious events (reject speculative candidates), and rank up to 3 diverse E# evidence_aliases per tactic."
     )
     return [

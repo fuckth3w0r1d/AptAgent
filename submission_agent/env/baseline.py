@@ -36,8 +36,12 @@ def source_family(source_type: str) -> str:
         return "win_security"
     if src.startswith("zeek_"):
         return "zeek"
-    if src in {"syslog", "auditd"}:
+    if src == "syslog":
         return "syslog"
+    if src == "auditd":
+        return "auditd"
+    if src == "ids_alert":
+        return "ids_alert"
     if src in {"web_access", "web_error"}:
         return "web_access"
     if src == "bash_history":
@@ -304,11 +308,11 @@ class CrossScenarioBaseline:
         total_other = self.num_prior_scenarios + fam_other
         if total_other <= 0:
             return False
-        if b_other >= 1 and img_lcnt >= 15:
+        if b_other >= 2 and img_lcnt >= 15:
             return False
         if fam_other <= 4:
             return b_other == 0
-        allowed_b_other = min(3, max(1, int(0.14 * fam_other)))
+        allowed_b_other = min(4, max(1, int(0.18 * fam_other)))
         return b_other <= allowed_b_other
 
     def should_suppress_rule(
@@ -321,7 +325,10 @@ class CrossScenarioBaseline:
         a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
         online_other = self._online_other_for_family(scenario_name, source_family)
         if self._soft_prior_active(online_other):
-            if (a_df >= 2 and b_other >= 1) or (a_df >= 1 and b_other >= 2):
+            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
+            if (a_df >= 2 and b_other >= 2) or (
+                a_df >= 1 and b_other >= max(3, int(0.20 * online_other + 0.5)) and other_avg >= 2.5
+            ):
                 return True
             eff_other = b_other + _PRIOR_SOFT_WEIGHT * a_df
             eff_total = online_other + _PRIOR_SOFT_WEIGHT * self.num_prior_scenarios
@@ -330,8 +337,7 @@ class CrossScenarioBaseline:
             if b_other >= int(0.75 * online_other + 0.5):
                 return True
             if eff_other >= max(4.0, 0.58 * eff_total):
-                other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-                return bool(b_other > 0 and other_avg >= 3.5)
+                return bool(b_other > 0 and other_avg >= 4.0)
             return False
 
         if a_df >= 2:
@@ -363,18 +369,18 @@ class CrossScenarioBaseline:
         a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
         online_other = self._online_other_for_family(scenario_name, source_family)
         if self._soft_prior_active(online_other):
-            if (a_df >= 2 and b_other >= 1) or (a_df >= 1 and b_other >= 2):
+            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
+            if (a_df >= 2 and b_other >= 1) or (a_df >= 1 and b_other >= 2 and other_avg >= 2.5):
                 return True
             eff_other = b_other + _PRIOR_SOFT_WEIGHT * a_df
             eff_total = online_other + _PRIOR_SOFT_WEIGHT * self.num_prior_scenarios
             if eff_other >= 0.72 * eff_total or b_other >= int(0.75 * online_other + 0.5):
                 return True
-            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
             if b_other >= max(3, int(0.45 * online_other + 0.5)) and other_avg >= 3.0:
                 return True
             if eff_other >= max(3.0, 0.40 * eff_total) and b_other >= 2 and other_avg >= 3.0:
                 return True
-            return bool(b_other >= max(2, int(0.25 * online_other + 0.5)) and other_avg >= 5.0)
+            return bool(b_other >= max(3, int(0.30 * online_other + 0.5)) and other_avg >= 5.0)
 
         if a_df >= 2:
             return True
@@ -470,9 +476,9 @@ class CrossScenarioBaseline:
                     tpl_score = 0.44
                 elif lcnt <= 25:
                     tpl_score = 0.40
-        elif total_other >= 12 and 3 <= other_df <= int(0.35 * total_other) and (other_avg == 0.0 or other_avg <= 2.5):
+        elif total_other >= 10 and 3 <= other_df <= int(0.35 * total_other) and (other_avg == 0.0 or other_avg <= 3.0):
             if lcnt <= 2:
-                tpl_score = 0.52
+                tpl_score = 0.54
             elif lcnt <= 4:
                 tpl_score = 0.46
 

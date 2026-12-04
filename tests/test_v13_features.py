@@ -40,9 +40,9 @@ def _b64_utf16le(script: str) -> str:
 
 class TestV13Features(unittest.TestCase):
     def test_v13_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v16")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v17")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v16")
+        self.assertEqual(cfg.analyzer, "aptagent_v17")
 
     def test_v13_core_witness_recall_and_container_isolation(self) -> None:
         graph = ScenarioEntityGraph("v13-witness")
@@ -490,7 +490,7 @@ class TestV13Features(unittest.TestCase):
                 super().__init__(client=client, config=cfg, available_models=["deepseek-v4.1-flash", "glm-5.3"])
                 self._vote_calls = 0
 
-            def call_structured(self, **kwargs):
+            def call_structured(self, **_kwargs):
                 with self._lock:
                     self._vote_calls += 1
                     vote_idx = self._vote_calls

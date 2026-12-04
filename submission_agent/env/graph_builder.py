@@ -9,7 +9,9 @@ from typing import Any
 
 from submission_agent.detectors.sequence_detectors import (
     AuthBruteToCompromiseDetector,
+    LotlDiscoveryBurstDetector,
     PersistenceInstallSequenceDetector,
+    RansomwareFileBurstDetector,
     WebScanToExploitDetector,
     ZeekReconBurstDetector,
 )
@@ -195,7 +197,7 @@ class ScenarioEntityGraph:
         self.zeek_by_uid: dict[str, list[str]] = defaultdict(list)
         self.zeek_by_fuid: dict[str, list[str]] = defaultdict(list)
         self.zeek_fuid_to_uids: dict[str, set[str]] = defaultdict(set)
-        self.zeek_conn_by_tuple: dict[tuple[str, str, str, str], list[tuple[float, str]]] = defaultdict(list)
+        self.zeek_conn_by_tuple: dict[tuple[str, str, str, str], list[tuple[float, float, str]]] = defaultdict(list)
         self.zeek_dns_by_src_dom: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
         self.ecar_logins_by_logon: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.ecar_logins_by_session: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -468,6 +470,8 @@ class ScenarioEntityGraph:
         web_det = WebScanToExploitDetector()
         persist_det = PersistenceInstallSequenceDetector()
         zeek_recon_det = ZeekReconBurstDetector()
+        lotl_disc_det = LotlDiscoveryBurstDetector()
+        ransom_det = RansomwareFileBurstDetector()
         local_tpl_counts = baseline.per_scenario_counts.get(scenario_name)
         kerb_spn_ips: dict[str, set[str]] = defaultdict(set)
         kerb_user_spn_counts: dict[tuple[str, str], int] = defaultdict(int)
@@ -564,6 +568,14 @@ class ScenarioEntityGraph:
                     dhcp_ip = str(ev.extra.get("assigned_addr") or ev.src_ip or "").strip()
                     dhcp_host = str(ev.extra.get("host_name") or "").strip()
                     _record_ip_vote(dhcp_ip, dhcp_host, 2, ev.timestamp)
+                elif ev.source_type == "zeek_ntlm":
+                    ntlm_host = str(ev.extra.get("hostname") or ev.extra.get("server_dns_computer_name") or "").strip()
+                    if ntlm_host:
+                        _record_ip_vote(ev.src_ip, ntlm_host, 2, ev.timestamp)
+                elif ev.source_type == "web_access":
+                    srv_ip = str(ev.extra.get("server_ip") or "").strip()
+                    if srv_ip and ev.host:
+                        _record_ip_vote(srv_ip, ev.host, 2, ev.timestamp)
 
                 if ev.event_type == "WinSec:4769":
                     enc = str(ev.extra.get("TicketEncryptionType", "")).lower()
@@ -581,6 +593,8 @@ class ScenarioEntityGraph:
                 web_det.observe(ev)
                 persist_det.observe(ev)
                 zeek_recon_det.observe(ev)
+                lotl_disc_det.observe(ev)
+                ransom_det.observe(ev)
 
                 if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
                     graph.ext_ip_total_hits[ev.dst_ip] += 1
@@ -759,7 +773,7 @@ class ScenarioEntityGraph:
             kerb_spn_total=kerb_spn_total,
         )
         valid_pids = set(graph.events)
-        for det in (auth_det, web_det, persist_det):
+        for det in (auth_det, web_det, persist_det, ransom_det):
             for hit in det.finalize(valid_pids):
                 existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
                 if hit.rule_id not in existing_rids:
@@ -790,6 +804,10 @@ class ScenarioEntityGraph:
             ):
                 unmapped_anchor_ts.append(ev.timestamp)
         novel_pids = set(graph.novelty_scores)
+        for hit in lotl_disc_det.finalize(valid_pids, novel_pids=novel_pids):
+            existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
+            if hit.rule_id not in existing_rids:
+                graph.rule_hits_by_id[hit.physical_id].append(hit)
         for hit in zeek_recon_det.finalize(
             valid_pids,
             anchor_ips_ts=anchor_ips_ts,
@@ -827,14 +845,20 @@ class ScenarioEntityGraph:
                     ev.host,
                     ev.pid,
                     ev.timestamp,
-                    is_create=True,
-                    max_delta=2.0,
+                    is_create=(atype == "EXECVE"),
+                    max_delta=2.0 if atype == "EXECVE" else 30.0,
                     image_hint=ev.image_path,
                 )
             if pkey is not None:
                 node = self.procs[pkey]
-                if ev.physical_id not in node.create_ids:
-                    node.create_ids.append(ev.physical_id)
+                if atype == "EXECVE" or not node.create_ids:
+                    if ev.physical_id not in node.create_ids:
+                        node.create_ids.append(ev.physical_id)
+                elif ev.dst_ip:
+                    if ev.physical_id not in {fe.physical_id for fe in node.flow_events}:
+                        node.flow_events.append(ev)
+                elif ev.physical_id not in node.action_ids:
+                    node.action_ids.append(ev.physical_id)
                 if ev.command_line and len(ev.command_line) > len(node.command_line):
                     node.command_line = ev.command_line
                 if ev.image_path and not node.image:
@@ -853,6 +877,8 @@ class ScenarioEntityGraph:
                     create_ts=ev.timestamp,
                     create_ids=[ev.physical_id],
                 )
+                if ev.dst_ip:
+                    node.flow_events.append(ev)
                 self.procs[pkey] = node
                 self.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
             if aseq:
@@ -868,7 +894,7 @@ class ScenarioEntityGraph:
                     ev.pid,
                     ev.timestamp,
                     is_create=False,
-                    max_delta=2.0,
+                    max_delta=30.0,
                     image_hint=ev.image_path,
                 )
             if pkey is None:
@@ -879,6 +905,9 @@ class ScenarioEntityGraph:
                     node.create_ids.append(ev.physical_id)
                 if ev.command_line and len(ev.command_line) > len(node.command_line):
                     node.command_line = ev.command_line
+            elif atype == "SOCKADDR" or ev.dst_ip:
+                if ev.physical_id not in {fe.physical_id for fe in node.flow_events}:
+                    node.flow_events.append(ev)
             elif ev.physical_id not in node.action_ids:
                 node.action_ids.append(ev.physical_id)
 
@@ -1145,8 +1174,13 @@ class ScenarioEntityGraph:
                 if s_cf:
                     self.zeek_fuid_to_uids[s_cf].add(ev.uid)
         if stream == "conn" and ev.src_ip and ev.dst_ip and ev.uid:
+            raw_dur = ev.extra.get("duration")
+            try:
+                z_dur = max(0.0, float(raw_dur)) if raw_dur not in (None, "", "-") else 0.0
+            except (TypeError, ValueError):
+                z_dur = 0.0
             self.zeek_conn_by_tuple[(ev.src_ip, ev.src_port, ev.dst_ip, ev.dst_port)].append(
-                (ev.timestamp or 0.0, ev.uid)
+                (ev.timestamp or 0.0, z_dur, ev.uid)
             )
         elif stream == "dns" and ev.src_ip and ev.domain and ev.uid:
             self.zeek_dns_by_src_dom[(ev.src_ip, ev.domain.lower())].append(
@@ -1526,8 +1560,8 @@ class ScenarioEntityGraph:
             return []
         ts = ev.timestamp or 0.0
         matched: list[str] = []
-        for zts, uid in cands:
-            if abs(zts - ts) <= 12.0:
+        for zts, z_dur, uid in cands:
+            if abs(zts - ts) <= 12.0 or (z_dur > 0.0 and (zts - 12.0) <= ts <= (zts + z_dur + 12.0)):
                 matched.append(uid)
         return matched
 

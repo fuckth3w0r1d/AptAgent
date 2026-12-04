@@ -93,6 +93,14 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
         "protocol",
         "l4protocol",
         "session_type",
+        "original_file_name",
+        "bytes_sent",
+        "bytes_received",
+        "new_file_path",
+        "pipe_name",
+        "parent_command_line",
+        "signature_status",
+        "cwd",
     ):
         val = props.get(key)
         if val not in (None, "", "-"):

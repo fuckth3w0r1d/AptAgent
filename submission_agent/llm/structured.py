@@ -146,6 +146,14 @@ def validate_role_output(
                     errors.append('verdict="attack" requires at least one grounded cluster ID from proposed clusters or a registered E# alias.')
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
 
+    if role_low == "precision_refiner":
+        raw_gids = data.get("exclude_group_ids")
+        if raw_gids is not None and not isinstance(raw_gids, list):
+            errors.append('Field "exclude_group_ids" must be a list of G# group IDs.')
+        else:
+            norm["exclude_group_ids"] = _normalize_group_ids(raw_gids)
+        return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
+
     if role_low == "ta_specialist":
         raw_tas = data.get("tactics")
         if not isinstance(raw_tas, (list, dict)):

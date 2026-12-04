@@ -22,6 +22,7 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNOREC
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_INVALID_JSON_ESCAPE_RE = re.compile(r'\\(?!["\\/bfnrtu])')
 _EXPECTED_JSON_KEYS = frozenset(
     {
         "action",
@@ -34,6 +35,7 @@ _EXPECTED_JSON_KEYS = frozenset(
         "objections",
         "confirmed_physical_ids",
         "ta_physical_ids",
+        "exclude_group_ids",
     }
 )
 _UNSUPPORTED_MODEL_RE = re.compile(
@@ -46,6 +48,36 @@ _CONCURRENT_LIMIT_RE = re.compile(r"limit\s+of\s+(\d+)\s+concurrent", re.IGNOREC
 
 def _model_provider_group(model_name: str) -> str:
     return model_name.strip().lower().rsplit("/", 1)[-1]
+
+
+class _PreservePostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if code in {301, 302, 307, 308} and req.get_method() == "POST":
+            new_headers = {
+                k: v
+                for k, v in req.header_items()
+                if k.lower() not in {"content-length", "host"}
+            }
+            return urllib.request.Request(
+                newurl,
+                data=req.data,
+                headers=new_headers,
+                origin_req_host=req.origin_req_host,
+                unverifiable=True,
+                method="POST",
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+urllib.request.install_opener(urllib.request.build_opener(_PreservePostRedirectHandler()))
 
 
 def _is_unsupported_model_error(status: int, detail: str) -> bool:
@@ -105,7 +137,10 @@ class OpenAICompatClient:
         self._max_inflight = max(1, int(max_inflight_requests))
         self._inflight_count = 0
         self.unavailable_models: set[str] = set()
+        self._model_succeeded: set[str] = set()
+        self._channel_fail_counts: dict[str, int] = {}
         self._provider_cooldown_until: dict[str, float] = {}
+        self._model_timeout_streak: dict[str, int] = {}
         self._no_stream_options_models: set[str] = set()
         self._no_stream_models: set[str] = set()
 
@@ -156,6 +191,21 @@ class OpenAICompatClient:
         with self._state_lock:
             self._provider_cooldown_until[grp] = time.monotonic() + seconds
 
+    def _record_timeout_for_cooling(self, model_name: str, *, sse_empty_guard: bool = False) -> None:
+        grp = _model_provider_group(model_name)
+        with self._state_lock:
+            streak = self._model_timeout_streak.get(grp, 0) + 1
+            self._model_timeout_streak[grp] = streak
+            if streak >= 2 or (sse_empty_guard and "glm-5.3-flash" in grp):
+                cooldown_s = min(90.0, 25.0 * streak)
+                self._provider_cooldown_until[grp] = time.monotonic() + cooldown_s
+
+    def _reset_timeout_streak(self, model_name: str) -> None:
+        grp = _model_provider_group(model_name)
+        with self._state_lock:
+            if grp in self._model_timeout_streak:
+                self._model_timeout_streak[grp] = 0
+
     def _model_stream_flags(self, model_key: str) -> tuple[bool, bool]:
         with self._state_lock:
             use_stream = model_key not in self._no_stream_models
@@ -194,8 +244,10 @@ class OpenAICompatClient:
             return CallOutcome(response=None, timed_out=False, error="model_unavailable")
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
 
+        char_len = sum(len(str(m.get("content", ""))) for m in messages)
         utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
-        approx_in_tokens = max(100, math.ceil(utf8_bytes / 2.6) + 64)
+        bytes_per_tok = 3.4 if char_len > 0 and utf8_bytes <= char_len * 1.15 else 2.6
+        approx_in_tokens = max(100, math.ceil(utf8_bytes / bytes_per_tok) + 64)
         if safe_effort in {"high", "max"}:
             expected_out_tokens = max_tokens
         elif safe_effort == "medium":
@@ -355,6 +407,10 @@ class OpenAICompatClient:
                         scenario_name=scenario_name,
                     )
                     settled = True
+                    with self._state_lock:
+                        self._model_succeeded.add(model_key)
+                        self._channel_fail_counts.pop(model_key, None)
+                    self._reset_timeout_streak(model)
                     logger.info(
                         "LLM ok: model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
                         model,
@@ -421,6 +477,25 @@ class OpenAICompatClient:
                         return CallOutcome(response=None, timed_out=False, error=last_err)
                     if status == 429 and "concurrent" in detail_low:
                         self._shrink_inflight_limit(detail)
+                    if status >= 500 and (
+                        "get_channel_failed" in detail_low
+                        or "可用渠道不存在" in detail_low
+                        or "no available channel" in detail_low
+                    ):
+                        with self._state_lock:
+                            ever_ok = model_key in self._model_succeeded
+                            cnt = self._channel_fail_counts.get(model_key, 0) + 1
+                            self._channel_fail_counts[model_key] = cnt
+                        if not ever_ok and cnt >= 2:
+                            self.mark_model_unavailable(model_key)
+                            logger.warning(
+                                "Marking model=%s unavailable for remainder of run (%s)",
+                                model,
+                                last_err,
+                            )
+                            return CallOutcome(response=None, timed_out=False, error=last_err)
+                        if ever_ok:
+                            self._mark_provider_cooling(model, seconds=8.0)
                     if 400 <= status < 500 and status != 429:
                         if _is_unsupported_model_error(status, detail):
                             self.mark_model_unavailable(model_key)
@@ -449,6 +524,7 @@ class OpenAICompatClient:
                         scenario_name=scenario_name,
                     )
                     settled = True
+                    self._record_timeout_for_cooling(model, sse_empty_guard=(err.content_chars == 0))
                     logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
                     return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except TimeoutError as err:
@@ -461,6 +537,7 @@ class OpenAICompatClient:
                         scenario_name=scenario_name,
                     )
                     settled = True
+                    self._record_timeout_for_cooling(model)
                     logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
                     return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except (urllib.error.URLError, json.JSONDecodeError, OSError, http.client.HTTPException) as err:
@@ -474,6 +551,7 @@ class OpenAICompatClient:
                             scenario_name=scenario_name,
                         )
                         settled = True
+                        self._record_timeout_for_cooling(model)
                         logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
                         return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 finally:
@@ -626,7 +704,14 @@ def strip_thinking_tags(text: str) -> str:
 def _try_parse_json_dict(raw: str) -> dict[str, Any] | None:
     if not raw:
         return None
-    for candidate in (raw, _TRAILING_COMMA_RE.sub(r"\1", raw)):
+    escaped = _INVALID_JSON_ESCAPE_RE.sub(r"\\\\", raw)
+    candidates = (
+        raw,
+        _TRAILING_COMMA_RE.sub(r"\1", raw),
+        escaped,
+        _TRAILING_COMMA_RE.sub(r"\1", escaped),
+    )
+    for candidate in candidates:
         try:
             parsed = json.loads(candidate, strict=False)
             if isinstance(parsed, dict):

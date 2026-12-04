@@ -164,7 +164,6 @@ def parse_windows_xml_record(
         unnamed_cmd = " ".join(unnamed_vals[:4])
     command_line = clean_str(
         data.get("CommandLine")
-        or data.get("ParentCommandLine")
         or (script_block[:1200] if script_block else "")
         or wmi_cmd
         or unnamed_cmd
@@ -310,6 +309,16 @@ def parse_windows_xml_record(
         "url",
         "Address",
         "SessionID",
+        "PipeName",
+        "EventType",
+        "AccessMask",
+        "AccessList",
+        "AttributeLDAPDisplayName",
+        "AttributeValue",
+        "MemberName",
+        "MemberSid",
+        "TransmittedServices",
+        "ThreatName",
     ):
         if key in data:
             extra[key] = data[key]

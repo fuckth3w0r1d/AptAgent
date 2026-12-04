@@ -235,7 +235,7 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
     is_compact, initial_clusters, strong_signal = _select_initial_clusters_and_strong(
         graph,
         max_clusters=state.max_clusters,
-        max_events=state.max_events,
+        max_events=min(state.max_events, 120),
     )
     state.is_compact = is_compact
     state.initial_clusters = initial_clusters

@@ -178,6 +178,7 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "EVASION_USER_PATH_DLL_LOAD",
         "EVASION_SYSTEM_BIN_WRITE",
         "EXFIL_LARGE_EXT_UPLOAD",
+        "EXFIL_HTTP_POST_UPLOAD",
         "IMPAIR_AUDIT_POLICY_4719",
         "INIT_EXT_SSH_LOGIN",
         "INIT_EXT_WIN_LOGON",
@@ -554,6 +555,10 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         patterns=_rx(
             r"\bwevtutil(?:\.exe)?\s+(?:cl|clear-log|sl|set-log)\b",
             r"set-mppreference\b.*-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning)",
+            r"add-mppreference\b.*-exclusion(?:path|process|extension)\b",
+            r"\b(?:sc(?:\.exe)?\s+(?:stop|delete|config)|net(?:\.exe)?\s+stop)\b.*(?:windefend|sense|sysmon|eventlog|mpssvc|wscsvc|crowdstrike|cbdefense|defender|sentinel)\b",
+            r"\bnetsh(?:\.exe)?\s+advfirewall\s+set\s+.*state\s+off\b",
+            r"\b(?:clear-eventlog|remove-eventlog|auditctl\s+-d|fltmc(?:\.exe)?\s+unload)\b",
             r"\bauditpol(?:\.exe)?\s+(?:/clear\b|/remove\b|/set\b.*:(?:disable|none)\b)",
             r"\bsystemctl\s+(?:stop|disable|mask)\s+(?:rsyslogd?|auditd|ufw|firewalld|falcon-sensor|defender)\b",
             r"\b(?:iptables\s+-f|ufw\s+disable|setenforce\s+0)\b",
@@ -608,6 +613,9 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\b(?:psexec(?:64)?|paexec|wmiexec|smbexec|atexec|evil-winrm)(?:\.exe|\.py)?\b",
             r"\bnet(?:\.exe)?\s+use\s+\\\\[^\\\s]+\\(?:admin\$|c\$|ipc\$)(?=$|\s|\\)",
             r"\bwinrs(?:\.exe)?\s+-r:",
+            r"\bwmic(?:\.exe)?\s+/node:[^\s]+\s+process\s+call\s+create\b",
+            r"\bschtasks(?:\.exe)?\s+/create\b.*/s\s+[^\s]+",
+            r"\bsc(?:\.exe)?\s+\\\\[^\\\s]+\s+(?:create|config|start)\b",
         ),
     ),
     UniversalRule(
@@ -670,10 +678,14 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         tactics=("TA0040",),
         patterns=_rx(
             r"\bvssadmin(?:\.exe)?\s+delete\s+shadows\b",
+            r"\bwmic(?:\.exe)?\s+shadowcopy\s+delete\b",
+            r"get-(?:wmiobject|ciminstance)\s+win32_shadowcopy.*delete",
             r"\bwbadmin(?:\.exe)?\s+delete\s+(?:catalog|systemstatebackup)\b",
             r"\bbcdedit(?:\.exe)?\s+/set\b.*recoveryenabled\s+no\b",
             r"\bencrypt\s+/(?:media|data|home|var|srv|mnt|opt)/",
             r"\b(?:openssl\s+enc\b|gpg\s+-[a-z]*c\b).*\b(?:rm\s+-[rf]+|shred\b)",
+            r"\bdd\s+if=/dev/(?:zero|urandom)\s+of=/dev/(?:sd|vd|nvme|xvd)",
+            r"\b(?:mkfs|wipefs)\b.*/dev/(?:sd|vd|nvme|xvd)",
             r"\b(?:donotcry|lockbit|blackcat|ryuk|conti)\b",
         ),
     ),
@@ -1012,6 +1024,10 @@ def _eval_network_and_web_rules(event: NormalizedEvent) -> list[CandidateHit] | 
         ua_text = str(event.extra.get("user_agent") or "")
         if ua_text and _WEB_SCANNER_UA_RE.search(ua_text) and ip_class(event.src_ip) != "local":
             out.append(_hit(event, "RECON_WEB_SCANNER", 0.86, ("TA0043",), f"Automated web/vulnerability scanner user-agent: {ua_text[:100]}"))
+        if src == "zeek_http" and event.action.upper() in {"POST", "PUT"} and ip_class(event.dst_ip) == "ext":
+            req_len = safe_int(event.extra.get("request_body_len"))
+            if req_len >= 100_000:
+                out.append(_hit(event, "EXFIL_HTTP_POST_UPLOAD", 0.84, ("TA0010",), f"Large external HTTP {event.action.upper()} upload ({req_len} bytes) to {event.dst_ip}:{event.dst_port}"))
         return out
 
     if src == "zeek_files":
@@ -1215,6 +1231,44 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         res = evaluator(event)
         if res is not None:
             return res
+
+    if event.source_type == "ids_alert":
+        sev_low = str(event.extra.get("severity") or "").strip().lower()
+        prio = safe_int(event.extra.get("priority"))
+        rlevel = safe_int(event.extra.get("rule_level"))
+        is_high = rlevel >= 10 or prio in {1, 2} or sev_low in {"high", "critical"}
+        if not is_high:
+            return []
+        mitre_raw = event.extra.get("mitre") or event.extra.get("mitre_tactics") or []
+        tactics: list[str] = []
+        if isinstance(mitre_raw, str):
+            mitre_raw = re.findall(r"TA\d{4}", mitre_raw.upper())
+        if isinstance(mitre_raw, list):
+            for item in mitre_raw:
+                s_item = str(item).strip().upper()
+                if re.fullmatch(r"TA\d{4}", s_item) and s_item not in tactics:
+                    tactics.append(s_item)
+        if not tactics:
+            sum_low = (event.summary or "").lower()
+            if any(k in sum_low for k in ("c2", "beacon", "trojan", "cobalt", "sliver", "meterpreter")):
+                tactics = ["TA0011"]
+            elif any(k in sum_low for k in ("scan", "recon", "probe")):
+                tactics = ["TA0043"]
+            elif any(k in sum_low for k in ("exploit", "sqli", "rce", "webshell")):
+                tactics = ["TA0001"]
+            else:
+                tactics = ["TA0002"]
+        score = 0.86 if (rlevel >= 12 or prio == 1 or sev_low == "critical") else 0.82
+        return [_hit(event, "IDS_HIGH_SEVERITY_ALERT", score, tuple(tactics[:2]), f"High-severity IDS/EDR alert: {event.summary[:120]}")]
+
+    if event.event_type in {"Sysmon:17", "Sysmon:18"}:
+        pipe_low = str(event.extra.get("PipeName") or event.target_path or "").strip().lower()
+        if pipe_low and any(
+            sig in pipe_low
+            for sig in ("msagent_", "msse-", "postex_", "status_", "psexesvc", "remcom_communicaton", "csexecsvc", "paexec", "mojo.5688.8052.183894939787088877")
+        ):
+            return [_hit(event, "C2_SUSPICIOUS_NAMED_PIPE", 0.86, ("TA0011", "TA0008"), f"Suspicious C2/lateral named pipe: {pipe_low[:100]}")]
+        return []
 
     if event.event_type not in _CMD_EVENT_TYPES and event.source_type != "syslog":
         return []

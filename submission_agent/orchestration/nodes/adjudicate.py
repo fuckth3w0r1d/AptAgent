@@ -5,7 +5,11 @@ import time
 from collections import Counter
 from typing import Any
 
-from submission_agent.context.assembler import build_adjudicator_messages
+from submission_agent.context.assembler import (
+    build_adjudicator_messages,
+    build_auto_baseline_summary,
+    build_precision_refiner_messages,
+)
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.models import cluster_core_ids
 from submission_agent.env.witness_extractor import cap_physical_ids, is_security_sensitive_registry
@@ -170,6 +174,13 @@ def _run_adjudicator_vote(
         return _fallback_on_unrun("skipped_budget")
 
     v_count = 3 if (rem_s >= 55.0 and rem_b >= 0.05) else 1
+    baseline_stats = build_auto_baseline_summary(
+        graph=graph,
+        toolbox=toolbox,
+        confirmed_clusters=proposal.confirmed_clusters,
+        extra_pids=proposal.extra_pids,
+        max_entities=8,
+    )
     msgs = build_adjudicator_messages(
         graph=graph,
         basket=basket,
@@ -179,6 +190,8 @@ def _run_adjudicator_vote(
         attack_summary=proposal.attack_summary,
         pid_to_clusters=toolbox.pid_to_clusters,
         challenge_summary=state.challenge.summary if state.challenge.ran else "",
+        ledger_summary=state.ledger.render_compact_summary(),
+        baseline_stats=baseline_stats,
         max_events=state.max_events,
     )
     use_strong_panel = state.tier == 1 and rem_b >= 0.25 and rem_s >= 70.0
@@ -197,23 +210,32 @@ def _run_adjudicator_vote(
 
     def _vote_slot(idx: int) -> tuple[bool, dict[str, Any]]:
         mdl = panel[idx] if idx < len(panel) else None
-        res = router.call_structured(
-            role="adjudicator",
-            messages=msgs,
-            model=mdl,
-            effort_override="low",
-            max_tokens_override=6144,
-            scenario_budget_remaining_cny=state.remaining_budget(),
-            max_wait_seconds=75.0,
-            deadline=stage_deadline,
-            scenario_name=graph.scenario_name,
-            valid_clusters=primary_cids,
-            valid_aliases=valid_aliases,
-            allow_fallback=True,
-            allow_repair=True,
-        )
-        state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
-        return res.ok, res.data
+        slot_reserve = state.reserve_scenario_budget(0.06 if (mdl and "glm-5.3" in mdl.lower() and "flash" not in mdl.lower()) else 0.025)
+        try:
+            res = router.call_structured(
+                role="adjudicator",
+                messages=msgs,
+                model=mdl,
+                effort_override="low",
+                max_tokens_override=6144,
+                scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
+                max_wait_seconds=75.0,
+                deadline=stage_deadline,
+                scenario_name=graph.scenario_name,
+                valid_clusters=primary_cids,
+                valid_aliases=valid_aliases,
+                allow_fallback=True,
+                allow_repair=True,
+            )
+            state.record_llm_usage(
+                res.cost_cny,
+                calls=1 if res.response is not None else 0,
+                released_reservation=slot_reserve,
+            )
+            return res.ok, res.data
+        except Exception:
+            state.release_scenario_budget(slot_reserve)
+            raise
 
     results = run_parallel_slots(v_count, _vote_slot, default_on_error=(False, {}))
 
@@ -266,14 +288,22 @@ def _run_adjudicator_vote(
         return [], [], set(), {"adjudicator": "vote_benign", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
 
     linked_all_cids = {str(lk[k]) for lk in graph.cross_cluster_links for k in ("src", "dst")}
+    challenger_dropped_set = set(state.challenge.dropped_cluster_ids) if state.challenge.ran else set()
     comp_keep_thresh = max(2, math.ceil(v_valid * 2 / 3)) if v_valid >= 2 else 1
     kept_clusters: list[EntityCluster] = []
     for c in proposal.confirmed_clusters:
         if c.cluster_id in comp_set:
             continue
         votes = cluster_keep_votes[c.cluster_id]
+        is_challenged_bystander = (
+            c.cluster_id in challenger_dropped_set
+            and c.max_rule_score < 0.75
+            and not c.has_novel_image
+        )
         if attack_votes <= 1:
             keep_ok = votes >= 1
+        elif is_challenged_bystander:
+            keep_ok = votes >= max(2, math.ceil(attack_votes * 2 / 3))
         elif attack_votes == 2:
             has_anchor = (
                 c.max_rule_score >= 0.75
@@ -353,6 +383,129 @@ def _run_adjudicator_vote(
         merged_extra,
         merged_excl,
         meta,
+    )
+
+
+_PRECISION_REFINER_LOCKED_TYPES = frozenset(
+    {
+        "Sysmon:8",
+        "eCAR:THREAD:REMOTE_CREATE",
+        "WinSec:4625",
+        "WinSec:4697",
+        "WinSec:4698",
+        "WinSec:4769",
+        "WinSec:5145",
+        "eCAR:USER_SESSION:LOGIN",
+    }
+)
+
+
+def _run_precision_refiner(
+    state: InvestigationState,
+    final_clusters: list[EntityCluster],
+    all_confirmed_ids: list[str],
+    protected_pids: set[str],
+) -> tuple[list[str], set[str], dict[str, Any]]:
+    graph = state.graph
+    basket = state.basket
+    toolbox = state.toolbox
+    router = state.router
+    if (
+        graph is None
+        or basket is None
+        or toolbox is None
+        or router is None
+        or not state.can_use_llm
+        or state.tier > 2
+        or len(all_confirmed_ids) <= 35
+        or state.remaining_budget() < 0.08
+        or state.remaining_seconds() < 45.0
+    ):
+        return all_confirmed_ids, set(), {}
+
+    zero_rule_cnt = sum(1 for pid in all_confirmed_ids if not graph.rule_hits_by_id.get(pid))
+    if (zero_rule_cnt / len(all_confirmed_ids)) <= 0.55:
+        return all_confirmed_ids, set(), {}
+
+    locked_pids = set(protected_pids)
+    for pid in all_confirmed_ids:
+        ev = graph.events.get(pid)
+        if ev is None:
+            continue
+        if (
+            graph.rule_hits_by_id.get(pid)
+            or ev.event_type in _PRECISION_REFINER_LOCKED_TYPES
+            or (ev.event_type == "Sysmon:13" and is_security_sensitive_registry(ev.target_path))
+        ):
+            locked_pids.add(pid)
+
+    msgs, group_to_pids = build_precision_refiner_messages(
+        graph=graph,
+        basket=basket,
+        confirmed_clusters=final_clusters,
+        all_confirmed_ids=all_confirmed_ids,
+        locked_pids=locked_pids,
+        pid_to_clusters=toolbox.pid_to_clusters,
+        pid_to_proc_key=toolbox.pid_to_proc_key,
+        attack_summary=state.proposal.attack_summary if state.proposal is not None else "",
+        ledger_summary=state.ledger.render_compact_summary(),
+    )
+    if not msgs or not group_to_pids:
+        return all_confirmed_ids, set(), {}
+
+    mdl = router.pick_model(
+        "adjudicator",
+        preferred_order=("deepseek-v4.1-flash", "hy4", "glm-5.3-flash"),
+    )
+    if not mdl:
+        return all_confirmed_ids, set(), {}
+    stage_deadline = min(
+        state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
+        time.monotonic() + 45.0,
+    )
+    res = router.call_structured(
+        role="precision_refiner",
+        messages=msgs,
+        model=mdl,
+        effort_override="low",
+        max_tokens_override=3072,
+        scenario_budget_remaining_cny=state.remaining_budget(),
+        max_wait_seconds=40.0,
+        deadline=stage_deadline,
+        scenario_name=graph.scenario_name,
+        allow_fallback=True,
+        allow_repair=True,
+    )
+    state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
+    if not res.ok or not isinstance(res.data, dict):
+        return all_confirmed_ids, set(), {"precision_refiner": "failed"}
+
+    raw_gids = res.data.get("exclude_group_ids") or []
+    excl_gids = [g for g in raw_gids if isinstance(g, str) and g in group_to_pids]
+    if not excl_gids:
+        return all_confirmed_ids, set(), {"precision_refiner": f"kept_all_0of{len(group_to_pids)}"}
+
+    dropped_pids: set[str] = set()
+    for gid in excl_gids:
+        for pid in group_to_pids[gid]:
+            if pid not in locked_pids:
+                dropped_pids.add(pid)
+    refined_ids = [pid for pid in all_confirmed_ids if pid not in dropped_pids]
+    if len(refined_ids) < max(3, len(locked_pids)):
+        return all_confirmed_ids, set(), {"precision_refiner": "aborted_overprune"}
+
+    logger.info(
+        "[%s] PrecisionRefiner groups=%d/%d dropped=%d kept=%d",
+        graph.scenario_name,
+        len(excl_gids),
+        len(group_to_pids),
+        len(dropped_pids),
+        len(refined_ids),
+    )
+    return (
+        refined_ids,
+        dropped_pids,
+        {"precision_refiner": f"dropped_{len(dropped_pids)}_from_{len(excl_gids)}of{len(group_to_pids)}"},
     )
 
 
@@ -452,8 +605,22 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
             require_unanimous_attack=require_unanimous,
         )
         adj_meta = {**adj_meta, "benign_disputed": True}
-        prop = dispute_prop
-        state.proposal = dispute_prop
+        clean_summary = (
+            state.triage.summary
+            or "; ".join(c.card_summary[:180] for c in final_clusters[:3])
+            or "Confirmed attack chain across adjudicated clusters."
+        )
+        resolved_prop = InvestigationProposal(
+            verdict="attack",
+            confirmed_clusters=final_clusters,
+            extra_pids=final_extra,
+            excluded_pids=final_excluded,
+            attack_summary=clean_summary,
+            confidence=dispute_prop.confidence,
+            tool_turns=prop.tool_turns,
+        )
+        prop = resolved_prop
+        state.proposal = resolved_prop
     else:
         ver_prop = prop
         comp_cids: set[str] = set()
@@ -577,6 +744,23 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
             metadata={"mode": state.mode},
         )
         return state
+
+    refined_ids, refined_dropped, refine_meta = _run_precision_refiner(
+        state,
+        final_clusters,
+        all_confirmed_ids,
+        protected_pids,
+    )
+    if refine_meta:
+        state.adjudicate_meta = {**state.adjudicate_meta, **refine_meta}
+    if refined_dropped:
+        effective_excluded = effective_excluded | refined_dropped
+        all_confirmed_ids = refined_ids
+        kept_ref_set = set(refined_ids)
+        final_clusters = [
+            c for c in final_clusters if any(pid in kept_ref_set for pid in cluster_core_ids(c))
+        ]
+        expanded_extra = [pid for pid in expanded_extra if pid in kept_ref_set]
 
     final_ids = cap_physical_ids(
         graph=graph,
