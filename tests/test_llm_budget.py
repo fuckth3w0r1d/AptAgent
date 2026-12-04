@@ -134,7 +134,7 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
             config=cfg,
             available_models=["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"],
         )
-        self.assertEqual(router.pick_model("triage"), "glm-5.3")
+        self.assertEqual(router.pick_model("triage"), "hy4-flash")
         self.assertGreaterEqual(calibrate_max_tokens("low", 3072), 6144)
         self.assertGreaterEqual(calibrate_max_tokens("medium", 3072), 6144)
 
@@ -145,8 +145,7 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
             strong_tier=True,
             family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
         )
-        self.assertEqual(panel[:2], ["deepseek-v4.1-flash", "glm-5.3"])
-        self.assertFalse(any("hy4" in m for m in panel))
+        self.assertEqual(panel, ["deepseek-v4.1-flash", "glm-5.3", "hy4"])
 
         bad_val = validate_role_output("triage", {"verdict": "attack", "confirmed_clusters": []})
         self.assertFalse(bad_val.ok)

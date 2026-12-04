@@ -37,17 +37,6 @@ from submission_agent.schema import LATERAL_PORTS, ip_class, norm_path, path_bas
 if TYPE_CHECKING:
     from submission_agent.env.graph_builder import ScenarioEntityGraph
 
-_LATERAL_OS_DAEMONS = CONTAINER_BASENAMES | frozenset(
-    {
-        "searchindexer.exe",
-        "searchfilterhost.exe",
-        "searchprotocolhost.exe",
-        "dllhost.exe",
-        "lsass.exe",
-        "system",
-    }
-)
-
 
 def _match_unambiguous_writer(
     entries: list[tuple[float | None, str, str]],
@@ -622,18 +611,8 @@ def _bridge_lateral_movement(
                         and tnode.logon_id not in matched_logon_ids
                     ):
                         continue
-                    t_img_base = path_basename(tnode.image)
                     t_pimg_base = path_basename(tnode.parent_image)
-                    t_strong_rule = any(h.score >= 0.85 for h in tnode.rule_hits)
-                    t_high = tnode.has_novel_image or t_strong_rule
-                    if t_img_base in _LATERAL_OS_DAEMONS and not t_strong_rule and not tnode.has_novel_image:
-                        continue
-                    if tnode.logon_id in SYSTEM_LOGON_IDS and not (
-                        t_pimg_base in REMOTE_EXEC_PARENTS
-                        or t_img_base in REMOTE_EXEC_PARENTS
-                        or t_high
-                    ):
-                        continue
+                    t_high = tnode.has_novel_image or any(h.score >= 0.85 for h in tnode.rule_hits)
                     win = 90.0 if t_high else 60.0
                     in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
                     t_su = short_user(tnode.user)

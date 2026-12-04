@@ -75,14 +75,15 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             else:
                 batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft]
 
-        use_strong_glm = state.tier == 1 and rem_b >= 0.12 and rem_s >= 50.0
-        glm_strong_slot = ("glm-5.3", "glm-5.3-flash") if use_strong_glm else ("glm-5.3-flash", "glm-5.3")
+        use_strong_glm = state.tier == 1 and rem_b >= 0.16 and rem_s >= 50.0
+        glm_slot = ("glm-5.3", "hy4", "glm-5.3-flash") if use_strong_glm else ("hy4", "glm-5.3-flash", "deepseek-v4.1-flash")
+        hy4_slot = ("hy4", "deepseek-v4.1-flash", "glm-5.3") if use_strong_glm else ("deepseek-v4.1-flash", "hy4", "glm-5.3-flash")
         slot_prefs = [
             ("deepseek-v4.1-flash",),
-            glm_strong_slot,
-            ("deepseek-v4.1-flash", "glm-5.3-flash"),
-            glm_strong_slot,
-            ("deepseek-v4.1-flash", "glm-5.3-flash"),
+            glm_slot,
+            hy4_slot,
+            ("deepseek-v4.1-flash",),
+            ("deepseek-v4.1-flash", "hy4"),
         ]
         panel = router.pick_diverse_panel(
             "ta_specialist",

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ANALYZER = "aptagent_v14"
+DEFAULT_ANALYZER = "aptagent_v15"
 
 
 def parse_openai_models(raw_value: str | None) -> list[str]:
@@ -195,7 +195,7 @@ class PipelineConfig:
         models = (
             _resolve_model_list(role_cfg)
             or _resolve_model_list(llm_cfg)
-            or ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3"]
+            or ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"]
         )
 
         raw_temp = role_cfg.get("temperature", llm_cfg.get("temperature", 0.0))

@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 
 from submission_agent.context.assembler import build_challenge_messages
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.ledger import CounterEvidence
 from submission_agent.orchestration.state import ChallengeOutcome, InvestigationState
@@ -84,17 +85,12 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         pid_to_clusters=toolbox.pid_to_clusters,
         trigger_reason=trigger,
     )
-    use_strong_glm = state.tier == 1 and state.remaining_budget() >= 0.35
-    slot_prefs = (
-        [("glm-5.3", "glm-5.3-flash", "deepseek-v4.1-flash")]
-        if use_strong_glm
-        else [("glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash")]
-    )
+    use_strong_glm = state.tier == 1 and state.remaining_budget() >= 0.25
     panel = router.pick_diverse_panel(
         "challenge",
         count=1,
         strong_tier=use_strong_glm,
-        slot_preferences=slot_prefs,
+        family_sequence=[FAMILY_GLM, FAMILY_HY4, FAMILY_DEEPSEEK],
     )
     challenger_model = panel[0] if panel else None
     stage_deadline = min(
@@ -129,22 +125,10 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     objections = [str(o).strip() for o in raw_objs if str(o).strip()] if isinstance(raw_objs, list) else []
     excl_pids = set(basket.resolve_aliases(data.get("exclude_event_aliases")))
     excl_aliases = sorted(basket.pid_to_alias[p] for p in excl_pids if p in basket.pid_to_alias)
-    c_clusters, _ = basket.resolve_clusters(
-        data.get("confirmed_clusters"),
-        allowed_ids={c.cluster_id for c in target_clusters},
-    )
-    c_keep_ids = {c.cluster_id for c in c_clusters}
-    dropped_noise_cids = [
-        c.cluster_id
-        for c in target_clusters
-        if c.cluster_id not in c_keep_ids and c.max_rule_score < 0.75 and not c.has_novel_image
-    ]
     conflict = c_verdict != prop.verdict
     summary_parts = [f"challenger_model={res.model}", f"verdict={c_verdict}", f"trigger={trigger}"]
     if objections:
         summary_parts.append("objections=" + "; ".join(objections[:3]))
-    if c_verdict == "attack" and dropped_noise_cids:
-        summary_parts.append(f"suggested_drop_zero_rule_clusters={dropped_noise_cids[:8]}")
     if excl_aliases:
         summary_parts.append(f"suggested_exclude_aliases={excl_aliases[:20]}")
     summary_str = " | ".join(summary_parts)

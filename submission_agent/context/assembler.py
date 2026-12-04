@@ -536,8 +536,8 @@ def build_challenge_messages(
         extra_pids=extra_pids,
         excluded_pids=excluded_pids,
         pid_to_clusters=pid_to_clusters,
-        max_events=120,
-        max_line_len=360,
+        max_events=150,
+        max_line_len=380,
     )
     user_text = (
         f"{overview}\n\n"
@@ -564,7 +564,8 @@ def build_adjudicator_bundle(
     attack_summary: str,
     pid_to_clusters: dict[str, list[str]],
     challenge_summary: str = "",
-    max_events: int = 160,
+    max_events: int = 180,
+    include_groups: bool = False,
 ) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
     overview = graph.render_scenario_overview()
     bundle, group_to_pids = render_evidence_bundle_with_groups(
@@ -575,10 +576,15 @@ def build_adjudicator_bundle(
         excluded_pids=excluded_pids,
         pid_to_clusters=pid_to_clusters,
         max_events=max_events,
-        max_line_len=360,
-        include_groups=True,
+        max_line_len=400,
+        include_groups=include_groups,
     )
     challenge_block = f"\nBlue-team challenge review:\n{challenge_summary}\n" if challenge_summary else ""
+    audit_cue = (
+        'Audit this proposed attack for false positives, unrelated benign clusters, or clearly routine repeating background groups (cite G# in exclude_group_ids only when samples confirm benign noise). Return action="verdict" directly.'
+        if include_groups
+        else 'Audit this proposed attack for false positives, unrelated benign clusters, or bystander events. Return action="verdict" directly.'
+    )
     user_text = (
         f"{overview}\n\n"
         f"Proposed attack summary: {attack_summary or '-'}\n"
@@ -586,7 +592,7 @@ def build_adjudicator_bundle(
         f"Proposed extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
         f"{challenge_block}\n"
         f"<TELEMETRY_DATA>\n{bundle}\n</TELEMETRY_DATA>\n\n"
-        'Audit this proposed attack for false positives, unrelated benign clusters, or clearly routine repeating background groups (cite G# in exclude_group_ids only when samples confirm benign noise). Return action="verdict" directly.'
+        f"{audit_cue}"
     )
     return (
         [
@@ -607,6 +613,7 @@ def build_adjudicator_messages(
     attack_summary: str,
     pid_to_clusters: dict[str, list[str]],
     challenge_summary: str = "",
+    max_events: int = 180,
 ) -> list[dict[str, str]]:
     msgs, _ = build_adjudicator_bundle(
         graph=graph,
@@ -617,6 +624,8 @@ def build_adjudicator_messages(
         attack_summary=attack_summary,
         pid_to_clusters=pid_to_clusters,
         challenge_summary=challenge_summary,
+        max_events=max_events,
+        include_groups=False,
     )
     return msgs
 

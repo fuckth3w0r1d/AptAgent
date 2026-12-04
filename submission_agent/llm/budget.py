@@ -47,6 +47,11 @@ class BudgetTracker:
         self._lock = threading.Lock()
         self._usage = UsageSummary()
         self._scenario_spent: dict[str, float] = defaultdict(float)
+        self._remote_exhausted = False
+
+    def mark_remote_budget_exhausted(self) -> None:
+        with self._lock:
+            self._remote_exhausted = True
 
     @property
     def deadline_monotonic(self) -> float:
@@ -73,6 +78,8 @@ class BudgetTracker:
     @property
     def remaining_cny(self) -> float:
         with self._lock:
+            if self._remote_exhausted:
+                return 0.0
             committed = self._usage.spent_cny + self._usage.reserved_cny
             return max(0.0, self.effective_budget_cny - committed)
 
@@ -84,6 +91,8 @@ class BudgetTracker:
 
     def is_hard_fused(self) -> bool:
         with self._lock:
+            if self._remote_exhausted:
+                return True
             return (self._usage.spent_cny + self._usage.reserved_cny) >= self.hard_fuse_cny
 
     def reserve(
@@ -96,6 +105,8 @@ class BudgetTracker:
             return None
         est = max(0.0, float(estimated_cny))
         with self._lock:
+            if self._remote_exhausted:
+                return None
             committed = self._usage.spent_cny + self._usage.reserved_cny
             if committed >= self.hard_fuse_cny or (committed + est) > self.effective_budget_cny:
                 return None

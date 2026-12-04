@@ -501,3 +501,58 @@ AptAgent v11 完成五层单向无环架构构建（`app/`、`orchestration/`、
 - **元数据与纯净度核查**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`；容器 `/opt/contest` 仅含 `configs/` 与 `submission_agent/`，不含 `.env` 或任何临时文件。
 - **断网只读冒烟测试**：以 `--network none` + `-v ./train:/data:ro` + `AGENT_PROFILE=rule_only` 运行 `apt-agent:v14`，退出码 `0`、`verified=True`、总耗时 `101.21s`；`ANSWER_PATH` 仅产出 `2024-05-30-apt28/`、`apt29-adfs/`、`uat4356/` 与 0 字节 `done.txt`，经官方评分器 `scoring/score_predictions_v2.py` 校验精确得分 **95.00**（`100.0 / 100.0 / 85.0`）。
 - **产物路径**：提交镜像包保存于 `.local-output/submissions/apt-agent_v14.tar`，正式评测产物归档于 `.local-output/v14-archive/`。
+
+## 12. 线上 B 榜实测复盘与 AptAgent v15（三家族全模型分层路由 + 高召回回归 + 主规则 Top-3 选证 + 远程配额熔断）评测记录
+
+### 12.1 线上 B 榜真实遥测复盘（v12 / v13 / v14）
+
+结合比赛平台线上 B 榜（21 场景大规模真实测试集，硬费用封顶 20 元、预算准入 18.80 元）的真实计分与 Token 遥测，三代版本呈现清晰对照：
+
+| 提交版本 | 线上 B 榜得分 | 输入 Token | 输出 Token | 总计 Token | 总耗时 (s) | 平台模型池 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **v12 (`01d109f`)** | **76** | 4,129,497 | **588,342** | 4,717,839 | 1507 | `["glm-5.3-flash","glm-5.3","deepseek-v4.1-flash","hy4","hy4-flash"]` |
+| v13 (`4093c0b`) | 71 | 3,485,898 | 484,855 | 3,970,753 | 1621 | `["glm-5.3-flash","glm-5.3","deepseek-v4.1-flash","hy4","hy4-flash"]` |
+| v14 (`66fc46d`) | 69 | 3,528,709 | **352,016** | 3,880,725 | **838** | `["glm-5.3-flash","glm-5.3","deepseek-v4.1-flash","hy4","hy4-flash"]` |
+
+实测遥测揭示了两项关键机制：
+1. **高价强模型前置导致 B 榜尾部预算枯竭**：v14 禁用低价 `hy4-flash`（0.5/2 元）与 `hy4`（6/18 元），并将高价 `glm-5.3`（8/28 元）压入高频宽上下文初筛与 2 路 TA 槽位，使平台总输出 Token 较 v12 锐减 40%、耗时骤降至 `838s`，说明中后段场景提前撞击准入预算并退化为离线回退；相反，v12 充分混编三家族五模型，在 21 场景全程稳定运行于档位 1 并取得最高 B 榜得分（76）。
+2. **本地 Mordor 压测集与官方 B 榜的分布差异导致过度剪枝损伤步骤召回**：官方 B 榜与 `train/` 具有更高信噪比且完整包含 `TERMINATE`、常规 `Sysmon:7`/`Sysmon:8`/`Sysmon:22` 与系统服务横向子进程，而 v13/v14 针对高噪声 Mordor 采集引入的 `EVENT GROUPS` 批量剔除、`sprawl_mode` 一致同意门槛、`witness_extractor` 对 `Sysmon:7`/`Sysmon:8`/`Sysmon:22` 与容器内网端口（含 RPC 135/Kerberos 88/LDAP 389/环回连接）的激进过滤，以及横向移动桥对 `SYSTEM` 非白名单父进程子链的阻断，均会削弱真实多步攻击链的步骤召回率（占总分 50% 权重）。
+
+### 12.2 AptAgent v15 核心升级点
+
+以线上 B 榜最优版本 v12 的三家族高召回行为内核为基准，保留模块化清晰架构与经过验证的纯正向改进，完成五项系统升级：
+
+1. **三家族全五模型按需分层路由与真实低思考预算预估**（`configs/default.json`、`llm/router.py`、`llm/client.py`、`orchestration/nodes/{triage,investigate,challenge,adjudicate,ta_attribute}.py`）：
+   - 恢复全部五款平台模型（`deepseek-v4.1-flash`、`hy4-flash`、`glm-5.3-flash`、`glm-5.3`、`hy4`）；初筛 `triage` 采用三家族 4 票轻量面板（`DS(low)` + `DS(none)` + `hy4-flash(low)` + `glm-5.3-flash(low)`，彻底移出高价 `glm-5.3`）并恢复召回友好共识门槛；蓝队挑战 `challenge`、终审 `adjudicate`（3 票 `[DS, glm-5.3, hy4]`）与战术归因 `ta_attribute`（5 票 `[DS, glm-5.3, hy4, DS, DS]`）按需启用强模型跨家族三元校验。
+   - 保持全部 `low` 思考档位 `max_tokens >= 6144` 下限，并将 `client.py` 中 `low` 档位单次预算预留修正为 `min(max_tokens, 2400)`，消除强模型因虚高输出预留触发的误跳过；仅对 `glm-5.3-flash` 保留较紧空思考保护，对其余三家族模型恢复充足思考空间。
+2. **高召回核心见证、横向移动桥与洁净裁决恢复**（`env/graph_builder.py`、`env/witness_extractor.py`、`env/cluster_builder.py`、`detectors/ta_semantics.py`、`context/{assembler,prompts}.py`、`orchestration/nodes/{challenge,adjudicate}.py`）：
+   - 移除 `_attach_sysmon_events`、`witness_extractor.py` 与 `ta_semantics.py` 中会伤及常规启动模块加载、远线程注入（`Sysmon:8`/`eCAR:THREAD:REMOTE_CREATE`）、`Sysmon:22` DNS 查询及 RPC 135/Kerberos/LDAP/环回流量的过度过滤；移除横向移动桥对 `SYSTEM` 服务子进程（如 SCM `services.exe` 子链）的硬拦截，同时保留单对主机 `4624` 附加数量上限与 `ProcessGuid` 精确隔离。
+   - 终审默认关闭 `EVENT GROUPS` 批量剔除、移除 `sprawl_mode` 一致同意门槛及 Challenger `suggested_drop_clusters`，恢复洁净均衡的 DFIR 提示词与 180 条终审证据容量，同时完整保留 Linux 会话祖先/登录保护、确定性高危阶段防遗弃保护、同主机重叠 `NEW_BIN` 二阶段保护、稀疏攻击链跨源补查、`linux_zeek_cross_source` 技能及 `PERSIST_REGISTRY_RUN` / `EXEC_LINUX_SUDO_REMOTE_FETCH` / DNS 侦察爆发等纯增量规则。
+3. **ATT&CK v19 主规则锚定 Top-3 证据排序增强**（`orchestration/ta_calibrator.py`）：
+   - 在已通过多模型投票确认的战术选证阶段，将匹配该战术的主规则命中事件按规则分降序纳入候选，并在 `select_diverse_evidence` 中引入 `anchor_ids` 首次命中加权（`+4.0`）与非终止事件首位优先策略，在不引入任何额外战术误报的前提下，确保有主规则命中的战术在官方 Top-3 评估窗口内稳定覆盖高确定性主规则证据。
+4. **上游远程配额全局熔断与未核查初筛回退保护**（`llm/budget.py`、`llm/client.py`、`orchestration/state.py`、`orchestration/nodes/{investigate,adjudicate}.py`）：
+   - 当上游接口返回 HTTP 402/422/429 配额耗尽（`budget_exceeded` / `insufficient_quota`）时，立即触发 `BudgetTracker.mark_remote_budget_exhausted()` 全局熔断，使剩余场景零等待切换至确定性检查点；
+   - 对因配额或网络中断未能完成调查的初筛回退提案标记 `from_triage_fallback=True`，若终审同样未能获得有效投票，则仅保留具备确定性强规则锚点的簇（无确定性锚点时安全落盘良性），彻底避免断连场景放大良性误报。
+
+### 12.3 单元测试、评测汇总与 21 场景平台预算审计
+
+- **静态检查与单元测试**：`ruff check submission_agent scripts tests` 零告警；`python -m unittest discover -s tests -v` 共 **47/47** 项全部通过（新增三家族五模型路由、低思考成本预估、`SYSTEM` 服务横向桥接、主规则 Top-3 证据保底、远程 HTTP 422 配额熔断与未核查初筛回退保护单测）。
+
+| 评测基准集 (`leave_one_out`) | 场景数 | v15 离线 (`rule_only`) | v15 在线 | 良性满分 | 离线 `O2-NoFP` | 离线 `O4-TARk` | 耗时 (s) | 费用 (元) |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 官方 A 榜 `train/` | 3 | **95.00** (`75/0/0`, `23/23`) | **95.00** (`75/0/0`, `23/23`) | —（0 FP） | — | — | 109.3（离线）/ 240.2（在线） | **1.4663**（在线） |
+| 权威开发集 `data/bench_dev/` | 14 | **75.54** | 见下说明 | **4/4 (100.00)** | **91.66** | **+0.00** | 69.9（离线） | — |
+| 锁定黑盒集 `data/bench_blind/` | 7 | **71.56** | — | **2/2 (100.00)** | **94.51** | **+0.00** | 41.2（离线） | — |
+
+- **本地在线评测说明与关键实测信号**：
+  - `train_online`（3 场景 209k–409k 条/景，与线上 B 榜规模一致）完整跑通全部节点（47 次调用，0 次预算跳过，3/3 `glm-5.3-flash` 初筛均在 `6.5s–9.8s` 内成功，6/6 `glm-5.3` 裁决/TA 均在 `1.5s–12.4s` 内成功），取得 **`95.00`**（`100.00 / 100.00 / 85.00`，`75/0/0`，`23/23` 步骤），总费用 **`1.4663 元`**（均耗 **`0.489 元/场景`**，较 v14 的 `1.7557 元` 下降 **16.5%**）。
+  - 在随后运行 `data/bench_dev` 在线评测时，本地测试 API Key 累计消费触及 30.0 元账号上限（HTTP 422 `budget_exceeded`），在配额耗尽前已完成联网运行的 `dev-01..04` 四例高难度攻击场景均取得 **100% 攻击步骤召回（27/27）**，且 `dev-02/03/04` 实现 **100% 物理 ID 召回（FN=0）**；本次账号触顶同步暴露并促使本版本在打包前补齐了远程配额全局熔断与未核查初筛回退保护（已由单测验证闭环）。
+- **21 场景官方 B 榜平台预算外推审计**：
+  - 基于官方规模 `train_online` 实测（`0.489 元/场景`）叠加平台五模型真实单价换算（初筛 `hy4-flash` 0.5/2 元节省约 `0.03 元/景`，终审与 TA 各 1 路 `hy4` 6/18 元净增约 `0.065 元/景`），单攻击场景全流程均耗约 **`0.52–0.58 元`**；21 场景全攻击预期总花费约 **`11.0–13.5 元`**（即便每场景叠加条件挑战与满轮取证，上界亦控制在 **`~15.5 元`**），较平台 18.80 元准入上限保有 3–7 元充裕裕度，杜绝尾部预算饥饿。
+
+### 12.4 Docker 官方契约打包与断网只读冒烟验收
+
+- **提交镜像导出**：`IMAGE_NAME=apt-agent TAG=v15 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 通过全量 47 项单测自检并成功构建导出 `.local-output/submissions/apt-agent_v15.tar`（**45 MB**）。
+- **元数据与纯净度核查**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version=2`；容器 `/opt/contest` 仅含 `configs/` 与 `submission_agent/`，无任何 `.env` 或临时文件残留。
+- **断网只读冒烟测试**：以 `--network none` + `-v ./train:/data:ro` + `AGENT_PROFILE=rule_only` 运行 `apt-agent:v15`，退出码 `0`、`verified=True`、总耗时 **`86.09s`**；`ANSWER_PATH` 仅产出 `2024-05-30-apt28/`、`apt29-adfs/`、`uat4356/` 与 0 字节 `done.txt`，经官方评分器 `scoring/score_predictions_v2.py` 校验精确得分 **`95.00`**（`100.00 / 100.00 / 85.00`，`75/0/0`、`23/23` 步骤）。
+- **产物路径**：提交镜像包保存于 `.local-output/submissions/apt-agent_v15.tar`，正式评测产物归档于 `.local-output/v15-archive/`（含 `archive_index.json`）。

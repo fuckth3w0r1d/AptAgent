@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from submission_agent.llm.budget import BudgetTracker
-from submission_agent.llm.catalog import estimate_cost_cny, get_model_spec, safe_reasoning_effort
+from submission_agent.llm.catalog import estimate_cost_cny, safe_reasoning_effort
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.llm")
@@ -196,13 +196,14 @@ class OpenAICompatClient:
 
         utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
         approx_in_tokens = max(100, math.ceil(utf8_bytes / 2.6) + 64)
-        spec = get_model_spec(model)
-        if spec.output_cny_per_million >= 10.0 or safe_effort in {"high", "max"}:
+        if safe_effort in {"high", "max"}:
             expected_out_tokens = max_tokens
         elif safe_effort == "medium":
             expected_out_tokens = min(max_tokens, 3600)
+        elif safe_effort == "none":
+            expected_out_tokens = min(max_tokens, 1200)
         else:
-            expected_out_tokens = min(max_tokens, 2800)
+            expected_out_tokens = min(max_tokens, 2400)
         est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
 
         if scenario_budget_remaining_cny is not None and est_cost > scenario_budget_remaining_cny:
@@ -305,9 +306,7 @@ class OpenAICompatClient:
                     if cur_effort == "none":
                         empty_reason_cap = None
                     elif cur_effort == "low" and "glm-5.3-flash" in model_key:
-                        empty_reason_cap = 9000
-                    elif cur_effort == "low":
-                        empty_reason_cap = 20000
+                        empty_reason_cap = 10000
                     else:
                         empty_reason_cap = max(24000, int(max_tokens * 5.2))
 
@@ -407,6 +406,17 @@ class OpenAICompatClient:
                             cur_effort = "low"
                             compat_switches += 1
                             continue
+                    if status in (402, 422, 429) and (
+                        "budget_exceeded" in detail_low
+                        or "budget has been exceeded" in detail_low
+                        or "insufficient_quota" in detail_low
+                    ):
+                        self.budget.mark_remote_budget_exhausted()
+                        logger.warning(
+                            "Remote API budget exhausted (%s); fusing remaining LLM calls.",
+                            last_err,
+                        )
+                        return CallOutcome(response=None, timed_out=False, error=last_err)
                     if status == 429 and "concurrent" in detail_low:
                         self._shrink_inflight_limit(detail)
                     if 400 <= status < 500 and status != 429:

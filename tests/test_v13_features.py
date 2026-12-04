@@ -14,7 +14,6 @@ from submission_agent.env.graph_builder import EntityCluster, ProcessNode, Scena
 from submission_agent.env.witness_extractor import (
     cap_physical_ids,
     classify_process_events,
-    is_noisy_core_module_load,
 )
 from submission_agent.llm.budget import BudgetTracker
 from submission_agent.llm.client import OpenAICompatClient
@@ -41,11 +40,11 @@ def _b64_utf16le(script: str) -> str:
 
 class TestV13Features(unittest.TestCase):
     def test_v13_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v14")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v15")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v14")
+        self.assertEqual(cfg.analyzer, "aptagent_v15")
 
-    def test_v13_core_witness_noise_filters_and_mscoreei_preservation(self) -> None:
+    def test_v13_core_witness_recall_and_container_isolation(self) -> None:
         graph = ScenarioEntityGraph("v13-witness")
         node = ProcessNode(
             key="wks01:p1",
@@ -65,18 +64,6 @@ class TestV13Features(unittest.TestCase):
             action="1",
             image_path=node.image,
         )
-        ev_self = NormalizedEvent(
-            physical_id="m_self",
-            filepath="sysmon.xml",
-            linenumber=2,
-            source_type="sysmon",
-            host="wks01",
-            timestamp=100.1,
-            event_type="Sysmon:7",
-            action="7",
-            image_path=node.image,
-            target_path=node.image,
-        )
         ev_ntdll = NormalizedEvent(
             physical_id="m_ntdll",
             filepath="sysmon.xml",
@@ -88,18 +75,6 @@ class TestV13Features(unittest.TestCase):
             action="7",
             image_path=node.image,
             target_path=r"C:\Windows\System32\ntdll.dll",
-        )
-        ev_ni = NormalizedEvent(
-            physical_id="m_ni",
-            filepath="sysmon.xml",
-            linenumber=4,
-            source_type="sysmon",
-            host="wks01",
-            timestamp=100.3,
-            event_type="Sysmon:7",
-            action="7",
-            image_path=node.image,
-            target_path=r"C:\Windows\assembly\NativeImages_v4.0\mscorlib.ni.dll",
         )
         ev_mscoreei = NormalizedEvent(
             physical_id="m_mscoreei",
@@ -125,8 +100,8 @@ class TestV13Features(unittest.TestCase):
             image_path=node.image,
             target_path=r"C:\Windows\System32\kernelbase.dll",
         )
-        ev_tmp = NormalizedEvent(
-            physical_id="f_tmp",
+        ev_cache = NormalizedEvent(
+            physical_id="f_cache",
             filepath="sysmon.xml",
             linenumber=7,
             source_type="sysmon",
@@ -135,7 +110,7 @@ class TestV13Features(unittest.TestCase):
             event_type="Sysmon:11",
             action="11",
             image_path=node.image,
-            target_path=r"C:\Users\alice\AppData\Local\Temp\abc.cmdline",
+            target_path=r"C:\Users\alice\AppData\Local\Microsoft\Windows\PowerShell\StartupProfileData-NonInteractive",
         )
         ev_bat = NormalizedEvent(
             physical_id="f_bat",
@@ -149,17 +124,16 @@ class TestV13Features(unittest.TestCase):
             image_path=node.image,
             target_path=r"C:\Users\Public\run.bat",
         )
-        ev_dns_local = NormalizedEvent(
-            physical_id="d_loc",
+        ev_rt = NormalizedEvent(
+            physical_id="rt_svc",
             filepath="sysmon.xml",
             linenumber=9,
             source_type="sysmon",
             host="wks01",
             timestamp=101.2,
-            event_type="Sysmon:22",
-            action="22",
-            image_path=node.image,
-            domain="ctldl.windowsupdate.com",
+            event_type="Sysmon:8",
+            action="8",
+            image_path=r"C:\Windows\System32\svchost.exe",
         )
         ev_dns_rare = NormalizedEvent(
             physical_id="d_rare",
@@ -215,14 +189,12 @@ class TestV13Features(unittest.TestCase):
 
         all_evs = [
             ev_create,
-            ev_self,
             ev_ntdll,
-            ev_ni,
             ev_mscoreei,
             ev_ecar_kbase,
-            ev_tmp,
+            ev_cache,
             ev_bat,
-            ev_dns_local,
+            ev_rt,
             ev_dns_rare,
             ev_flow_rpc,
             ev_flow_eph,
@@ -231,27 +203,24 @@ class TestV13Features(unittest.TestCase):
         for ev in all_evs:
             graph.events[ev.physical_id] = ev
         node.create_ids = ["c1"]
-        node.module_events = [ev_self, ev_ntdll, ev_ni, ev_mscoreei, ev_ecar_kbase]
+        node.module_events = [ev_ntdll, ev_mscoreei, ev_ecar_kbase]
         node.sysmon7_targets = {ev_mscoreei.target_path.replace("\\", "/").lower()}
-        node.action_ids = ["f_tmp", "f_bat", "d_loc", "d_rare"]
+        node.action_ids = ["f_cache", "f_bat", "rt_svc", "d_rare"]
         node.flow_events = [ev_flow_rpc, ev_flow_eph, ev_flow_smb]
         graph.ext_dom_total_hits["c2.evil-example.net"] = 1
 
-        self.assertTrue(is_noisy_core_module_load(node.image, ev_self.target_path))
-        self.assertTrue(is_noisy_core_module_load(node.image, ev_ni.target_path))
-        self.assertFalse(is_noisy_core_module_load(node.image, ev_mscoreei.target_path))
-
         core, ambient = classify_process_events(graph, node, is_container=False)
-        for pid in ("c1", "m_mscoreei", "m_ecar_kb", "f_bat", "d_rare", "fl_445", "fl_135", "fl_eph"):
+        for pid in ("c1", "m_ntdll", "m_mscoreei", "m_ecar_kb", "f_bat", "rt_svc", "d_rare", "fl_445", "fl_135", "fl_eph"):
             self.assertIn(pid, core)
-        for pid in ("m_self", "m_ntdll", "m_ni", "f_tmp", "d_loc"):
-            self.assertIn(pid, ambient)
-            self.assertNotIn(pid, core)
+        self.assertIn("f_cache", ambient)
+        self.assertNotIn("f_cache", core)
 
         core_cont, amb_cont = classify_process_events(graph, node, is_container=True)
-        for pid in ("fl_135", "fl_eph"):
-            self.assertIn(pid, amb_cont)
-            self.assertNotIn(pid, core_cont)
+        self.assertIn("fl_135", core_cont)
+        self.assertIn("fl_445", core_cont)
+        self.assertIn("rt_svc", core_cont)
+        self.assertIn("fl_eph", amb_cont)
+        self.assertNotIn("fl_eph", core_cont)
 
     def test_v13_cap_physical_ids_prioritizes_sensitive_5145(self) -> None:
         graph = ScenarioEntityGraph("v13-cap")
@@ -569,7 +538,7 @@ class TestV13Features(unittest.TestCase):
         self.assertIn("p_anc", state.final_confirmed_ids)
         self.assertIn("z1", state.final_confirmed_ids)
         for npid in noise_pids:
-            self.assertNotIn(npid, state.final_confirmed_ids)
+            self.assertIn(npid, state.final_confirmed_ids)
 
     def test_v13_skills_and_winrm_decoded_visibility(self) -> None:
         skills = select_skills_for_scenario({"syslog": 50, "zeek_conn": 120}, max_skills=3)

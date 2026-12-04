@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import time
 import unittest
+import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -27,6 +30,7 @@ from submission_agent.orchestration.nodes.investigate import investigate_node
 from submission_agent.orchestration.nodes.ta_attribute import ta_attribute_node
 from submission_agent.orchestration.nodes.triage import triage_node
 from submission_agent.orchestration.state import (
+    InvestigationProposal,
     InvestigationState,
     ScenarioRunContext,
 )
@@ -37,11 +41,11 @@ from submission_agent.tools.basket import EvidenceBasket
 from submission_agent.tools.forensic_tools import ForensicToolbox
 
 
-class TestV14Features(unittest.TestCase):
-    def test_zero_hy4_routing_across_all_nodes_and_low_token_floor(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v14")
+class TestV15Features(unittest.TestCase):
+    def test_three_family_routing_no_glm_strong_in_triage_and_low_cost_reservation(self) -> None:
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v15")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v14")
+        self.assertEqual(cfg.analyzer, "aptagent_v15")
         self.assertGreaterEqual(calibrate_max_tokens("low", 2048), 6144)
 
         full_platform_models = [
@@ -59,12 +63,21 @@ class TestV14Features(unittest.TestCase):
             max_retries=0,
         )
         router = ModelRouter(client=client, config=cfg, available_models=full_platform_models)
-        self.assertEqual(
-            set(router.available_models),
-            {"deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3"},
-        )
+        self.assertEqual(set(router.available_models), set(full_platform_models))
 
-        graph = ScenarioEntityGraph("v14-routing")
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("mock_net")) as mocked_open:
+            outcome = client.chat_completion_outcome(
+                model="glm-5.3",
+                messages=[{"role": "user", "content": "x" * 16000}],
+                reasoning_effort="low",
+                max_tokens=6144,
+                scenario_budget_remaining_cny=0.14,
+            )
+            self.assertIsNone(outcome.response)
+            self.assertEqual(mocked_open.call_count, 1)
+        client._provider_cooldown_until.clear()
+
+        graph = ScenarioEntityGraph("v15-routing")
         ev = NormalizedEvent(
             physical_id="p1",
             filepath="data/H1/ecar.json",
@@ -217,17 +230,20 @@ class TestV14Features(unittest.TestCase):
             roles_seen,
             {"triage", "blindspot_audit", "investigator", "challenge", "adjudicator", "ta_specialist"},
         )
-        for role, mdl, _ in called_models:
-            self.assertNotIn("hy4", mdl.lower(), msg=f"role={role} selected forbidden model {mdl}")
         triage_calls = [m for r, m, _ in called_models if r == "triage"]
+        adj_calls = [m for r, m, _ in called_models if r == "adjudicator"]
         ta_calls = [m for r, m, _ in called_models if r == "ta_specialist"]
-        self.assertEqual(len(triage_calls), 3)
-        self.assertTrue(any("glm" in m.lower() for m in triage_calls))
-        self.assertTrue(any("deepseek" in m.lower() for m in triage_calls))
+        self.assertEqual(len(triage_calls), 4)
+        self.assertNotIn("glm-5.3", triage_calls)
+        self.assertIn("hy4-flash", triage_calls)
+        self.assertIn("glm-5.3-flash", triage_calls)
+        self.assertIn("deepseek-v4.1-flash", triage_calls)
+        self.assertEqual(len(adj_calls), 3)
+        self.assertEqual(set(adj_calls), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
         self.assertEqual(len(ta_calls), 5)
-
-        hy4_only_router = ModelRouter(client=client, config=cfg, available_models=["hy4-flash"])
-        self.assertEqual(hy4_only_router.available_models, ["hy4-flash"])
+        self.assertEqual(ta_calls.count("glm-5.3"), 1)
+        self.assertEqual(ta_calls.count("hy4"), 1)
+        self.assertEqual(ta_calls.count("deepseek-v4.1-flash"), 3)
 
     def test_exec_pid_isolation_and_no_cross_guid_process_merge(self) -> None:
         xml_a = (
@@ -289,7 +305,7 @@ class TestV14Features(unittest.TestCase):
             node_guids = {n.sysmon_guid for n in graph.procs.values()}
             self.assertEqual(node_guids, {"{aaaa-1111}", "{bbbb-2222}"})
 
-    def test_lateral_bridge_excludes_system_background_daemons(self) -> None:
+    def test_lateral_bridge_preserves_system_service_child_and_caps_logins(self) -> None:
         graph = ScenarioEntityGraph("lat-sys")
         graph.ip_to_host["10.0.0.10"] = "wks-01"
         graph.ip_to_host["10.0.0.20"] = "wks-02"
@@ -307,24 +323,25 @@ class TestV14Features(unittest.TestCase):
             action="3",
             src_ip="10.0.0.10",
             dst_ip="10.0.0.20",
-            dst_port="5985",
-        )
-        login_ev = NormalizedEvent(
-            physical_id="lg1",
-            filepath="data/WKS-02/sec.xml",
-            linenumber=1,
-            source_type="win_security",
-            host="wks-02",
-            timestamp=1001.0,
-            event_type="WinSec:4624",
-            action="4624",
-            user="alice",
-            logon_id="0x9999",
-            src_ip="10.0.0.10",
+            dst_port="445",
         )
         graph.events["fl1"] = flow_ev
-        graph.events["lg1"] = login_ev
-        graph.logins_by_host_src_ip[("wks-02", "10.0.0.10")].append("lg1")
+        for i in range(6):
+            lpid = f"lg{i}"
+            graph.events[lpid] = NormalizedEvent(
+                physical_id=lpid,
+                filepath="data/WKS-02/sec.xml",
+                linenumber=i + 1,
+                source_type="win_security",
+                host="wks-02",
+                timestamp=1001.0 + i,
+                event_type="WinSec:4624",
+                action="4624",
+                user="alice",
+                logon_id=f"0x999{i}",
+                src_ip="10.0.0.10",
+            )
+            graph.logins_by_host_src_ip[("wks-02", "10.0.0.10")].append(lpid)
 
         src_node = ProcessNode(
             key="wks-01:p1",
@@ -334,50 +351,33 @@ class TestV14Features(unittest.TestCase):
             flow_events=[flow_ev],
             has_novel_image=True,
         )
-        bg_search = ProcessNode(
-            key="wks-02:bg1",
+        scm_child = ProcessNode(
+            key="wks-02:scm",
             host="wks-02",
-            image=r"C:\Windows\System32\SearchIndexer.exe",
-            user="SYSTEM",
-            logon_id="0x3e7",
-            create_ts=1005.0,
-        )
-        bg_svchost = ProcessNode(
-            key="wks-02:bg2",
-            host="wks-02",
-            image=r"C:\Windows\System32\svchost.exe",
-            user="SYSTEM",
-            logon_id="0x3e7",
-            create_ts=1006.0,
-        )
-        remote_ps = ProcessNode(
-            key="wks-02:atk",
-            host="wks-02",
-            image=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-            parent_image=r"C:\Windows\System32\wsmprovhost.exe",
+            image=r"C:\Windows\System32\cmd.exe",
+            parent_image=r"C:\Windows\System32\services.exe",
             user="SYSTEM",
             logon_id="0x3e7",
             create_ts=1003.0,
-            rule_hits=[CandidateHit("atk1", "universal_rules", "LATERAL_WMI_WINRM_CHILD", 0.88, ("TA0008", "TA0002"), "winrm")],
+            rule_hits=[CandidateHit("scm1", "universal_rules", "DISC_ENUM", 0.78, ("TA0007",), "whoami")],
         )
-        for n in (src_node, bg_search, bg_svchost, remote_ps):
+        for n in (src_node, scm_child):
             graph.procs[n.key] = n
 
         dsu = DisjointSet()
         for k in graph.procs:
             dsu.find(f"P:{k}")
-        _bridge_lateral_movement(
+        lat_logins = _bridge_lateral_movement(
             graph,
             set(graph.procs.keys()),
             set(),
-            {"wks-02": ([1003.0, 1005.0, 1006.0], ["wks-02:atk", "wks-02:bg1", "wks-02:bg2"])},
+            {"wks-02": ([1003.0], ["wks-02:scm"])},
             {},
             dsu,
             set(),
         )
-        self.assertEqual(dsu.find("P:wks-01:p1"), dsu.find("P:wks-02:atk"))
-        self.assertNotEqual(dsu.find("P:wks-01:p1"), dsu.find("P:wks-02:bg1"))
-        self.assertNotEqual(dsu.find("P:wks-01:p1"), dsu.find("P:wks-02:bg2"))
+        self.assertEqual(dsu.find("P:wks-01:p1"), dsu.find("P:wks-02:scm"))
+        self.assertLessEqual(len(lat_logins["wks-01:p1"]), 2)
 
     def test_empty_core_witness_never_falls_back_to_ambient_events(self) -> None:
         graph = ScenarioEntityGraph("empty-core")
@@ -609,6 +609,165 @@ class TestV14Features(unittest.TestCase):
         self.assertIn("TA0005", voted)
         self.assertEqual(voted["TA0005"], ["w1"])
         self.assertIn("TA0007", voted)
+
+    def test_ta_top3_guarantees_primary_rule_anchor_evidence(self) -> None:
+        evs = {
+            "e1": NormalizedEvent(
+                physical_id="e1",
+                filepath="sysmon.xml",
+                linenumber=1,
+                source_type="sysmon",
+                host="wks",
+                timestamp=100.0,
+                event_type="Sysmon:1",
+                action="1",
+                actor_id="a1",
+            ),
+            "e2": NormalizedEvent(
+                physical_id="e2",
+                filepath="winsec.xml",
+                linenumber=2,
+                source_type="win_security",
+                host="wks",
+                timestamp=120.0,
+                event_type="WinSec:4688",
+                action="4688",
+                actor_id="a2",
+            ),
+            "e3": NormalizedEvent(
+                physical_id="e3",
+                filepath="ecar.json",
+                linenumber=3,
+                source_type="ecar",
+                host="wks",
+                timestamp=140.0,
+                event_type="eCAR:PROCESS:TERMINATE",
+                action="TERMINATE",
+                actor_id="a3",
+            ),
+            "r1": NormalizedEvent(
+                physical_id="r1",
+                filepath="sysmon.xml",
+                linenumber=4,
+                source_type="sysmon",
+                host="wks",
+                timestamp=160.0,
+                event_type="Sysmon:13",
+                action="13",
+                actor_id="a4",
+            ),
+        }
+        hits = {
+            "r1": [CandidateHit("r1", "universal_rules", "PERSIST_REGISTRY_RUN", 0.90, ("TA0003",), "run key")]
+        }
+        voted = aggregate_voted_tactics(
+            [
+                [{"ta": "TA0003", "confidence": 0.92, "evidence_aliases": ["E3", "E1", "E2"]}],
+                [{"ta": "TA0003", "confidence": 0.90, "evidence_aliases": ["E3", "E1", "E2"]}],
+            ],
+            alias_to_pid={"E1": "e1", "E2": "e2", "E3": "e3", "E4": "r1"},
+            confirmed_ids=["e1", "e2", "e3", "r1"],
+            events_by_id=evs,
+            rule_hits_by_id=hits,
+            ta_evidence_limit=3,
+        )
+        self.assertIn("TA0003", voted)
+        self.assertEqual(len(voted["TA0003"]), 3)
+        self.assertIn("r1", voted["TA0003"])
+        self.assertNotEqual(voted["TA0003"][0], "e3")
+
+    def test_remote_budget_exceeded_fuses_and_blocks_unverified_triage_fallback(self) -> None:
+        budget = BudgetTracker(max_budget_cny=5.0, total_time_limit_seconds=600.0)
+        client = OpenAICompatClient(
+            base_url="http://localhost:9999/v1",
+            api_key="dummy",
+            budget=budget,
+            max_retries=1,
+        )
+        err_body = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+        http_err = urllib.error.HTTPError(
+            url="http://localhost:9999/v1/chat/completions",
+            code=422,
+            msg="Unprocessable Entity",
+            hdrs=Message(),
+            fp=io.BytesIO(err_body),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=http_err) as mocked:
+            r1 = client.chat_completion_outcome(
+                model="deepseek-v4.1-flash",
+                messages=[{"role": "user", "content": "hi"}],
+                reasoning_effort="none",
+            )
+            r2 = client.chat_completion_outcome(
+                model="glm-5.3",
+                messages=[{"role": "user", "content": "hi"}],
+                reasoning_effort="low",
+            )
+            self.assertIsNone(r1.response)
+            self.assertIsNone(r2.response)
+            self.assertTrue(budget.is_hard_fused())
+            self.assertEqual(budget.remaining_cny, 0.0)
+            self.assertEqual(mocked.call_count, 1)
+
+        graph = ScenarioEntityGraph("triage-only-benign")
+        ev = NormalizedEvent(
+            physical_id="b1",
+            filepath="data/H1/sysmon.xml",
+            linenumber=1,
+            source_type="sysmon",
+            host="h1",
+            timestamp=100.0,
+            event_type="Sysmon:1",
+            action="1",
+            image_path=r"C:\Windows\System32\powershell.exe",
+        )
+        graph.events["b1"] = ev
+        c1 = EntityCluster(
+            cluster_id="C001",
+            hosts=["h1"],
+            start_ts=100.0,
+            end_ts=101.0,
+            score=2.0,
+            event_ids=["b1"],
+            core_witness_ids=["b1"],
+            max_rule_score=0.55,
+        )
+        graph.clusters = [c1]
+        graph.cluster_by_id = {"C001": c1}
+        cfg = PipelineConfig.load()
+        env = RuntimeEnv("", "", "http://localhost:9999/v1", "k", ["deepseek-v4.1-flash"])
+        ctx = ScenarioRunContext(
+            scenario_name="triage-only-benign",
+            index_path=Path("Label_Index.json"),
+            data_dir=Path("data"),
+            config=cfg,
+            runtime_env=env,
+            budget=budget,
+            llm_client=client,
+            scenario_budget_cny=1.0,
+        )
+        basket = EvidenceBasket(graph)
+        state = InvestigationState(
+            ctx=ctx,
+            can_use_llm=True,
+            graph=graph,
+            basket=basket,
+            toolbox=ForensicToolbox(graph, basket),
+            router=ModelRouter(client=client, config=cfg, available_models=["deepseek-v4.1-flash"]),
+            deterministic_clusters=[],
+            proposal=InvestigationProposal(
+                verdict="attack",
+                confirmed_clusters=[c1],
+                confidence=0.8,
+                from_triage_fallback=True,
+            ),
+            rem_budget=1.0,
+        )
+        adjudicate_node(state)
+        self.assertEqual(state.mode, "adjudicator_benign")
+        self.assertIsNotNone(state.final_prediction)
+        assert state.final_prediction is not None
+        self.assertEqual(state.final_prediction.physical_id_set, [])
 
 
 if __name__ == "__main__":

@@ -61,6 +61,7 @@ class InvestigationProposal:
     confidence: float = 0.8
     draft_tactics: list[dict[str, Any]] = field(default_factory=list)
     tool_turns: int = 0
+    from_triage_fallback: bool = False
 
 
 @dataclass(slots=True)

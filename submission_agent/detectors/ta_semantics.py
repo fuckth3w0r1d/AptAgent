@@ -62,22 +62,6 @@ _PERSIST_CMD_TOKENS = (
     "/etc/systemd/system/",
     "/etc/cron",
 )
-_BENIGN_RT_CALLER_BASES = frozenset(
-    {
-        "csrss.exe",
-        "wininit.exe",
-        "services.exe",
-        "lsass.exe",
-        "svchost.exe",
-        "dllhost.exe",
-        "searchindexer.exe",
-        "taskhostw.exe",
-        "wmiprvse.exe",
-        "dwm.exe",
-        "microsoftedgeupdate.exe",
-        "googleupdate.exe",
-    }
-)
 _LOLBIN_PROXY_BASES = frozenset(
     {
         "mshta.exe",
@@ -331,10 +315,7 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
     is_artifact_del = et == "eCAR:FILE:DELETE" and any(tok in tgt_low for tok in ("bash_history", "\\var\\log\\", ".evtx"))
     orig_fn = str(ev.extra.get("OriginalFileName") or "").strip().lower()
     is_masq = bool(orig_fn and img_base and orig_fn != img_base)
-    is_remote_thread = (
-        et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}
-        and img_base not in _BENIGN_RT_CALLER_BASES
-    )
+    is_remote_thread = et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}
     is_lolbin_proxy = img_base in _LOLBIN_PROXY_BASES or any(tok in cmd_low for tok in _LOLBIN_PROXY_CMDS)
     is_obf_ps = _has_non_ops_obfuscated_ps(ev, cmd_low)
     if (

@@ -87,12 +87,30 @@ def _index_rule_tactics(
     return rule_tactics, primary_rule_tactics
 
 
+def _rank_primary_rule_ids(
+    ta: str,
+    pids: list[str],
+    rule_hits_by_id: dict[str, list[CandidateHit]],
+) -> list[str]:
+    scored: list[tuple[float, str]] = []
+    for pid in pids:
+        best = 0.0
+        for hit in rule_hits_by_id.get(pid, ()):
+            prim, _ = hit_primary_and_secondary(hit)
+            if prim == ta and hit.score > best:
+                best = hit.score
+        scored.append((-best, pid))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [pid for _, pid in scored]
+
+
 def select_diverse_evidence(
     ranked_ids: list[str],
     *,
     events_by_id: dict[str, NormalizedEvent],
     fallback_pool: list[str] | None = None,
     preferred_ids: set[str] | None = None,
+    anchor_ids: set[str] | None = None,
     pid_to_cluster: dict[str, str] | None = None,
     limit: int = 3,
 ) -> list[str]:
@@ -126,12 +144,16 @@ def select_diverse_evidence(
     used_steps: set[tuple[str, str, int]] = set()
     used_sources: set[str] = set()
     used_clusters: set[str] = set()
+    has_anchor = False
 
     def _record_pick(pid: str) -> None:
+        nonlocal has_anchor
         selected.append(pid)
         ev = events_by_id[pid]
         used_steps.add(_step_bucket(ev))
         used_sources.add(ev.source_type)
+        if anchor_ids and pid in anchor_ids:
+            has_anchor = True
         cid = pid_to_cluster.get(pid) if pid_to_cluster else None
         if cid:
             used_clusters.add(cid)
@@ -153,6 +175,8 @@ def select_diverse_evidence(
                     gain += 2.2
                 if ev.event_type not in TERM_EVENT_TYPES:
                     gain += 1.0
+                if anchor_ids and pid in anchor_ids:
+                    gain += 4.0 if not has_anchor else 1.0
                 if preferred_ids and pid in preferred_ids:
                     gain += 0.6
                 gain += max(0.0, 0.35 - 0.04 * idx)
@@ -162,8 +186,14 @@ def select_diverse_evidence(
             _record_pick(remaining.pop(best_idx))
 
     if primary:
-        _record_pick(primary[0])
-        _fill_from(primary[1:])
+        first_idx = 0
+        for idx, pid in enumerate(primary):
+            if events_by_id[pid].event_type not in TERM_EVENT_TYPES:
+                first_idx = idx
+                break
+        _record_pick(primary[first_idx])
+        rest_primary = primary[:first_idx] + primary[first_idx + 1 :]
+        _fill_from(rest_primary)
         if len(selected) < limit and extras:
             _fill_from(extras)
     else:
@@ -334,8 +364,9 @@ def calibrate_llm_tactics(
             threshold = max(min_general_conf, min_unanchored_conf)
         if conf < threshold:
             continue
+        prim_ranked = _rank_primary_rule_ids(ta, primary_rule_tactics_map.get(ta, []), rule_hits_by_id)
         merged_cands = list(llm_cands)
-        for rpid in primary_rule_tactics_map.get(ta, ()):
+        for rpid in prim_ranked:
             if rpid not in merged_cands:
                 merged_cands.append(rpid)
         sem_cands = semantic_pool.get(ta, [])
@@ -353,6 +384,7 @@ def calibrate_llm_tactics(
             events_by_id=events_by_id,
             fallback_pool=fallback,
             preferred_ids=pref_ids or None,
+            anchor_ids=set(prim_ranked) or None,
             pid_to_cluster=pid_to_cluster,
             limit=ta_evidence_limit,
         )
@@ -493,6 +525,8 @@ def aggregate_voted_tactics(
             passed = ta_high_conf_votes.get(ta, 0) >= unanchored_vote_thresh
         if not passed:
             continue
+        prim_ranked = _rank_primary_rule_ids(ta, primary_rule_tactics_map.get(ta, []), rule_hits_by_id)
+        prim_set = set(prim_ranked)
         rule_set = set(rule_tactics.get(ta, ()))
         sem_cands = semantic_pool.get(ta, [])
         sem_set = set(sem_cands)
@@ -502,15 +536,20 @@ def aggregate_voted_tactics(
         ranked_llm = sorted(
             scores_map.keys(),
             key=lambda pid: (
+                1 if (pid in events_by_id and events_by_id[pid].event_type in TERM_EVENT_TYPES) else 0,
                 -mentions_map[pid],
                 -scores_map[pid],
+                0 if pid in prim_set else 1,
                 0 if pid in rule_set else 1,
                 0 if pid in sem_set else 1,
                 pid,
             ),
         )
-        primary_cands = list(ranked_llm) or list(primary_rule_tactics_map.get(ta, ()))
-        fallback = list(primary_rule_tactics_map.get(ta, ())) + list(sem_cands)
+        primary_cands = list(ranked_llm)
+        for rpid in prim_ranked:
+            if rpid not in primary_cands:
+                primary_cands.append(rpid)
+        fallback = list(prim_ranked) + list(sem_cands)
         if not primary_cands:
             if has_exec_anchor:
                 primary_cands = list(sem_cands[: ta_evidence_limit * 2])
@@ -523,6 +562,7 @@ def aggregate_voted_tactics(
             events_by_id=events_by_id,
             fallback_pool=fallback,
             preferred_ids=pref_ids or None,
+            anchor_ids=prim_set or None,
             pid_to_cluster=pid_to_cluster,
             limit=ta_evidence_limit,
         )

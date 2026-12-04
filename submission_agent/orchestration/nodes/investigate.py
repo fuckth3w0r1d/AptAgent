@@ -6,7 +6,7 @@ from typing import Any
 from submission_agent.context.assembler import build_investigator_initial_messages
 from submission_agent.context.compactor import compact_messages
 from submission_agent.env.models import cluster_core_ids
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import find_companion_clusters
 from submission_agent.orchestration.ledger import CausalLinkClaim, StepHypothesis
@@ -107,6 +107,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                 extra_pids=list(state.blindspot_lead_pids),
                 attack_summary=state.blindspot_summary,
                 confidence=0.80,
+                from_triage_fallback=True,
             )
         require_tool_before_benign = True
     elif state.triage.status == "attack":
@@ -129,6 +130,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                 confirmed_clusters=list(state.triage.consensus_clusters),
                 attack_summary=state.triage.summary,
                 confidence=state.triage.confidence,
+                from_triage_fallback=True,
             )
         require_tool_before_benign = state.triage.attack_votes >= 2
     elif state.triage.status == "benign_strong_check":
@@ -164,7 +166,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         "investigator",
         count=1,
         strong_tier=False,
-        family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM],
+        family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
     )
     primary_model = lead_model[0] if lead_model else None
 

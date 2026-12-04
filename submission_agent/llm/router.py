@@ -83,13 +83,13 @@ class ModelRouter:
         self._excluded_models: set[str] = (
             {str(m).strip().lower() for m in raw_excl if str(m).strip()}
             if isinstance(raw_excl, list)
-            else {"hy4", "hy4-flash"}
+            else set()
         )
         raw_allowed = config.llm.get("allowed_families")
         self._allowed_families: set[str] = (
             {str(f).strip().lower() for f in raw_allowed if str(f).strip()}
             if isinstance(raw_allowed, list)
-            else {FAMILY_DEEPSEEK, FAMILY_GLM}
+            else set()
         )
         filtered = [m for m in raw_models if self._is_model_permitted(m)]
         self.available_models = filtered if filtered else raw_models
@@ -102,8 +102,6 @@ class ModelRouter:
         if low in self._excluded_models or base in self._excluded_models:
             return False
         fam = model_family(model_name)
-        if fam == FAMILY_HY4 and FAMILY_HY4 not in self._allowed_families:
-            return False
         return not (self._allowed_families and fam not in self._allowed_families)
 
     def _active_models(self, *, exclude: set[str] | None = None) -> list[str]:
@@ -161,7 +159,7 @@ class ModelRouter:
             return slot_chosen[:n]
 
         fam_map = _FAMILY_PREFERRED_STRONG if strong_tier else _FAMILY_PREFERRED_FLASH
-        seq = list(family_sequence) if family_sequence else [FAMILY_DEEPSEEK, FAMILY_GLM]
+        seq = list(family_sequence) if family_sequence else [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
 
         fam_models: dict[str, str] = {}
         for fam in (FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4):
@@ -185,7 +183,7 @@ class ModelRouter:
 
         if len(chosen) < n:
             fallback_cycle: list[str] = []
-            for fam in (FAMILY_DEEPSEEK, FAMILY_GLM):
+            for fam in (FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4):
                 if fam in fam_models and fam_models[fam] not in fallback_cycle:
                     fallback_cycle.append(fam_models[fam])
             for m in role_cfg.models:

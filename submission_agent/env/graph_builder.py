@@ -48,7 +48,6 @@ from submission_agent.env.templates import (
     discover_scenario_host_pattern,
     hash_template,
 )
-from submission_agent.env.witness_extractor import is_noisy_core_module_load
 from submission_agent.parsers import iter_normalized_events
 from submission_agent.schema import (
     LATERAL_PORTS,
@@ -1349,12 +1348,6 @@ class ScenarioEntityGraph:
                     if not (cand_node.sysmon_guid and ev.object_id and cand_node.sysmon_guid != ev.object_id):
                         pkey = cand
             if pkey is None:
-                if (
-                    ev.action == "7"
-                    and ev.physical_id not in self.rule_hits_by_id
-                    and is_noisy_core_module_load(ev.image_path, ev.target_path)
-                ):
-                    continue
                 if ev.physical_id in self.novelty_scores or ev.physical_id in self.rule_hits_by_id:
                     guid = ev.object_id or f"anon:{ev.pid}:{ev.linenumber}"
                     pkey = f"{ev.host}:sys:{guid}"

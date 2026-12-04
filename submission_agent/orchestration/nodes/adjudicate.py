@@ -5,10 +5,11 @@ import time
 from collections import Counter
 from typing import Any
 
-from submission_agent.context.assembler import build_adjudicator_bundle
+from submission_agent.context.assembler import build_adjudicator_messages
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.models import cluster_core_ids
 from submission_agent.env.witness_extractor import cap_physical_ids, is_security_sensitive_registry
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import (
     find_companion_clusters,
@@ -137,20 +138,38 @@ def _run_adjudicator_vote(
         and proposal.confirmed_clusters[0].max_rule_score >= 0.90
         and proposal.confidence >= 0.85
     )
+    def _fallback_on_unrun(reason: str) -> tuple[list[EntityCluster], list[str], set[str], dict[str, Any]]:
+        if proposal.from_triage_fallback:
+            det_cids = {c.cluster_id for c in state.deterministic_clusters}
+            grounded = [
+                c for c in primary_only_clusters if c.cluster_id in det_cids or c.max_rule_score >= 0.85
+            ]
+            if not grounded:
+                return [], [], set(), {"adjudicator": f"{reason}_unverified_benign"}
+            return grounded, [], set(proposal.excluded_pids), {"adjudicator": f"{reason}_grounded_only"}
+        return (
+            primary_only_clusters,
+            proposal.extra_pids,
+            proposal.excluded_pids,
+            {"adjudicator": reason},
+        )
+
     rem_b = state.remaining_budget()
     rem_s = state.remaining_seconds()
     if is_trivial_high_conf or rem_b < 0.015 or rem_s < 25.0:
         if force_vote:
             return [], [], set(), {"adjudicator": "dispute_skipped_budget"}
-        return (
-            primary_only_clusters,
-            proposal.extra_pids,
-            proposal.excluded_pids,
-            {"adjudicator": "skipped_simple" if is_trivial_high_conf else "skipped_budget"},
-        )
+        if is_trivial_high_conf:
+            return (
+                primary_only_clusters,
+                proposal.extra_pids,
+                proposal.excluded_pids,
+                {"adjudicator": "skipped_simple"},
+            )
+        return _fallback_on_unrun("skipped_budget")
 
     v_count = 3 if (rem_s >= 55.0 and rem_b >= 0.05) else 1
-    msgs, group_to_pids = build_adjudicator_bundle(
+    msgs = build_adjudicator_messages(
         graph=graph,
         basket=basket,
         confirmed_clusters=proposal.confirmed_clusters,
@@ -161,17 +180,12 @@ def _run_adjudicator_vote(
         challenge_summary=state.challenge.summary if state.challenge.ran else "",
         max_events=state.max_events,
     )
-    use_strong_panel = state.tier == 1 and rem_b >= 0.35 and rem_s >= 80.0
-    slot_prefs = (
-        [("deepseek-v4.1-flash",), ("glm-5.3", "glm-5.3-flash"), ("deepseek-v4.1-flash", "glm-5.3-flash")]
-        if use_strong_panel
-        else [("deepseek-v4.1-flash",), ("glm-5.3-flash", "glm-5.3"), ("deepseek-v4.1-flash", "glm-5.3-flash")]
-    )
+    use_strong_panel = state.tier == 1 and rem_b >= 0.25 and rem_s >= 70.0
     panel = router.pick_diverse_panel(
         "adjudicator",
         count=v_count,
         strong_tier=use_strong_panel,
-        slot_preferences=slot_prefs,
+        family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
@@ -206,7 +220,6 @@ def _run_adjudicator_vote(
     benign_votes = 0
     cluster_keep_votes: Counter[str] = Counter()
     exclude_event_votes: Counter[str] = Counter()
-    exclude_group_votes: Counter[str] = Counter()
 
     for ok, v_data in results:
         if not ok or not isinstance(v_data, dict):
@@ -228,21 +241,12 @@ def _run_adjudicator_vote(
             cluster_keep_votes[c.cluster_id] += 1
         for pid in set(basket.resolve_aliases(v_data.get("exclude_event_aliases"))):
             exclude_event_votes[pid] += 1
-        raw_gids = v_data.get("exclude_group_ids")
-        if isinstance(raw_gids, list):
-            for gid in {str(g).strip().upper() for g in raw_gids if str(g).strip().upper() in group_to_pids}:
-                exclude_group_votes[gid] += 1
 
     v_valid = attack_votes + benign_votes
     if v_valid == 0:
         if force_vote:
             return [], [], set(), {"adjudicator": "dispute_failed_benign"}
-        return (
-            primary_only_clusters,
-            proposal.extra_pids,
-            proposal.excluded_pids,
-            {"adjudicator": "failed_keep_primary"},
-        )
+        return _fallback_on_unrun("failed_keep_primary")
 
     if strict_attack_majority:
         veto_benign = not (v_valid >= 2 and attack_votes >= max(2, math.ceil(v_valid * 2 / 3)))
@@ -260,21 +264,12 @@ def _run_adjudicator_vote(
 
     linked_all_cids = {str(lk[k]) for lk in graph.cross_cluster_links for k in ("src", "dst")}
     comp_keep_thresh = max(2, math.ceil(v_valid * 2 / 3)) if v_valid >= 2 else 1
-    sprawl_mode = len(proposal.confirmed_clusters) >= 6 and attack_votes >= 2
-    strict_sprawl_thresh = attack_votes if attack_votes >= 2 else 1
     kept_clusters: list[EntityCluster] = []
     for c in proposal.confirmed_clusters:
         if c.cluster_id in comp_set:
             continue
         votes = cluster_keep_votes[c.cluster_id]
-        sprawl_exempt = (
-            c.max_rule_score >= 0.75
-            or c.has_novel_image
-            or _cluster_has_core_step_signal(graph, c)
-        )
-        if sprawl_mode and not sprawl_exempt:
-            keep_ok = votes >= strict_sprawl_thresh
-        elif attack_votes <= 1:
+        if attack_votes <= 1:
             keep_ok = votes >= 1
         elif attack_votes == 2:
             has_anchor = (
@@ -323,11 +318,6 @@ def _run_adjudicator_vote(
     voted_excl_pids = {
         pid for pid, cnt in exclude_event_votes.items() if attack_votes > 0 and cnt >= excl_thresh
     }
-    voted_excl_groups: list[str] = []
-    for gid, cnt in exclude_group_votes.items():
-        if attack_votes > 0 and cnt >= excl_thresh:
-            voted_excl_groups.append(gid)
-            voted_excl_pids.update(group_to_pids.get(gid, ()))
     if state.challenge.ran and state.challenge.exclude_pids:
         for pid in state.challenge.exclude_pids:
             if exclude_event_votes.get(pid, 0) >= 1:
@@ -347,8 +337,6 @@ def _run_adjudicator_vote(
     if not kept_clusters and not merged_extra:
         return [], [], set(), {"adjudicator": "vote_zero_grounded", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
     meta: dict[str, Any] = {"adjudicator": "vote_attack", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
-    if voted_excl_groups:
-        meta["excluded_groups"] = sorted(voted_excl_groups)
     return (
         kept_clusters,
         merged_extra,
