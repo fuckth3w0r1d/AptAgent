@@ -17,7 +17,7 @@ from submission_agent.parsers.index_loader import (
     resolve_data_path,
 )
 from submission_agent.parsers.registry import load_events_by_ids
-from submission_agent.schema import NormalizedEvent, decode_ps_encoded_command
+from submission_agent.schema import NormalizedEvent, decode_ps_encoded_command, ip_class
 
 _TOKEN_RE = re.compile(r"[a-z0-9_.:/-]{3,}")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -89,8 +89,16 @@ _PERSIST_TYPES = frozenset(
         "WinSec:4756",
         "WinSec:1102",
         "WinSec:4662",
+        "WinSec:4719",
+        "WinBits:59",
+        "syslog:sudo",
+        "syslog:su",
+        "syslog:useradd",
+        "syslog:usermod",
     }
 )
+_INBOUND_EXT_SOURCES = frozenset({"web_access", "zeek_http", "zeek_smtp", "zeek_conn", "syslog"})
+_INBOUND_EXT_TYPES = frozenset({"WinSec:4624", "WinSec:4625"})
 _EXEC_TYPES = frozenset(
     {
         "eCAR:PROCESS:CREATE",
@@ -241,6 +249,7 @@ class ScenarioTelemetryStore:
         self.ext_entity_counts: Counter[str] = Counter()
         self.ext_entity_sample_slot: dict[str, int] = {}
         self.persist_slots: list[int] = []
+        self._persist_type_host_counts: Counter[tuple[str, int]] = Counter()
         self._finalized = False
 
     def __len__(self) -> int:
@@ -307,10 +316,21 @@ class ScenarioTelemetryStore:
                     self.cmd_sample_slot.setdefault(cmd_k, slot)
 
         if ev.event_type in _PERSIST_TYPES and len(self.persist_slots) < 400:
-            self.persist_slots.append(slot)
+            pth_key = (ev.event_type, hid)
+            if self._persist_type_host_counts[pth_key] < 60:
+                self._persist_type_host_counts[pth_key] += 1
+                self.persist_slots.append(slot)
 
-        if ev.dst_ip and not ev.dst_ip.startswith(("10.", "127.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.3", "::1", "fe80")):
+        if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
             ent = ev.domain.lower() if ev.domain else ev.dst_ip
+            self.ext_entity_counts[ent] += 1
+            self.ext_entity_sample_slot.setdefault(ent, slot)
+        elif (
+            ev.src_ip
+            and ip_class(ev.src_ip) == "ext"
+            and (ev.source_type in _INBOUND_EXT_SOURCES or ev.event_type in _INBOUND_EXT_TYPES)
+        ):
+            ent = f"in:{ev.src_ip}"
             self.ext_entity_counts[ent] += 1
             self.ext_entity_sample_slot.setdefault(ent, slot)
 
@@ -483,6 +503,23 @@ class ScenarioTelemetryStore:
             }
             for ent, cnt in sorted(self.ext_entity_counts.items(), key=lambda x: (x[1], x[0]))[:per_cat]
         ]
+        picked_persist: list[int] = []
+        seen_p_keys: set[tuple[int, int]] = set()
+        for s in self.persist_slots:
+            pk = (self.etype_ids[s], self.host_ids[s])
+            if pk not in seen_p_keys:
+                seen_p_keys.add(pk)
+                picked_persist.append(s)
+                if len(picked_persist) >= per_cat:
+                    break
+        if len(picked_persist) < per_cat:
+            picked_set = set(picked_persist)
+            for s in self.persist_slots:
+                if s not in picked_set:
+                    picked_persist.append(s)
+                    picked_set.add(s)
+                    if len(picked_persist) >= per_cat:
+                        break
         persist_items = [
             {
                 "value": self.etypes[self.etype_ids[s]],
@@ -491,7 +528,7 @@ class ScenarioTelemetryStore:
                 "pid": self.pids[s],
                 "line": self.format_slot_line(s),
             }
-            for s in self.persist_slots[:per_cat]
+            for s in picked_persist
         ]
         return {
             "rare_commands": rare_cmds,

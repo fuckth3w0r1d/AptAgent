@@ -43,10 +43,10 @@ from submission_agent.tools.forensic_tools import ForensicToolbox
 
 class TestV15Features(unittest.TestCase):
     def test_three_family_routing_no_glm_strong_in_triage_and_low_cost_reservation(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v15")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v16")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v15")
-        self.assertGreaterEqual(calibrate_max_tokens("low", 2048), 6144)
+        self.assertEqual(cfg.analyzer, "aptagent_v16")
+        self.assertEqual(calibrate_max_tokens("low", 2048), 3072)
 
         full_platform_models = [
             "deepseek-v4.1-flash",
@@ -141,7 +141,12 @@ class TestV15Features(unittest.TestCase):
             )
             called_models.append((role, mdl, toks))
             if eff == "low":
-                self.assertGreaterEqual(toks, 6144)
+                if role == "triage":
+                    self.assertEqual(toks, 4096)
+                elif role == "investigator":
+                    self.assertGreaterEqual(toks, 4096)
+                else:
+                    self.assertGreaterEqual(toks, 6144)
             resp = LLMResponse(
                 content="{}",
                 model=mdl,
@@ -241,9 +246,9 @@ class TestV15Features(unittest.TestCase):
         self.assertEqual(len(adj_calls), 3)
         self.assertEqual(set(adj_calls), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
         self.assertEqual(len(ta_calls), 5)
-        self.assertEqual(ta_calls.count("glm-5.3"), 1)
+        self.assertEqual(ta_calls.count("glm-5.3"), 2)
         self.assertEqual(ta_calls.count("hy4"), 1)
-        self.assertEqual(ta_calls.count("deepseek-v4.1-flash"), 3)
+        self.assertEqual(ta_calls.count("deepseek-v4.1-flash"), 2)
 
     def test_exec_pid_isolation_and_no_cross_guid_process_merge(self) -> None:
         xml_a = (

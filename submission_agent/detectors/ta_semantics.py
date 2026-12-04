@@ -202,7 +202,7 @@ _PS4104_OBF_TOKENS = (
 )
 
 
-def _is_benign_ops_ps_wrapper(ev: NormalizedEvent, decoded_low: str) -> bool:
+def is_benign_ops_ps_wrapper(ev: NormalizedEvent, decoded_low: str) -> bool:
     if path_basename(ev.parent_image) != "wsmprovhost.exe":
         return False
     if not decoded_low:
@@ -229,7 +229,7 @@ def _has_non_ops_obfuscated_ps(ev: NormalizedEvent, cmd_low: str) -> bool:
         return False
     decoded = decode_ps_encoded_command(ev.command_line or "") or ""
     decoded_low = decoded.lower()
-    if _is_benign_ops_ps_wrapper(ev, decoded_low):
+    if is_benign_ops_ps_wrapper(ev, decoded_low):
         return False
     if any(flag in cmd_low for flag in _PS_HIDDEN_FLAGS):
         return True

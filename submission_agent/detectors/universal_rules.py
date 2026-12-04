@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import unquote_plus
 
+from submission_agent.detectors.ta_semantics import is_benign_ops_ps_wrapper
 from submission_agent.schema import (
     CandidateHit,
     NormalizedEvent,
@@ -117,6 +118,10 @@ _WEB_SCANNER_UA_RE = re.compile(
 )
 _PS_EVASION_RE = re.compile(
     r"(?:amsiutils|amsiinitfailed|amsiscanbuffer|\bamsi\b.*bypass|etweventwrite|virtualalloc|writeprocessmemory|createthread|reflectivepe|reflection\.assembly.*load)",
+    re.IGNORECASE,
+)
+_PS_OBFUSCATION_OR_HIDDEN_RE = re.compile(
+    r"(?:frombase64string|-w(?:in(?:dow(?:style)?)?)?\s+hidden\b)",
     re.IGNORECASE,
 )
 _SMTP_RISKY_EXTS = (
@@ -1124,7 +1129,11 @@ def _eval_command_rules(event: NormalizedEvent, cmd_text: str) -> list[Candidate
             return hits
         script_text = str(event.extra.get("ScriptBlockText") or cmd_text)
         if any(pat.search(script_text) for pat in _PS4104_PATTERNS):
-            ps_tactics = ("TA0002", "TA0005") if _PS_EVASION_RE.search(script_text) else ("TA0002",)
+            ps_tactics = (
+                ("TA0002", "TA0005")
+                if (_PS_EVASION_RE.search(script_text) or _PS_OBFUSCATION_OR_HIDDEN_RE.search(script_text))
+                else ("TA0002",)
+            )
             hits.append(_hit(event, "EXEC_PS4104_MALICIOUS_SCRIPT", 0.93, ps_tactics, f"Suspicious PowerShell 4104 script block: {script_text[:100]}"))
 
     if (
@@ -1172,7 +1181,7 @@ def _eval_command_rules(event: NormalizedEvent, cmd_text: str) -> list[Candidate
     if any(tok in cmd_low for tok in ("powershell", "pwsh", " -enc", " /enc", " -ec ", " /ec ")):
         decoded = decode_ps_encoded_command(cmd_text)
         if decoded and _PS_SUSPICIOUS_DECODED_RE.search(decoded):
-            enc_tactics = ("TA0002", "TA0005") if _PS_EVASION_RE.search(decoded) else ("TA0002",)
+            enc_tactics = ("TA0002",) if is_benign_ops_ps_wrapper(event, decoded.lower()) else ("TA0002", "TA0005")
             hits.append(_hit(event, "EXEC_PS_ENCODED", 0.94, enc_tactics, f"Decoded suspicious PowerShell EncodedCommand: {decoded[:100]}"))
 
     for rule in UNIVERSAL_RULES:
@@ -1180,10 +1189,17 @@ def _eval_command_rules(event: NormalizedEvent, cmd_text: str) -> list[Candidate
             continue
         if any(p.search(cmd_text) for p in rule.patterns):
             rule_score = rule.score
+            rule_tactics = rule.tactics
             if rule.rule_id == "CRED_SHADOW_ACCESS":
                 is_priv = event.user.strip().lower() in _PRIV_LINUX_USERS or "sudo" in cmd_low or event.action.lower() == "sudo"
                 rule_score = 0.88 if is_priv else 0.80
-            hits.append(_hit(event, rule.rule_id, rule_score, rule.tactics, rule.reason))
+            elif rule.rule_id == "EXEC_PS_CRADLE" and (
+                _PS_EVASION_RE.search(cmd_text) or _PS_OBFUSCATION_OR_HIDDEN_RE.search(cmd_text)
+            ):
+                dec_cradle = decode_ps_encoded_command(cmd_text) or ""
+                if not is_benign_ops_ps_wrapper(event, dec_cradle.lower()):
+                    rule_tactics = ("TA0002", "TA0005")
+            hits.append(_hit(event, rule.rule_id, rule_score, rule_tactics, rule.reason))
     return hits
 
 

@@ -69,7 +69,14 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         )
         target_extra = []
         target_excl = set()
-        target_summary = state.triage.summary
+        dispute_parts = [
+            f"Triage attack summary ({state.triage.attack_votes}/{state.triage.total_valid} attack votes): {state.triage.summary or '-'}",
+            f"Investigator benign assessment (tool_turns={prop.tool_turns}, conf={prop.confidence:.2f}): {(prop.attack_summary or '-')[:600]}",
+        ]
+        ledger_sum = state.ledger.render_compact_summary()
+        if ledger_sum:
+            dispute_parts.append(f"Investigation ledger:\n{ledger_sum[:1000]}")
+        target_summary = "\n".join(dispute_parts)
 
     if not target_clusters and not target_extra:
         return state

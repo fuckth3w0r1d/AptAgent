@@ -4,7 +4,19 @@ from collections.abc import Iterable
 from typing import Any
 
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
-from submission_agent.schema import normalize_alias_token, normalize_cluster_id
+from submission_agent.env.models import CONTAINER_BASENAMES
+from submission_agent.env.witness_extractor import is_security_sensitive_registry
+from submission_agent.schema import normalize_alias_token, normalize_cluster_id, path_basename
+
+_HIGH_SIGNAL_LINEAGE_ACTIONS = frozenset(
+    {
+        "Sysmon:8",
+        "eCAR:THREAD:REMOTE_CREATE",
+        "WinSec:4697",
+        "WinSec:4698",
+        "WinSys:7045",
+    }
+)
 
 
 class EvidenceBasket:
@@ -184,6 +196,23 @@ class EvidenceBasket:
                     if sibling_pid not in seen:
                         _add(sibling_pid)
                         added_here += 1
+                if added_here < max_expand_per_pid and path_basename(node.image) not in CONTAINER_BASENAMES:
+                    for action_pid in node.action_ids:
+                        if added_here >= max_expand_per_pid:
+                            break
+                        if action_pid in seen:
+                            continue
+                        aev = self.graph.events.get(action_pid)
+                        if aev is None:
+                            continue
+                        is_high_sig = (
+                            action_pid in self.graph.rule_hits_by_id
+                            or aev.event_type in _HIGH_SIGNAL_LINEAGE_ACTIONS
+                            or (aev.event_type == "Sysmon:13" and is_security_sensitive_registry(aev.target_path))
+                        )
+                        if is_high_sig:
+                            _add(action_pid)
+                            added_here += 1
             if ev.source_type.startswith("zeek_") and ev.uid:
                 for zpid in self.graph._expand_zeek_uid(ev.uid):
                     if added_here >= max_expand_per_pid:

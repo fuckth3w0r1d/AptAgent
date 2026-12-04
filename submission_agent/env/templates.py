@@ -352,13 +352,17 @@ def build_entity_key(event: NormalizedEvent) -> str | None:
                         return None
                     return f"ent:dom|{dom}"
             return f"ent:ip|{event.dst_ip}"
-        if src == "zeek_http" and event.src_ip and ip_class(event.src_ip) == "ext":
+        if src in {"zeek_http", "zeek_conn"} and event.src_ip and ip_class(event.src_ip) == "ext":
             return f"ent:src_ip|{event.src_ip}"
     if src == "web_access" and event.src_ip and ip_class(event.src_ip) == "ext":
         return f"ent:web_src|{event.src_ip}"
     if src == "zeek_smtp" and event.src_ip and ip_class(event.src_ip) == "ext":
         mf = str(event.extra.get("mailfrom") or "").strip().lower()
         return f"ent:smtp|{event.src_ip}|{mf[:80]}"
+    if src == "syslog" and event.src_ip and ip_class(event.src_ip) == "ext":
+        return f"ent:syslog_src|{event.src_ip}"
+    if event.event_type in {"WinSec:4624", "WinSec:4625"} and event.src_ip and ip_class(event.src_ip) == "ext":
+        return f"ent:auth_src|{event.src_ip}"
     return None
 
 

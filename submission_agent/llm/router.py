@@ -50,8 +50,10 @@ def calibrate_max_tokens(effort: str, requested: int) -> int:
     req = max(512, int(requested))
     if eff in {"high", "max"}:
         return max(req, 8192)
-    if eff in {"medium", "low"}:
+    if eff == "medium":
         return max(req, 6144)
+    if eff == "low":
+        return max(req, 3072)
     return max(req, 1536)
 
 

@@ -1011,7 +1011,7 @@ def _bridge_shared_rare_ext_ips(
         if 2 <= len(entries) <= 12:
             prev_ts, prev_tag = entries[0]
             for cur_ts, cur_tag in entries[1:]:
-                if abs(cur_ts - prev_ts) <= 300.0:
+                if abs(cur_ts - prev_ts) <= 3600.0:
                     dsu.union(prev_tag, cur_tag)
                 prev_ts, prev_tag = cur_ts, cur_tag
 
@@ -1042,14 +1042,14 @@ def _add_login_for_node(
     if node.logon_id and node.logon_id not in SYSTEM_LOGON_IDS:
         for lpid in graph.ecar_logins_by_logon.get((node.host, node.logon_id), ()):
             lev = graph.events[lpid]
-            if lev.timestamp is not None and -5.0 <= (node.create_ts - lev.timestamp) <= 1800.0:
+            if lev.timestamp is not None and -5.0 <= (node.create_ts - lev.timestamp) <= 14400.0:
                 if lpid not in seen_log:
                     seen_log.add(lpid)
                     login_ids.append(lpid)
                 matched_login_ts = lev.timestamp
         for wpid in graph.winsec_4624_by_logon.get((node.host, node.logon_id), ()):
             wev = graph.events[wpid]
-            if wev.timestamp is not None and -5.0 <= (node.create_ts - wev.timestamp) <= 1800.0:
+            if wev.timestamp is not None and -5.0 <= (node.create_ts - wev.timestamp) <= 14400.0:
                 if wpid not in seen_log:
                     seen_log.add(wpid)
                     login_ids.append(wpid)

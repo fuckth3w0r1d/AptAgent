@@ -289,18 +289,23 @@ class CrossScenarioBaseline:
         in_self = 1 if (sc is not None and img_hash in sc) else 0
         b_other = max(0, self.online_image_df.get(img_hash, 0) - in_self)
         fam_other = self._online_other_for_family(scenario_name, source_family)
-        if a_df >= 1:
+        img_lcnt = local_count
+        if img_lcnt is None:
+            sc_img_cnts = self.per_scenario_image_counts.get(scenario_name)
+            img_lcnt = sc_img_cnts.get(img_hash, 1) if sc_img_cnts is not None else 1
+        if self._soft_prior_active(fam_other):
+            if a_df >= 1:
+                if b_other >= 1:
+                    return False
+                if self.num_prior_scenarios >= 3 and a_df >= self.num_prior_scenarios and img_lcnt >= 15:
+                    return False
+        elif a_df >= 1:
             return False
         total_other = self.num_prior_scenarios + fam_other
         if total_other <= 0:
             return False
-        if b_other >= 1:
-            img_lcnt = local_count
-            if img_lcnt is None:
-                sc_img_cnts = self.per_scenario_image_counts.get(scenario_name)
-                img_lcnt = sc_img_cnts.get(img_hash, 1) if sc_img_cnts is not None else 1
-            if img_lcnt >= 15:
-                return False
+        if b_other >= 1 and img_lcnt >= 15:
+            return False
         if fam_other <= 4:
             return b_other == 0
         allowed_b_other = min(3, max(1, int(0.14 * fam_other)))
@@ -414,6 +419,9 @@ class CrossScenarioBaseline:
             ent_lcnt = sc_ents.get(entity_hash, 1) if sc_ents is not None else lcnt
             if ent_other == 0 and ent_lcnt <= 16:
                 ent_bonus = 0.78 if ent_lcnt <= 4 else 0.64
+
+        if not tpl_hash:
+            return ent_bonus
 
         if not soft_prior and a_df >= 2:
             return ent_bonus

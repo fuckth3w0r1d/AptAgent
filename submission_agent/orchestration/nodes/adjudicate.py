@@ -114,6 +114,7 @@ def _run_adjudicator_vote(
     companion_cids: set[str] | None = None,
     det_anchor_cids: set[str] | None = None,
     strict_attack_majority: bool = False,
+    require_unanimous_attack: bool = False,
 ) -> tuple[list[EntityCluster], list[str], set[str], dict[str, Any]]:
     graph = state.graph
     basket = state.basket
@@ -248,7 +249,9 @@ def _run_adjudicator_vote(
             return [], [], set(), {"adjudicator": "dispute_failed_benign"}
         return _fallback_on_unrun("failed_keep_primary")
 
-    if strict_attack_majority:
+    if require_unanimous_attack:
+        veto_benign = not (v_valid >= 2 and attack_votes == v_valid)
+    elif strict_attack_majority:
         veto_benign = not (v_valid >= 2 and attack_votes >= max(2, math.ceil(v_valid * 2 / 3)))
     elif v_valid >= 2:
         veto_benign = benign_votes >= math.ceil(v_valid * 2 / 3)
@@ -298,9 +301,17 @@ def _run_adjudicator_vote(
         for c in proposal.confirmed_clusters:
             if c.cluster_id in kept_id_set:
                 continue
-            if is_overlapping_same_host_newbin_stage(graph, c, kept_clusters) or (
-                c.cluster_id in det_anchor_set and is_corroborated_deterministic_stage(graph, c, kept_clusters)
-            ):
+            c_votes = cluster_keep_votes[c.cluster_id]
+            allow_newbin_stage = (
+                is_overlapping_same_host_newbin_stage(graph, c, kept_clusters)
+                and not (v_valid >= 3 and c_votes == 0 and c.max_rule_score < 0.85)
+            )
+            allow_det_stage = (
+                c.cluster_id in det_anchor_set
+                and (v_valid < 2 or c_votes >= 1)
+                and is_corroborated_deterministic_stage(graph, c, kept_clusters)
+            )
+            if allow_newbin_stage or allow_det_stage:
                 kept_clusters.append(c)
                 kept_id_set.add(c.cluster_id)
 
@@ -411,22 +422,34 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
                 dispute_comp_cids.update(c.cluster_id for c in companions)
                 fallback_clusters = fallback_clusters + companions
 
+        dispute_parts = [
+            f"Disputed case: triage flagged attack ({state.triage.attack_votes}/{state.triage.total_valid}) "
+            f"with initial summary: {state.triage.summary or '-'}",
+            f"Investigator benign assessment (tool_turns={prop.tool_turns}, conf={prop.confidence:.2f}): "
+            f"{(prop.attack_summary or '-')[:600]}",
+        ]
+        ledger_sum = state.ledger.render_compact_summary()
+        if ledger_sum:
+            dispute_parts.append(f"Investigation ledger:\n{ledger_sum[:1000]}")
         dispute_prop = InvestigationProposal(
             verdict="attack",
             confirmed_clusters=fallback_clusters,
-            attack_summary=(
-                f"Disputed case: triage flagged attack ({state.triage.attack_votes}/{state.triage.total_valid}) "
-                f"while investigator leaned benign (conf={prop.confidence:.2f}). Initial summary: {state.triage.summary or '-'}"
-            ),
+            attack_summary="\n".join(dispute_parts),
             confidence=state.triage.confidence if is_vote_attack else 0.75,
             tool_turns=prop.tool_turns,
         )
+        has_high_rule_candidate = any(
+            c.max_rule_score >= 0.90 and c.cadence_tag != "PERIODIC_BG"
+            for c in fallback_clusters
+        )
+        require_unanimous = prop.tool_turns >= 1 and not has_high_rule_candidate
         final_clusters, final_extra, final_excluded, adj_meta = _run_adjudicator_vote(
             state,
             dispute_prop,
             force_vote=True,
             companion_cids=dispute_comp_cids,
             strict_attack_majority=True,
+            require_unanimous_attack=require_unanimous,
         )
         adj_meta = {**adj_meta, "benign_disputed": True}
         prop = dispute_prop

@@ -127,6 +127,10 @@ class InvestigationLedger:
                 lines.append(
                     f"  - target={c.target} verdict={c.verdict} excl={c.exclude_aliases[:6]} reason={c.reason[:140]}"
                 )
+        if self.entity_baselines:
+            lines.append("Ledger entity baselines:")
+            for key, summary in list(self.entity_baselines.items())[-max_items:]:
+                lines.append(f"  - {key}: {summary[:200]}")
         if self.blindspot_findings:
             lines.append("Blindspot audit findings: " + "; ".join(self.blindspot_findings[-4:]))
         return "\n".join(lines)
@@ -164,5 +168,6 @@ class InvestigationLedger:
                 }
                 for c in self.counter_evidence
             ],
+            "entity_baselines": dict(self.entity_baselines),
             "blindspot_findings": list(self.blindspot_findings),
         }

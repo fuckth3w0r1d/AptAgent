@@ -17,14 +17,20 @@ from submission_agent.context.skills import render_skills_block, select_skills_f
 from submission_agent.detectors.ta_semantics import build_semantic_ta_pool
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.models import cluster_core_ids
-from submission_agent.env.templates import ip_class
+from submission_agent.env.templates import ip_class, normalize_text
 
 if TYPE_CHECKING:
     from submission_agent.orchestration.ledger import InvestigationLedger
     from submission_agent.tools.basket import EvidenceBasket
     from submission_agent.tools.forensic_tools import ForensicToolbox
 
-from submission_agent.schema import SKELETON_EVENT_TYPES, TERM_EVENT_TYPES, norm_path, path_basename
+from submission_agent.schema import (
+    SKELETON_EVENT_TYPES,
+    TERM_EVENT_TYPES,
+    NormalizedEvent,
+    norm_path,
+    path_basename,
+)
 
 _GROUPABLE_NOISE_EVENT_TYPES = frozenset(
     {
@@ -178,6 +184,8 @@ def build_investigator_initial_messages(
     max_compact_events: int = 120,
     vote_guidance: str = "",
     ledger: InvestigationLedger | None = None,
+    preexpand_clusters: list[EntityCluster] | None = None,
+    max_preexpand_events: int = 60,
 ) -> list[dict[str, str]]:
     overview = graph.render_scenario_overview()
     rule_ids = [h.rule_id for hits in graph.rule_hits_by_id.values() for h in hits]
@@ -222,6 +230,85 @@ def build_investigator_initial_messages(
             "(global top + per-host guaranteed + novel/cross-host/multi-modal + low-rule multi-source)."
         )
         sections.append("<TELEMETRY_DATA>\n" + cards + "\n</TELEMETRY_DATA>")
+        if preexpand_clusters and max_preexpand_events > 0:
+            lead_clusters: list[EntityCluster] = []
+            seen_lead: set[str] = set()
+            for c in preexpand_clusters:
+                if c.cluster_id not in seen_lead and cluster_core_ids(c):
+                    seen_lead.add(c.cluster_id)
+                    lead_clusters.append(c)
+            if lead_clusters:
+                basket.register_visible_clusters([c.cluster_id for c in lead_clusters], is_initial=False)
+                lead_cores = [cluster_core_ids(c) for c in lead_clusters]
+                lead_ranked = [
+                    _rank_cluster_bundle_events(graph, c, core_ids)
+                    for c, core_ids in zip(lead_clusters, lead_cores, strict=False)
+                ]
+                quotas = [0] * len(lead_clusters)
+                rem = int(max_preexpand_events)
+                active_idx = [i for i, core_ids in enumerate(lead_cores) if core_ids]
+                while rem > 0 and active_idx:
+                    share = max(1, rem // len(active_idx))
+                    next_active: list[int] = []
+                    for idx in active_idx:
+                        avail = len(lead_cores[idx]) - quotas[idx]
+                        take = min(avail, share, rem)
+                        quotas[idx] += take
+                        rem -= take
+                        if quotas[idx] < len(lead_cores[idx]):
+                            next_active.append(idx)
+                        if rem <= 0:
+                            break
+                    active_idx = next_active
+                lead_lines: list[str] = []
+                for idx, c in enumerate(lead_clusters):
+                    core_ids = lead_cores[idx]
+                    quota = quotas[idx]
+                    pos_map = {pid: pos for pos, pid in enumerate(core_ids)}
+                    chosen_pids = sorted(lead_ranked[idx][:quota], key=lambda p: pos_map[p])
+                    ev_lines: list[str] = []
+                    for pid in chosen_pids:
+                        line = basket.format_event_line(
+                            pid,
+                            max_len=380,
+                            is_discovery=False,
+                            pid_to_clusters=pid_to_clusters,
+                        )
+                        if line:
+                            ev_lines.append("  " + line)
+                    shown = len(ev_lines)
+                    if shown >= len(core_ids):
+                        basket.mark_inspected(c.cluster_id)
+                        hdr_tail = f"shown {shown}/{len(core_ids)} core events, complete"
+                    else:
+                        hdr_tail = (
+                            f"shown {shown}/{len(core_ids)} core events; "
+                            f'use inspect_cluster(cluster_id="{c.cluster_id}", offset={shown}) for remaining'
+                        )
+                    rule_tags = sorted({h.rule_id for h in c.rule_hits})
+                    bin_flag = ", NEW_BIN" if c.has_novel_image else ""
+                    cad_flag = f", {c.cadence_tag}" if c.cadence_tag else ""
+                    lead_lines.append(
+                        f"=== LEAD {c.cluster_id} (hosts={','.join(c.hosts)}, {hdr_tail}{bin_flag}{cad_flag}) ==="
+                    )
+                    if rule_tags:
+                        lead_lines.append(f"  Triggered rules: {', '.join(rule_tags)}")
+                    lead_lines.extend(ev_lines)
+                lead_cid_set = {c.cluster_id for c in lead_clusters}
+                rel_links = [
+                    lk
+                    for lk in graph.cross_cluster_links
+                    if str(lk.get("src") or "") in lead_cid_set or str(lk.get("dst") or "") in lead_cid_set
+                ][:12]
+                if rel_links:
+                    lead_lines.append("=== CROSS-CLUSTER LINKS FOR LEAD CLUSTERS ===")
+                    for lk in rel_links:
+                        lead_lines.append(
+                            f"  [GRAPH_LINK] {lk['src']}<->{lk['dst']} ({lk['type']}: {lk['indicator']})"
+                        )
+                sections.extend(
+                    ["", "<INITIAL_LEAD_EVIDENCE>\n" + "\n".join(lead_lines) + "\n</INITIAL_LEAD_EVIDENCE>"]
+                )
 
     if ledger is not None:
         lsum = ledger.render_compact_summary()
@@ -630,6 +717,25 @@ def build_adjudicator_messages(
     return msgs
 
 
+def _ta_action_fingerprint(ev: NormalizedEvent) -> tuple[str, str, str]:
+    host = (ev.host or "-").lower()
+    etype = ev.event_type or ev.source_type or "-"
+    img = path_basename(ev.image_path)
+    if ev.command_line:
+        sig_body = normalize_text(ev.command_line, host=ev.host, user=ev.user, max_len=64)
+    elif ev.target_path:
+        sig_body = normalize_text(ev.target_path, host=ev.host, user=ev.user, max_len=64)
+    elif ev.domain:
+        sig_body = ev.domain.strip().lower().rstrip(".")[:64]
+    elif ev.dst_ip:
+        sig_body = f"{ev.dst_ip}:{ev.dst_port}"
+    elif ev.url:
+        sig_body = normalize_text(ev.url, host=ev.host, user=ev.user, max_len=64)
+    else:
+        sig_body = normalize_text(ev.summary, host=ev.host, user=ev.user, max_len=64)
+    return (host, etype, f"{img}|{sig_body}")
+
+
 def build_ta_specialist_messages(
     *,
     graph: ScenarioEntityGraph,
@@ -638,7 +744,7 @@ def build_ta_specialist_messages(
     attack_summary: str,
     draft_tactics: list[dict[str, object]],
     pid_to_clusters: dict[str, list[str]],
-    max_events: int = 120,
+    max_events: int = 160,
     include_draft: bool = True,
 ) -> list[dict[str, str]]:
     for pid in confirmed_ids:
@@ -673,7 +779,42 @@ def build_ta_specialist_messages(
                 if len(keep_set) < max_events:
                     keep_set.add(pid)
 
+        seen_action_fps: set[tuple[str, str, str]] = {
+            _ta_action_fingerprint(graph.events[pid]) for pid in keep_set
+        }
         high_sig = [pid for pid in full_ordered if pid in graph.rule_hits_by_id or pid in graph.novel_image_ids]
+        ranked_high_sig = sorted(
+            high_sig,
+            key=lambda p: (
+                -max((h.score for h in graph.rule_hits_by_id.get(p, ())), default=0.0),
+                0 if p in graph.novel_image_ids else 1,
+                graph.events[p].timestamp or 0.0,
+                p,
+            ),
+        )
+        for pid in ranked_high_sig:
+            if len(keep_set) >= max_events:
+                break
+            if pid in keep_set:
+                continue
+            fp = _ta_action_fingerprint(graph.events[pid])
+            if fp not in seen_action_fps:
+                seen_action_fps.add(fp)
+                keep_set.add(pid)
+
+        for pid in full_ordered:
+            if len(keep_set) >= max_events:
+                break
+            if pid in keep_set:
+                continue
+            ev = graph.events[pid]
+            if ev.event_type in TERM_EVENT_TYPES:
+                continue
+            fp = _ta_action_fingerprint(ev)
+            if fp not in seen_action_fps:
+                seen_action_fps.add(fp)
+                keep_set.add(pid)
+
         for pid in high_sig[: max_events * 2 // 3]:
             if len(keep_set) >= max_events:
                 break

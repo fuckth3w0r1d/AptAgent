@@ -307,6 +307,8 @@ class OpenAICompatClient:
                         empty_reason_cap = None
                     elif cur_effort == "low" and "glm-5.3-flash" in model_key:
                         empty_reason_cap = 10000
+                    elif cur_effort == "low":
+                        empty_reason_cap = max(12000, min(24000, int(max_tokens * 4.0)))
                     else:
                         empty_reason_cap = max(24000, int(max_tokens * 5.2))
 

@@ -54,7 +54,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             attack_summary=attack_summary,
             draft_tactics=draft_tactics,
             pid_to_clusters=toolbox.pid_to_clusters,
-            max_events=120,
+            max_events=160,
             include_draft=True,
         )
         if t_count == 1:
@@ -67,7 +67,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 attack_summary=attack_summary,
                 draft_tactics=draft_tactics,
                 pid_to_clusters=toolbox.pid_to_clusters,
-                max_events=120,
+                max_events=160,
                 include_draft=False,
             )
             if t_count == 5:
@@ -76,14 +76,20 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft]
 
         use_strong_glm = state.tier == 1 and rem_b >= 0.16 and rem_s >= 50.0
+        use_dual_glm = use_strong_glm and rem_b >= 0.22
         glm_slot = ("glm-5.3", "hy4", "glm-5.3-flash") if use_strong_glm else ("hy4", "glm-5.3-flash", "deepseek-v4.1-flash")
         hy4_slot = ("hy4", "deepseek-v4.1-flash", "glm-5.3") if use_strong_glm else ("deepseek-v4.1-flash", "hy4", "glm-5.3-flash")
+        fifth_slot = (
+            ("glm-5.3", "deepseek-v4.1-flash", "hy4")
+            if use_dual_glm
+            else ("deepseek-v4.1-flash", "glm-5.3-flash", "hy4")
+        )
         slot_prefs = [
             ("deepseek-v4.1-flash",),
             glm_slot,
             hy4_slot,
             ("deepseek-v4.1-flash",),
-            ("deepseek-v4.1-flash", "hy4"),
+            fifth_slot,
         ]
         panel = router.pick_diverse_panel(
             "ta_specialist",

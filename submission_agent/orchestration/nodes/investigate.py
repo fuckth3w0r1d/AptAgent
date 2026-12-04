@@ -5,12 +5,13 @@ from typing import Any
 
 from submission_agent.context.assembler import build_investigator_initial_messages
 from submission_agent.context.compactor import compact_messages
-from submission_agent.env.models import cluster_core_ids
+from submission_agent.env.models import EntityCluster, cluster_core_ids
 from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import find_companion_clusters
 from submission_agent.orchestration.ledger import CausalLinkClaim, StepHypothesis
 from submission_agent.orchestration.state import InvestigationProposal, InvestigationState
+from submission_agent.tools.basket import EvidenceBasket
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.orchestration.investigate")
@@ -49,6 +50,48 @@ def _record_ledger_claims(state: InvestigationState, data: dict[str, Any]) -> No
                 tactics=draft_tas[:8],
             )
         )
+
+
+def _record_baseline_outputs(state: InvestigationState, rendered_text: str) -> None:
+    for raw_line in rendered_text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("get_entity_baseline(") or line.startswith("get_entity_baseline error"):
+            continue
+        end_idx = line.find(")")
+        if end_idx > len("get_entity_baseline("):
+            key = line[len("get_entity_baseline(") : end_idx].strip()
+            if key:
+                state.ledger.record_entity_baseline(key[:120], line[:240])
+
+
+def _is_complex_investigation(
+    state: InvestigationState,
+    basket: EvidenceBasket,
+    lead_clusters: list[EntityCluster],
+    best_attack: InvestigationProposal | None,
+) -> bool:
+    if state.blindspot_escalated:
+        return True
+    if 0 < state.triage.attack_votes < state.triage.total_valid:
+        return True
+    if len(basket.inspected_cluster_ids) >= 4:
+        return True
+    graph = state.graph
+    if graph is None:
+        return False
+    hosts: set[str] = set()
+    rel_clusters: list[EntityCluster] = list(lead_clusters)
+    for cid in basket.inspected_cluster_ids:
+        c = graph.get_cluster(cid)
+        if c is not None:
+            rel_clusters.append(c)
+    if best_attack is not None:
+        rel_clusters.extend(best_attack.confirmed_clusters)
+    for c in rel_clusters:
+        for h in c.hosts:
+            if h and not graph.is_sensor_host(h):
+                hosts.add(h)
+    return len(hosts) >= 2
 
 
 def _serialize_turn(data: dict[str, Any]) -> str:
@@ -143,6 +186,15 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         )
         require_tool_before_benign = bool(targets)
 
+    preexpand_clusters: list[EntityCluster] | None = None
+    if not state.is_compact:
+        preexpand_clusters = (
+            list(state.blindspot_lead_clusters[:3])
+            or list(state.triage.consensus_clusters[:3])
+            or list(state.strong_signal_clusters[:3])
+            or [c for cid in state.triage.lead_cluster_ids[:3] if (c := graph.get_cluster(cid)) is not None]
+        ) or None
+
     messages = build_investigator_initial_messages(
         graph=graph,
         basket=basket,
@@ -152,9 +204,16 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         max_compact_events=state.max_events,
         vote_guidance=vote_guidance,
         ledger=state.ledger,
+        preexpand_clusters=preexpand_clusters,
+        max_preexpand_events=60,
     )
 
-    max_tool_turns = 3 if state.tier == 1 else (1 if state.tier == 2 else 0)
+    if state.tier == 1:
+        max_tool_turns = 4 if (state.remaining_seconds() >= 90.0 and state.remaining_budget() >= 0.25) else 3
+    elif state.tier == 2:
+        max_tool_turns = 1
+    else:
+        max_tool_turns = 0
     tool_turns = 0
     did_companion_expand = False
     did_benign_nudge = False
@@ -177,11 +236,26 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         effort = "low"
         max_toks = 6144 if is_finalizing_turn else 4096
         timeout_s = 85.0 if is_finalizing_turn else 70.0
+        turn_model = primary_model
+        if (
+            is_finalizing_turn
+            and state.tier == 1
+            and state.remaining_budget() >= 0.35
+            and rem_s >= 75.0
+            and _is_complex_investigation(state, basket, preexpand_clusters or [], best_attack)
+        ):
+            turn_model = (
+                router.pick_model(
+                    "investigator",
+                    preferred_order=("glm-5.3", "deepseek-v4.1-flash"),
+                )
+                or primary_model
+            )
 
         res = router.call_structured(
             role="investigator",
             messages=messages,
-            model=primary_model,
+            model=turn_model,
             effort_override=effort,
             max_tokens_override=max_toks,
             scenario_budget_remaining_cny=state.remaining_budget(),
@@ -216,6 +290,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                 continue
 
             batch = toolbox.execute_batch(calls, max_calls=4, max_total_chars=12000)
+            _record_baseline_outputs(state, batch.rendered_text)
             tool_turns += 1
             messages.append({"role": "assistant", "content": _serialize_turn(data)})
             if batch.executed_calls == 0 and batch.cached_calls > 0:
@@ -254,14 +329,18 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                 and max_tool_turns > 0
             ):
                 did_benign_nudge = True
-                target_cids = (
-                    [c.cluster_id for c in initial_best_attack.confirmed_clusters[:3]]
-                    if initial_best_attack and initial_best_attack.confirmed_clusters
-                    else (
-                        [c.cluster_id for c in state.strong_signal_clusters[:3]]
-                        or list(state.triage.lead_cluster_ids[:3])
+                target_cids = [
+                    cid
+                    for cid in (
+                        [c.cluster_id for c in initial_best_attack.confirmed_clusters[:3]]
+                        if initial_best_attack and initial_best_attack.confirmed_clusters
+                        else (
+                            [c.cluster_id for c in state.strong_signal_clusters[:3]]
+                            or list(state.triage.lead_cluster_ids[:3])
+                        )
                     )
-                )
+                    if cid not in basket.inspected_cluster_ids
+                ]
                 if target_cids:
                     auto_calls = [
                         {"tool": "inspect_cluster", "args": {"cluster_id": cid, "offset": 0, "limit": 28}}
@@ -337,18 +416,24 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                     else ""
                 )
                 messages.append({"role": "assistant", "content": _serialize_turn(data)})
+                follow_hint = (
+                    'Confirm true attack clusters/events, exclude unrelated aliases, run additional forensic queries if new leads appeared, or submit action="finalize".'
+                    if tool_turns < max_tool_turns
+                    else 'Confirm true attack clusters/events, exclude unrelated aliases, and submit action="finalize".'
+                )
                 messages.append(
                     {
                         "role": "user",
                         "content": (
                             f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n"
                             f"Review the expanded core witness events above.{comp_note} "
-                            'Confirm true attack clusters/events, exclude unrelated aliases, and submit action="finalize".'
+                            f"{follow_hint}"
                         ),
                     }
                 )
                 messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
-                is_finalizing_turn = True
+                if tool_turns >= max_tool_turns:
+                    is_finalizing_turn = True
                 continue
 
         if (

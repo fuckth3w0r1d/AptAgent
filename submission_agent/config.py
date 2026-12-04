@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ANALYZER = "aptagent_v15"
+DEFAULT_ANALYZER = "aptagent_v16"
 
 
 def parse_openai_models(raw_value: str | None) -> list[str]:

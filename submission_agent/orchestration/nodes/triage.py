@@ -75,7 +75,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         mdl = panel[slot_idx] if slot_idx < len(panel) else None
         fam = model_family(mdl or "")
         eff = "none" if (fam == FAMILY_DEEPSEEK and slot_idx == 1) else "low"
-        max_toks = 2048 if eff == "none" else 6144
+        max_toks = 2048 if eff == "none" else 4096
         wait_cap = 32.0 if "glm-5.3-flash" in (mdl or "").lower() else 60.0
         res = router.call_structured(
             role="triage",
