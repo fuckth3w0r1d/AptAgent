@@ -35,13 +35,17 @@
 
 ## 3. 协作铁律（防止线上翻车）
 
-1. **严禁针对特定数据集硬编码过拟合**：禁止写死场景名、主机名、用户名、IP、样本文件名或特定商业软件白名单。所有过滤、关联与归因规则必须建立在通用操作系统与网络安全语义之上，以泛化到未知盲测场景。
-2. **严禁泄露密钥或提交大文件**：绝不提交 `.env`、`OPENAI_API_KEY`、`train/`、`data/`、`*.zip`、`*.tar`、`.local-output/`。
-3. **保持运行时零第三方依赖与 `uv` 环境管理**：
+1. **严守数据集使用边界（`train/` 与 `data/` 职责分离）**：
+   - `train/` 是赛事官方给出的 A 榜训练数据集，反映官方真实日志规模、信噪比与标注口径；
+   - `data/` 是团队自行收集整理的高质量参考数据集（含 `data/bench_dev`、`data/bench_blind` 等），**只能作为测试集用于泛化能力观测与回归参考，严禁当作训练集使用**。
+   - 严禁为了拉高 `data/` 上的本地分数，而在检测规则、核心见证过滤、图桥接、裁决阈值或提示词中引入针对自收集语料特定噪声形态的激进剪枝与特化逻辑。任何算法改动必须基于通用安全与操作系统语义成立，且需以官方真实分布及线上 B 榜指标为首要判断依据。
+2. **严禁针对特定数据集硬编码过拟合**：禁止写死场景名、主机名、用户名、IP、样本文件名或特定商业软件白名单。所有过滤、关联与归因规则必须建立在通用操作系统与网络安全语义之上，以泛化到未知盲测场景。
+3. **严禁泄露密钥或提交大文件**：绝不提交 `.env`、`OPENAI_API_KEY`、`train/`、`data/`、`*.zip`、`*.tar`、`.local-output/`。
+4. **保持运行时零第三方依赖与 `uv` 环境管理**：
    - 运行时严格限定 Python 3.12 标准库；开发工具（如 `ruff`）通过 `uv` 管理。如确需引入运行时依赖，必须通过 `uv add` 管理并执行 `make export-req` 更新 `requirements.txt`（容器线上运行环境无公网访问）。
-4. **保持官方容器契约不变**：不要改动 `Dockerfile` 的 `ENTRYPOINT ["python", "-m", "submission_agent.runner"]`、`USER root`、`contest.contract.version="2"`；不要在 `$ANSWER_PATH` 写出除 `<场景名>/predict.json` 和 0 字节 `done.txt` 之外的任何文件；不要向只读的 `$DATA_PATH` 写入数据。
-5. **保持单向无环分层依赖**：严格遵守 `schema` → `parsers` → `detectors` → `env` → `tools` → `context` → `orchestration` → `app` 依赖方向，禁止跨层回环引用。
-6. **合并前必跑检查**：
+5. **保持官方容器契约不变**：不要改动 `Dockerfile` 的 `ENTRYPOINT ["python", "-m", "submission_agent.runner"]`、`USER root`、`contest.contract.version="2"`；不要在 `$ANSWER_PATH` 写出除 `<场景名>/predict.json` 和 0 字节 `done.txt` 之外的任何文件；不要向只读的 `$DATA_PATH` 写入数据。
+6. **保持单向无环分层依赖**：严格遵守 `schema` → `parsers` → `detectors` → `env` → `tools` → `context` → `orchestration` → `app` 依赖方向，禁止跨层回环引用。
+7. **合并前必跑检查**：
    ```bash
    make lint
    make test

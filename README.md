@@ -31,6 +31,13 @@ AptAgent/
 └── Makefile                         # 常用开发、评测与打包命令
 ```
 
+## 数据集定位与使用边界
+
+本仓库本地存在两类数据目录，二者在研发与评测中的职责必须严格区分：
+
+- **`train/`（官方 A 榜训练数据集）**：赛事主办方提供的标准训练场景集，完整体现官方平台真实的多源日志分布、场景体量（单场景约 20 万–40 万条日志）、背景噪声结构以及 `Label.json` 标注口径（包括进程完整生命周期事件与跨源协同记录），是算法设计与对齐官方契约的核心依据。
+- **`data/`（自收集高质量参考测试集）**：基于公开真实攻防语料自行整理构建的多场景参考测试集（包含 `data/bench_dev` 与 `data/bench_blind`），**仅作为泛化检验与横向回归测试参考使用，严禁将其当作训练集**。迭代过程中不得围绕 `data/` 中的特定采集环境、噪声模式或误报个例进行针对性调参、特化剪枝、规则特判或提示词堆砌；由于自收集语料在采集环境、日志噪点密度和标注粒度上与官方 B 榜存在客观分布差异，针对 `data/` 过度优化会直接损伤真实线上 B 榜的召回与得分。
+
 ## 快速开始
 
 ```bash
@@ -41,26 +48,25 @@ make sync
 make lint
 make test
 
-# 运行 A 榜离线确定性基线（零大模型调用）
+# 运行官方 A 榜离线确定性基线（零大模型调用）
 make eval PROFILE=rule_only
 
-# 运行 A 榜去先验留一法在线评测（通过 .env 提供 API 凭据）
+# 运行官方 A 榜去先验留一法在线评测（通过 .env 提供 API 凭据）
 uv run --env-file .env python scripts/evaluate_all.py \
   --data-dir train --output-dir .local-output/train_online \
   --profile default --patch configs/profiles/leave_one_out.json
 
-# 构建并校验 21 场景权威基准（严格官方 6 类日志格式、零 A 榜背景重叠）
-# 拆分为 data/bench_dev（14 场景调试集）与 data/bench_blind（7 场景黑盒锁死验收集）
+# 构建并校验 21 场景自收集参考测试集（仅作测试参考，不作为训练集）
 uv run python scripts/build_authoritative_bench.py
 make eval DATA_DIR=data/bench_dev PROFILE=rule_only
 make eval DATA_DIR=data/bench_blind PROFILE=rule_only
 
-# 运行 Oracle 反事实消融，定量拆分检出率、误报与 TA 归因瓶颈
+# 运行 Oracle 反事实消融，定量拆分检出率、误报与 TA 归因瓶颈（仅作诊断参考）
 uv run python scripts/oracle_ablation.py \
-  --data-dir data/bench_dev --pred-dir .local-output/bench_dev_rule_only
+  --data-dir data/bench_blind --pred-dir .local-output/bench_blind_rule_only
 
 # 构建并导出线上提交镜像（{IMAGE_NAME}_{TAG}.tar）
-make package IMAGE_NAME=apt-agent TAG=v11 TARGET_PLATFORM=linux/amd64
+make package IMAGE_NAME=apt-agent TAG=v15 TARGET_PLATFORM=linux/amd64
 ```
 
 详细文档：
