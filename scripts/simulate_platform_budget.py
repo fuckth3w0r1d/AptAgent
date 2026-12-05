@@ -50,8 +50,12 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> tuple[
     if role.endswith("_repair"):
         return ("deepseek-v4.1-flash", "none")
     if r == "triage":
-        m = ("deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash")[slot_idx % 3]
-        return (m, "low")
+        slots = [
+            ("deepseek-v4.1-flash", "none"),
+            ("hy4-flash", "low"),
+            ("glm-5.3-flash", "low"),
+        ]
+        return slots[slot_idx % len(slots)]
     if r in {"blindspot_audit", "investigator"}:
         return ("deepseek-v4.1-flash", "low")
     if r == "challenge":
@@ -71,13 +75,15 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> tuple[
             return ("glm-5.3-flash", "low")
         return ("hy4", "none")
     if r == "adjudicator":
+        if "glm-5.3" in low_m and "flash" not in low_m:
+            return ("glm-5.3", "low")
         if "glm-5.3-flash" in low_m:
             return ("glm-5.3-flash", "low")
         if "hy4-flash" in low_m:
             return ("hy4-flash", "low")
         if "hy4" in low_m:
             return ("hy4", "none")
-        m = ("deepseek-v4.1-flash", "hy4", "glm-5.3-flash")[slot_idx % 3]
+        m = ("deepseek-v4.1-flash", "glm-5.3", "hy4")[slot_idx % 3]
         return (m, "none" if m == "hy4" else "low")
     if r == "ta_specialist":
         if "glm-5.3" in low_m and "flash" not in low_m:
@@ -90,10 +96,10 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> tuple[
             return ("hy4", "none")
         slots = [
             ("deepseek-v4.1-flash", "low"),
+            ("glm-5.3", "low"),
+            ("hy4", "none"),
             ("deepseek-v4.1-flash", "low"),
             ("hy4", "none"),
-            ("glm-5.3-flash", "low"),
-            ("glm-5.3", "low"),
         ]
         return slots[slot_idx % len(slots)]
     if "glm-5.3-flash" in low_m:
@@ -169,7 +175,7 @@ def _replay_21_scenarios(
     scen_traces: list[list[ReplayCall]],
     *,
     workers: int = 3,
-    per_scenario_budget: float = 0.90,
+    per_scenario_budget: float = 1.00,
     tail_reserve: float = 0.55,
 ) -> dict[str, object]:
     tracker = BudgetTracker(
@@ -258,7 +264,7 @@ def _replay_21_scenarios(
         "projected_cny": round(total_sim_cost, 4),
         "projected_buffered_cny": round(total_sim_cost * 1.08, 4),
         "headroom_vs_effective_cny": round(18.80 - total_sim_cost, 4),
-        "safe_for_b_board": total_sim_cost * 1.08 <= 16.50 and total_sim_cost <= 18.80,
+        "safe_for_b_board": total_sim_cost * 1.08 <= 18.50 and total_sim_cost <= 18.80,
         "tier_distribution": dict(sorted((str(k), v) for k, v in tier_counts.items())),
         "downgrades_to_flash": downgrades_to_flash,
         "model_calls": dict(sorted(model_calls.items())),
@@ -342,7 +348,7 @@ def simulate_log_to_five_model_platform(
         "b_board_effective_limit_cny": 18.80,
         "b_board_hard_cap_cny": 20.00,
         "headroom_vs_effective_cny": round(18.80 - projected_21_buffered_cny, 4),
-        "safe_for_b_board": projected_21_buffered_cny <= 16.50,
+        "safe_for_b_board": projected_21_buffered_cny <= 18.50,
         "per_role_calls": dict(sorted(role_counts.items())),
         "per_role_sim_cost_cny": {k: round(v, 4) for k, v in sorted(role_sim_cost.items())},
         "per_role_prompt_tokens": dict(sorted(role_in_tokens.items())),

@@ -993,7 +993,14 @@ class ScenarioEntityGraph:
             kerb_spn_total=kerb_spn_total,
         )
         valid_pids = set(graph.events)
-        for det in (auth_det, web_det, persist_det, ransom_det, beacon_det):
+        rare_ext_ips = {ip for ip in graph.ext_ip_total_hits if graph.is_rare_ext_ip(ip)}
+        beacon_hits = beacon_det.finalize(
+            valid_pids,
+            known_infra_ips=graph.known_infra_ext_ips,
+            ip_domains=graph.ext_ip_domains,
+            rare_ext_ips=rare_ext_ips,
+        )
+        for det in (auth_det, web_det, persist_det, ransom_det):
             for hit in det.finalize(valid_pids):
                 existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
                 if hit.rule_id not in existing_rids:
@@ -1006,6 +1013,10 @@ class ScenarioEntityGraph:
                                 graph.ext_ip_c2_rule_ips.add(cand_ip)
                         if hev.domain and (cdom := norm_ext_domain(hev.domain)):
                             graph.ext_dom_c2_rule_domains.add(cdom)
+        for hit in beacon_hits:
+            existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
+            if hit.rule_id not in existing_rids:
+                graph.rule_hits_by_id[hit.physical_id].append(hit)
 
         anchor_ips_ts: dict[str, list[float]] = defaultdict(list)
         unmapped_anchor_ts: list[float] = []

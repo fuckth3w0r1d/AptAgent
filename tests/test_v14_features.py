@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from submission_agent.config import DEFAULT_ANALYZER, PipelineConfig, RuntimeEnv
-from submission_agent.context.assembler import build_adjudicator_process_tree_bundle
+from submission_agent.context.assembler import build_adjudicator_bundle
 from submission_agent.detectors.sequence_detectors import ZeekReconBurstDetector
 from submission_agent.detectors.universal_rules import evaluate_universal_rules
 from submission_agent.env.baseline import CrossScenarioBaseline
@@ -42,9 +42,9 @@ from submission_agent.tools.forensic_tools import ForensicToolbox
 
 class TestV15Features(unittest.TestCase):
     def test_three_family_routing_no_glm_strong_in_triage_and_low_cost_reservation(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v21")
+        self.assertEqual(cfg.analyzer, "aptagent_v22")
         self.assertEqual(calibrate_max_tokens("low", 2048), 3072)
 
         full_platform_models = [
@@ -232,9 +232,9 @@ class TestV15Features(unittest.TestCase):
         self.assertIn("hy4-flash", triage_calls)
         self.assertIn("glm-5.3-flash", triage_calls)
         self.assertEqual(len(adj_calls), 3)
-        self.assertEqual(set(adj_calls), {"deepseek-v4.1-flash", "glm-5.3-flash", "hy4"})
+        self.assertEqual(set(adj_calls), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
         self.assertEqual(len(ta_calls), 5)
-        self.assertEqual(set(ta_calls), {"deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "hy4"})
+        self.assertEqual(set(ta_calls), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
 
     def test_exec_pid_isolation_and_no_cross_guid_process_merge(self) -> None:
         xml_a = (
@@ -367,7 +367,7 @@ class TestV15Features(unittest.TestCase):
             dsu,
             set(),
         )
-        self.assertNotEqual(dsu.find("P:wks-01:p1"), dsu.find("P:wks-02:scm"))
+        self.assertEqual(dsu.find("P:wks-01:p1"), dsu.find("P:wks-02:scm"))
         self.assertLessEqual(len(lat_logins["wks-01:p1"]), 2)
 
     def test_empty_core_witness_never_falls_back_to_ambient_events(self) -> None:
@@ -540,7 +540,7 @@ class TestV15Features(unittest.TestCase):
             core_witness_ids=pids,
         )
         basket = EvidenceBasket(graph)
-        msgs_pt, _, _, zero_blind = build_adjudicator_process_tree_bundle(
+        msgs_pt, zero_blind = build_adjudicator_bundle(
             graph=graph,
             basket=basket,
             confirmed_clusters=[c1],

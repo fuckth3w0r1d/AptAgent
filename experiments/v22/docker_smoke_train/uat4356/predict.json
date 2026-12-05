@@ -1,0 +1,37 @@
+{
+  "ta_physical_ids": {
+    "TA0011": [
+      "pr-192233771f557f3c54775f96",
+      "pr-5ae2a2ae48b2586832fdaf9a",
+      "pr-05ea4a1d678bbf04a1859710"
+    ],
+    "TA0002": [
+      "pr-e8ec5c7924bb59ed99fe25fc",
+      "pr-78dfc63763374d9541895e36",
+      "pr-fc3e5cc13b7db0f8b6f18010"
+    ]
+  },
+  "physical_id_set": [
+    "pr-e8ec5c7924bb59ed99fe25fc",
+    "pr-5ae2a2ae48b2586832fdaf9a",
+    "pr-05ea4a1d678bbf04a1859710",
+    "pr-59e51d9a34ebd94e52a896af",
+    "pr-192233771f557f3c54775f96",
+    "pr-422ba0611d212ae399cd954a",
+    "pr-7bbbf12116b825e05d9498bb",
+    "pr-31be895d2c08deda1d0b7848",
+    "pr-e473aea2b0ac8718e85e95bd",
+    "pr-78dfc63763374d9541895e36",
+    "pr-fc3e5cc13b7db0f8b6f18010",
+    "pr-e3a2b95267da2d91c58f8dbf",
+    "pr-6c125de39880ad5d4d0c18c9",
+    "pr-51abd41065f1b0d58dcef500",
+    "pr-b05a974d249bfd90cc5b0bbf",
+    "pr-3479390c868c7fec6fabd636",
+    "pr-857dda4ddcd4ab062472db78",
+    "pr-1fc2079515a4f5fbb619cc3c",
+    "pr-8fce34daeb2605e50461e893",
+    "pr-0e7029760e94b929aa59d94c",
+    "pr-065f99860ddce6dd1f6d8292"
+  ]
+}

@@ -106,7 +106,7 @@ def compact_messages(
     messages: list[dict[str, str]],
     *,
     ledger: _LedgerView | None = None,
-    max_total_chars: int = 32000,
+    max_total_chars: int = 34000,
 ) -> list[dict[str, str]]:
     total = sum(len(str(m.get("content", ""))) for m in messages)
     if total <= max_total_chars or len(messages) <= 4:

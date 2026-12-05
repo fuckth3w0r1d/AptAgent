@@ -601,12 +601,7 @@ class RansomwareFileBurstDetector:
         base = tgt_norm.rsplit("/", 1)[-1]
         if "." in base:
             ext = "." + base.rsplit(".", 1)[-1]
-        if not tgt_norm.endswith(_RANSOM_EXTS) and (
-            not ext
-            or ext in _ROUTINE_EXTS
-            or len(ext) > 16
-            or ev.event_type not in {"eCAR:FILE:RENAME", "eCAR:FILE:CREATE", "Sysmon:11"}
-        ):
+        if not tgt_norm.endswith(_RANSOM_EXTS):
             return
         proc_k = ev.pid or img_base or "-"
         self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt_norm, ext, ev.physical_id))
@@ -625,12 +620,7 @@ class RansomwareFileBurstDetector:
                     left += 1
                 win = rows[left : right + 1]
                 known_targets = {t for _, t, _, _ in win if t.endswith(_RANSOM_EXTS)}
-                ext_counts = Counter(ext for _, _, ext, _ in win if ext)
-                top_ext_files = max(
-                    (len({t for _, t, e, _ in win if e == ext_k}) for ext_k, cnt in ext_counts.items() if cnt >= 8),
-                    default=0,
-                )
-                if (len(known_targets) >= 6 or top_ext_files >= 8) and len(win) > len(best_win):
+                if len(known_targets) >= 6 and len(win) > len(best_win):
                     best_win = win
             if not best_win:
                 continue
@@ -671,10 +661,13 @@ _BEACON_SKIP_PROCS = frozenset(
 )
 
 
+_BEACON_SUSP_PORTS = frozenset({"4444", "4445", "6666", "1337", "31337"})
+
+
 class C2BeaconDetector:
     def __init__(self, *, min_hits: int = 6) -> None:
         self.min_hits = min_hits
-        self._flows: dict[tuple[str, str, str], list[tuple[float, str, bool]]] = defaultdict(list)
+        self._flows: dict[tuple[str, str, str], list[tuple[float, str, bool, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.timestamp is None or not ev.host or not ev.dst_ip or ip_class(ev.dst_ip) != "ext":
@@ -691,13 +684,27 @@ class C2BeaconDetector:
             return
         actor = img_base or ev.pid or "-"
         bare_ip_target = not ev.domain
-        self._flows[(ev.host.lower(), actor, ev.dst_ip)].append((ev.timestamp, ev.physical_id, bare_ip_target))
+        self._flows[(ev.host.lower(), actor, ev.dst_ip)].append(
+            (ev.timestamp, ev.physical_id, bare_ip_target, str(ev.dst_port or ""))
+        )
 
-    def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
+    def finalize(
+        self,
+        valid_pids: set[str],
+        *,
+        known_infra_ips: set[str] | None = None,
+        ip_domains: dict[str, set[str]] | None = None,
+        rare_ext_ips: set[str] | None = None,
+    ) -> list[CandidateHit]:
         hits: list[CandidateHit] = []
         emitted: set[str] = set()
         for (host, actor, dst_ip), rows in self._flows.items():
             if len(rows) < self.min_hits:
+                continue
+            if known_infra_ips and dst_ip in known_infra_ips:
+                continue
+            doms = ip_domains.get(dst_ip, set()) if ip_domains else set()
+            if doms and all(is_benign_infra_domain(d) for d in doms):
                 continue
             rows.sort(key=lambda x: (x[0], x[1]))
             gaps = [rows[i + 1][0] - rows[i][0] for i in range(len(rows) - 1)]
@@ -707,9 +714,19 @@ class C2BeaconDetector:
             med_gap = statistics.median(pos_gaps)
             mean_gap = sum(pos_gaps) / len(pos_gaps)
             cv = (statistics.pstdev(pos_gaps) / mean_gap) if mean_gap > 1e-6 else 1.0
-            all_bare = all(b for _, _, b in rows)
-            if med_gap >= 10.0 and cv <= 0.25 and (all_bare or actor != "-"):
+            all_bare = all(b for _, _, b, _ in rows)
+            is_true_bare = all_bare and not doms
+            has_susp_port = any(p in _BEACON_SUSP_PORTS for _, _, _, p in rows)
+            if actor == "-":
+                if not is_true_bare:
+                    continue
+                if rare_ext_ips is not None and dst_ip not in rare_ext_ips and not has_susp_port:
+                    continue
+            elif rare_ext_ips is not None and dst_ip not in rare_ext_ips and not is_true_bare and not has_susp_port:
+                continue
+            if med_gap >= 10.0 and cv <= 0.25 and (is_true_bare or actor != "-"):
                 reps = [rows[0][1], rows[len(rows) // 2][1], rows[-1][1]]
+                score = 0.78 if is_true_bare else 0.74
                 for pid in reps:
                     if pid in valid_pids and pid not in emitted:
                         emitted.add(pid)
@@ -718,7 +735,7 @@ class C2BeaconDetector:
                                 physical_id=pid,
                                 detector="sequence_detectors",
                                 rule_id="C2_PERIODIC_BEACONING",
-                                score=0.84 if all_bare else 0.78,
+                                score=score,
                                 tactics=("TA0011",),
                                 reason=f"Periodic C2 beaconing ({len(rows)} conns, med_gap={med_gap:.1f}s, cv={cv:.2f}) from {host} ({actor}) to {dst_ip}",
                             )

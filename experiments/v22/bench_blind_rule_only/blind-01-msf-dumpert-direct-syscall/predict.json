@@ -1,0 +1,67 @@
+{
+  "ta_physical_ids": {
+    "TA0006": [
+      "pr-671604a4899486299f42c97f",
+      "pr-699ac5f4a9b9929c537433aa"
+    ],
+    "TA0011": [
+      "pr-56926b55bff8b06998e0118f",
+      "pr-6fd79b5c06c2d8f23ff29e8a",
+      "pr-ff5e8c87cc784e1ea53e98cf"
+    ],
+    "TA0002": [
+      "pr-a882d40672614085c43aa271",
+      "pr-bfd8acf2fbfc4179ae75a0c1",
+      "pr-591d845771c4775088afec57"
+    ],
+    "TA0007": [
+      "pr-591d845771c4775088afec57",
+      "pr-35a697eb4fa38cf74393059d",
+      "pr-f451e518344b886f866f1c62"
+    ]
+  },
+  "physical_id_set": [
+    "pr-61c2ca9612371991b2e42d06",
+    "pr-6d51a4ff92ce0ea336fc07ab",
+    "pr-a882d40672614085c43aa271",
+    "pr-ff5e8c87cc784e1ea53e98cf",
+    "pr-e8b256a36968ba3bb80a35d1",
+    "pr-a53706b3afb6b2d21a21cd2e",
+    "pr-6fd79b5c06c2d8f23ff29e8a",
+    "pr-223efc54fe0a0c79616cb666",
+    "pr-453e820ea9eba953746ad6a5",
+    "pr-7c350469f0789a06a42d829f",
+    "pr-0541bdcf55d50541221b0e50",
+    "pr-9c62143f5d250cbbec30c8c4",
+    "pr-56926b55bff8b06998e0118f",
+    "pr-1dabe9613a623ef030345f8e",
+    "pr-c1cb2c5d9d14f6e01417c6a6",
+    "pr-c468dbbbfc32ed5ae323b9ae",
+    "pr-eb69a6f08fddc6f41762717b",
+    "pr-bfd8acf2fbfc4179ae75a0c1",
+    "pr-591d845771c4775088afec57",
+    "pr-bd46bebedf8c933af0a7ff4b",
+    "pr-92bd0810d794648f3cc26036",
+    "pr-35a697eb4fa38cf74393059d",
+    "pr-73ea9c0681e9d6ce6843c97b",
+    "pr-56079eb7657a529c30d335ce",
+    "pr-f451e518344b886f866f1c62",
+    "pr-5a790167ebcf863175243c51",
+    "pr-b7333995a1d3d316402f3eeb",
+    "pr-8c01df8541d8b873eb1c46d0",
+    "pr-bb9722d366aed4b8141bad5c",
+    "pr-6d5b3d6e07da10a250cf7ffc",
+    "pr-1619f55855519589dd4d077b",
+    "pr-38d9612e8862cee2eab873c8",
+    "pr-73540b41339221e96dc36ede",
+    "pr-b2b98cf3ff731cc8678347e3",
+    "pr-1b6f04e396b5de8c0eba58c7",
+    "pr-2141e44a3ab57682255db018",
+    "pr-3c8b39c76fc49e0210fa9d1b",
+    "pr-699ac5f4a9b9929c537433aa",
+    "pr-37c50d728324135e1ed130e2",
+    "pr-671604a4899486299f42c97f",
+    "pr-57a93f6e356b8554c6a5168b",
+    "pr-3b60089949eca5fb0cb8782e"
+  ]
+}

@@ -1,27 +1,27 @@
 # AptAgent 系统架构说明
 
-AptAgent 是完全基于 Python 3.12 标准库实现的多源异构安全日志多步攻击链发现智能体（引擎版本 `aptagent_v21`，运行时零第三方依赖）。系统按照严格单向无环的分层边界组织代码（`schema` / `utils` → `config` → `parsers` / `llm` → `detectors` → `env` → `tools` → `context` → `orchestration` → `app`），将确定性遥测解析与图谱构建环境同上层多模型智能体编排完全解耦。底层环境可以在不调用任何大模型的情况下独立生成合法、高召回的确定性检查点；上层状态机编排则在预算与墙钟时间允许时调度 8 个原子节点，串联跨家族并发初筛、盲区原始日志审计、工具取证调查、独立蓝军质询（Challenge）、结合进程树与动作原子的终审裁决以及 ATT&CK v19 战术归因。
+AptAgent 是完全基于 Python 3.12 标准库实现的多源异构安全日志多步攻击链发现智能体（引擎版本 `aptagent_v22`，运行时零第三方依赖）。系统按照严格单向无环的分层边界组织代码（`schema` / `utils` → `config` → `parsers` / `llm` → `detectors` → `env` → `tools` → `context` → `orchestration` → `app`），将确定性遥测解析与图谱构建环境同上层多模型智能体编排完全解耦。底层环境可以在不调用任何大模型的情况下独立生成合法、高召回的确定性检查点；上层状态机编排则在预算与墙钟时间允许时调度 8 个原子节点，串联跨家族并发初筛、盲区原始日志审计、带伴生扩展的工具取证调查、独立中性蓝军质询（Challenge）、结合进程树（`P#`）与事件（`E#`）的终审裁决以及未折叠多传感器 ATT&CK v19 战术归因。
 
 ## 1. 整体数据流与八节点状态机
 
 ```mermaid
 flowchart TD
     A["应用边界层 app/：发现全部场景、清理残留产物、并发构图并预落盘确定性检查点，按复杂度平滑权重分配预算与时间片"] --> B["跨场景首扫与解析：parsers/registry.py 流式解析多源日志，env/baseline.py 构建平滑 IDF 与家族分层基线"]
-    B --> C["build_env 节点：流式入库全量无损 ScenarioTelemetryStore，执行通用/序列检测并构建实体图与 ActionAtom"]
-    C --> D["核心证据分离（Core Witness vs Ambient）+ 动态分层抽样至多 75 张候选簇卡片"]
+    B --> C["build_env 节点：流式入库全量无损 ScenarioTelemetryStore（两级 persist_slots），执行通用/序列检测并构建实体图"]
+    C --> D["核心证据分离（Core Witness vs Ambient，180s 启动期 DLL vs >300s 延迟 DLL）+ 动态分层抽样至多 75 张候选簇卡片"]
     D --> T{"执行档位与候选簇判定"}
     T -->|"离线 / 档位 4 / 预算或时间不足"| FIN["finalize 节点：优先准入裁剪（<=260）、v19 战术清洗、原子写入与落盘核验"]
     T -->|"在线（档位 1–3）且无候选簇"| BS["blindspot_audit 节点：面向全量原始存储的高门槛纯 Flash 盲区审计"]
-    T -->|"在线（档位 1–3）且存在候选簇"| TR["triage 节点：三家族纯 Flash 并发初筛（均默认 effort=none 映射，跳过冗余思考流）"]
+    T -->|"在线（档位 1–3）且存在候选簇"| TR["triage 节点：三家族并发初筛（共享前缀缓存；deepseek/hy4 使用 none，其余 Flash 使用 low）"]
     TR -->|"全票良性且无全图强信号"| BS
-    TR -->|"攻击共识 / 强信号复核"| INV["investigate 节点：轻量纯 Flash 多轮取证调查（44 条内联预展开 + 8 个只读工具）"]
+    TR -->|"攻击共识 / 强信号复核"| INV["investigate 节点：DS(low) 轻量多轮取证调查（44 条内联预展开 + did_companion_expand + 8 个只读工具）"]
     BS -->|"确认为良性"| FIN
     BS -->|"检出跨事件实证 LOTL"| INV
     INV -->|"良性且未审计且无强信号"| BS
-    INV -->|"攻击提案或强规则争议"| CH["challenge 节点：独立蓝军质询（审计常规运维误报、跨主机证据与旁观动作原子）"]
-    CH --> ADJ["adjudicate 节点：三家族并发进程树 P# 与 ActionAtom A# 终审裁决 + 主机连贯性守卫"]
+    INV -->|"攻击提案或存在争议"| CH["challenge 节点：独立中性蓝军质询（仅输出 suspect_benign_clusters 线索，不强制触发 tiebreak）"]
+    CH --> ADJ["adjudicate 节点：三家族强面板 [DS(low), glm-5.3(low), hy4(none)] 进程树 P# + 事件 E# 终审裁决 + 主机连贯性守卫"]
     ADJ -->|"终审确认良性"| FIN
-    ADJ -->|"终审确认攻击事件集"| TA["ta_attribute 节点：分层代表矩阵 + 客观上下文 + 多模型投票与主规则/执行事件校准"]
+    ADJ -->|"终审确认攻击事件集"| TA["ta_attribute 节点：5票均衡强面板（未折叠 150 事件矩阵 + 前缀缓存）+ 多模型投票与校准"]
     TA --> FIN
 ```
 
@@ -54,10 +54,10 @@ flowchart TD
   - `universal_rules.py` 提供基于系统与网络通用原语的单事件行为评估器，区分不可背景抑制的高置信硬锚点与常规可抑制告警；
   - `ta_semantics.py` 结合 `Sysmon:1` / `eCAR:PROCESS:CREATE` 进程伪装特征与安全敏感 DLL 侧加载语义生成证据锚定的战术候选池；
   - `sequence_detectors.py` 以滑动时间窗检测认证爆破转成功登录、Web 扫描转漏洞利用、落盘转持久化注册、C2 周期性信标（`C2BeaconDetector`）、外部探测爆发、短窗 LOTL 发现爆发以及勒索扩展名文件爆发（`RansomwareFileBurstDetector`）。
-- **实体图、多源 ActionAtom 折叠与主机连贯性守卫**（`graph_builder.py`、`cluster_builder.py`、`cluster_ranking.py`、`witness_extractor.py`、`causal_bridges.py`、`cohesion_guard.py`）：
-  - `graph_builder.py` 单遍建图并构建外联 IP 到合法域名的反向索引，结合 `ext_ip_bare_access` 与 `ext_ip_c2_rule_ips` 精准隔离已知常规基础设施 IP 与裸 IP / 自签证书可疑通道；
-  - `cluster_builder.py` 执行进程树聚合、交互式 Shell 高危/外联信号同伴归并（避免将同一交互 Shell 下的常规无规则开发命令并入攻击簇）、稀有外联 IP（`3600s`）与登录会话（`14400s`）因果桥接，并将局部 `C2_` 规则 IP 纳入优先级集合；
-  - `witness_extractor.py` 将多源 1:1 镜像事件（如 `eCAR`/`Sysmon`/`Zeek`）折叠为紧凑的 `ActionAtom`（`action_atoms`），通过 `_is_atom_anchor` 精确锁定核心规则、高风险新镜像、敏感安全 DLL（含系统关键库及 `.NET` CLR 库）与强/裸 IP 外联原子，在超限截断时采用跨簇轮询保留多步攻击核心骨架；
+- **全场景实体图与见证分离（`graph_builder.py`、`cluster_builder.py`、`cluster_ranking.py`、`witness_extractor.py`、`causal_bridges.py`、`cohesion_guard.py`）**：
+  - `graph_builder.py` 单遍建图并构建外联 IP 到合法域名的反向索引及 `rare_ext_ips`，结合 `ext_ip_bare_access` 与 `ext_ip_c2_rule_ips` 精准隔离已知常规基础设施 IP 与裸 IP / 自签证书可疑通道；
+  - `cluster_builder.py` 执行进程树聚合、交互式 Shell 高危/外联信号同伴归并、稀有外联 IP（`3600s`）、兼容 `SYSTEM`/`root` 目标的登录会话（`14400s`）及高信噪文件生产-消费因果桥接（`43200s`）；
+  - `witness_extractor.py` 区分攻击进程 `ordinary_actions`、`<=180s` 启动期 DLL 侧加载与 `>300s` 延迟例行 `System32` 模块（移入 `ambient`），在超限截断时采用 `cluster_core_ids()` 跨簇轮询保留多步攻击核心骨架；
   - `cohesion_guard.py` 通过将多套终端采集来源折叠为统一 `"endpoint"` 域并约束慢速因果桥范围在候选主机集内，精准剔除无真实因果连接的跨主机例行后台噪声。
 
 ## 3. 取证工具、上下文工程与八节点编排层
@@ -80,22 +80,22 @@ flowchart TD
 ### 3.2 上下文工程（`submission_agent/context/`）
 
 - **渐进式领域知识与账本优先压缩**（`skills.py`、`compactor.py`）：按场景模态按需注入检查清单；`compactor.py` 在剥离历史账本块的同时严格维持 `system -> (user -> assistant)* -> user` 对话结构与字符预算上限。
-- **双维度进程树与动作原子裁决视图**（`assembler.py`、`prompts.py`）：`build_adjudicator_atom_bundle` 聚合进程编号（`P1, P2, ...`，并将进程绑定的 `zeek_uids` 镜像完整归入对应 `P#`）与动作原子（`A1, A2, ...`），通过基于 `ext_ip_c2_rule_ips` 与强/裸 IP 信号的精确锁定策略区分 `[LOCKED_ANCHOR]`、`[ATTACK_CONTEXT_LOCKED]` 与可安全裁剪的 `[PRUNABLE_BYSTANDER_CANDIDATE]`；通过本地 `_LedgerSummaryView` Protocol 读取 `InvestigationLedger` 摘要，保持 `context -> tools -> ...` 的单向分层约束。
-- **分层 TA 代表矩阵**（`assembler.py`）：按正交维度筛选最多 140 条涵盖所有确认主机与数据源组合的代表证据供战术判定使用。
+- **统一 `C#/P#/E#` 终审视图**（`assembler.py`、`prompts.py`）：`build_adjudicator_bundle` 以中性客观提示组织集群（`C#`）、进程树（`P#`，将进程绑定的 `zeek_uids` 镜像完整归入对应 `P#`）与 Core Witness 事件（`E#`），通过本地 `_LedgerSummaryView` Protocol 读取 `InvestigationLedger` 摘要，保持 `context -> tools -> ...` 的单向分层约束。
+- **未折叠 150 事件分层 TA 矩阵**（`assembler.py`）：在全部确认事件上构建 `build_semantic_ta_pool`，按正交战术覆盖、全主机及 `(source_type, cluster)` 筛选最多 150 条代表证据并生成 `[STEP XX]` 与逐行 `CAND:` 标签。
 
 ### 3.3 八节点编排与状态恢复（`submission_agent/orchestration/`）
 
 1. **`build_env`**：构图并生成独立可用的确定性检查点，按当前场景剩余预算与时间计算执行档位（1–4）。
-2. **`triage`**：调度三家族纯 Flash 并发初筛，默认传入 `effort="none"`（按模型能力自动映射为关闭思考或低思考），减少纯思维链等待超时。
+2. **`triage`**：调度三家族 3 票并发初筛，共享 `<TELEMETRY_DATA>` 前缀缓存；对 `deepseek` 与非 Flash `hy4` 固定 `effort="none"`，其余 Flash 槽位使用 `effort="low"`。
 3. **`blindspot_audit`**：对初步判良或零候选簇场景执行针对全量存储的纯 Flash 盲区复查，捕获零规则活体利用行为。
-4. **`investigate`**：在配置限额与动态墙钟守卫下开展工具取证调查，支持伴生簇自动预展开，首轮针对 DeepSeek 系列模型自动使用 `effort="none"` 起步并按 `44` 条内联证据控制提示长度。
-5. **`challenge`**：当触发初筛/预算/高复杂度争议或需二次复核时，调度独立蓝军质询节点对疑似良性簇与旁观动作原子提出书面质疑（`suspect_benign_clusters`、`suspect_bystander_atoms`）。
-6. **`adjudicate`**：结合质询意见开展三家族并行终审，对主槽位精确区分 Flash 与强模型 `strong_tier` 防止故障降级穿透，仅在裁决结论或核心簇存在实质分歧时触发 `adjudicator_tiebreak`，同时在未被蓝军质疑的前提下保护同主机高危多新二进制伴生簇并联动 `cohesion_guard` 剔除无因果联系的旁观噪声。
-7. **`ta_attribute`**：并行调度跨家族战术判定，结合 `ta_calibrator.py` 的规则主锚点优先加权、双传感器同动作去重与 `TA0002` 真实进程执行证据支持校准，为每个通过战术遴选至多 3 条正交高价值物理记录。
+4. **`investigate`**：在配置限额与动态墙钟守卫下开展工具取证调查，首轮即启用 `effort="low"`，配合 `44` 条内联预展开与 `did_companion_expand` 伴生簇复查以及 `did_sparse_followup`。
+5. **`challenge`**：当触发 `zero_strong_anchor`、`triage_dissent`、`periodic_or_repeat` 或 `unlinked_multi_host` 时，调度独立中性蓝军质询节点提出集群级线索（`suspect_benign_clusters`）。
+6. **`adjudicate`**：结合质询意见开展三家族强模型并行终审（`[DS(low), glm-5.3(low), hy4(none)]`），严格防 Flash 降级穿透，仅在裁决结论或核心簇无交集分歧时触发 `adjudicator_tiebreak`，同时通过受 `challenged_benign` 门控的 `auto_newbin_companion` 保护同主机高危多新二进制伴生簇并联动 `cohesion_guard` 剔除无因果旁观噪声。
+7. **`ta_attribute`**：调度 5 票跨家族强均衡面板，结合 `ta_calibrator.py` 的规则主锚点优先加权、双传感器同动作去重、对称高共识通道与 `TA0002` 真实进程执行校准，遴选至多 3 条正交高价值物理记录。
 8. **`finalize`**：执行官方 v2 格式规范化清洗、原子写盘与校验落盘。
 
 ### 3.4 模型路由、AIMD 并发控制与预算仿真（`submission_agent/llm/`、`scripts/`）
 
-- **流式网关与 AIMD 动态并发调节**（`client.py`、`budget.py`）：内置线程安全的加性增/乘性减（AIMD）并发调节器，依据 HTTP 429 限流与网络超时动态收缩或恢复并发度；具备 HTTP 402/422 余额前置熔断、SSE 空心跳跳过、动态 socket 超时收敛及断流截断 JSON 容错提取。
+- **流式网关与 AIMD 动态并发调节**（`client.py`、`budget.py`）：内置线程安全的 AIMD 并发调节器，仅在 HTTP 429/503/并发限流时按信号收缩并在连续成功时恢复并发度（避免单模型慢超时误杀全局并发）；具备 HTTP 402/422 余额前置熔断、SSE 空心跳跳过与断流截断 JSON 容错提取。
 - **Flash 隔离、努力档位保持与跨家族路由**（`router.py`、`structured.py`）：严格封堵 Flash 面板向非 Flash 强模型穿透，在跨模型故障回退时若新模型支持 `supports_none_off` 则保持 `effort_override="none"`；支持单锁原子预算池 `BudgetTracker.compute_uncommitted_pool` 避免并发预留双重扣减。
 - **状态化五模型平台预算仿真**（`scripts/simulate_platform_budget.py`）：支持按 21 场景 3 路并发状态机回放（`stateful_mixed_17_4` 与 `stateful_stress21`）测算含 `+8%` 缓冲的整场预期费用、降档次数与准入余量。

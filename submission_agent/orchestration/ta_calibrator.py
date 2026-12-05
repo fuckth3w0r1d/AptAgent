@@ -473,9 +473,8 @@ def calibrate_llm_tactics(
                 merged_cands.append(rpid)
         sem_cands = semantic_pool.get(ta, [])
         if not merged_cands:
-            if is_exec_high_prior:
-                merged_cands = list(sem_cands[: ta_evidence_limit * 2])
-            else:
+            merged_cands = list(rule_tactics.get(ta, ())) or list(sem_cands[: ta_evidence_limit * 2])
+            if not merged_cands and not is_exec_high_prior:
                 continue
         fallback = list(rule_tactics.get(ta, ())) + list(sem_cands)
         _extend_ta_exec_fallback(
@@ -709,7 +708,7 @@ def aggregate_voted_tactics(
 
     rule_vote_thresh = max(2, math.ceil(n_samples * 0.4))
     general_vote_thresh = max(2, math.ceil(n_samples * 0.6))
-    unanchored_vote_thresh = 2 if n_samples in {2, 3} else max(general_vote_thresh, math.ceil(n_samples * 0.8))
+    unanchored_vote_thresh = 2 if n_samples <= 3 else (3 if n_samples == 4 else 4)
 
     out: dict[str, list[str]] = {}
     for ta, votes in sorted(ta_votes.items(), key=lambda item: (-item[1], item[0])):
@@ -729,6 +728,13 @@ def aggregate_voted_tactics(
         high_conf_votes = ta_high_conf_votes.get(ta, 0)
         distinct_fams = len(ta_families.get(ta, ()))
         cross_family_ok = (not has_family_info) or (distinct_fams >= 2)
+        has_focused_model_consensus = (
+            n_samples >= 4
+            and votes >= 3
+            and avg_conf >= 0.82
+            and cross_family_ok
+            and (max_same_non_term >= 2 or max_same_cluster_non_term >= 2)
+        )
         if has_primary_rule or has_exec_anchor:
             passed = votes >= rule_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.82)
         elif has_support:
@@ -750,7 +756,7 @@ def aggregate_voted_tactics(
                 high_conf_votes >= unanchored_vote_thresh
                 and cross_family_ok
                 and has_non_term_evidence
-            )
+            ) or has_focused_model_consensus
         if not passed:
             continue
         prim_ranked = _rank_primary_rule_ids(ta, primary_rule_tactics_map.get(ta, []), rule_hits_by_id)
@@ -782,9 +788,8 @@ def aggregate_voted_tactics(
                 primary_cands.append(rpid)
         fallback = list(prim_ranked) + list(sem_cands)
         if not primary_cands:
-            if has_exec_anchor:
-                primary_cands = list(sem_cands[: ta_evidence_limit * 2])
-            else:
+            primary_cands = list(rule_tactics.get(ta, ())) or list(sem_cands[: ta_evidence_limit * 2])
+            if not primary_cands and not has_exec_anchor:
                 continue
         _extend_ta_exec_fallback(
             ta,
@@ -853,7 +858,23 @@ def _has_strong_deterministic_ta(
         )
     if ta == "TA0003":
         return any(
-            events_by_id[pid].event_type in {"WinSec:4698", "WinSys:7045", "WinSec:4697", "WinWMI:5861", "Sysmon:19", "Sysmon:20", "Sysmon:21"}
+            (
+                events_by_id[pid].event_type
+                in {"WinSec:4698", "WinSys:7045", "WinSec:4697", "WinWMI:5861", "Sysmon:19", "Sysmon:20", "Sysmon:21"}
+                or any(h.rule_id.startswith("PERSIST_") for h in rule_hits_by_id.get(pid, ()))
+                or any(
+                    k in f"{events_by_id[pid].target_path} {events_by_id[pid].command_line}".lower()
+                    for k in (
+                        "/etc/cron",
+                        "/var/spool/cron",
+                        "/etc/systemd/system/",
+                        ".bashrc",
+                        ".profile",
+                        "authorized_keys",
+                        "/etc/rc.local",
+                    )
+                )
+            )
             for pid in cands
             if pid in events_by_id
         )

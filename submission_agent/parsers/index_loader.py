@@ -24,6 +24,20 @@ def is_bash_history_path(filepath: str | Path) -> bool:
     return name == ".bash_history" or name.endswith(".bash_history")
 
 
+def _is_plausible_event_end(buf: str, end_pos: int, end_len: int, eof: bool) -> bool | None:
+    after = buf[end_pos + end_len :]
+    stripped = after.lstrip()
+    if not stripped:
+        return True if eof else None
+    if stripped.startswith("</Events") or XML_EVENT_START_RE.match(stripped) is not None:
+        return True
+    if len(stripped) < 9 and not eof:
+        return None
+    next_start = XML_EVENT_START_RE.search(stripped)
+    next_end = stripped.find(_XML_EVENT_END)
+    return not (next_end != -1 and (next_start is None or next_end < next_start.start()))
+
+
 def _iter_xml_event_blocks(path: Path, *, chunk_size: int = 262144) -> Iterator[str]:
     buf = ""
     event_start = -1
@@ -53,6 +67,17 @@ def _iter_xml_event_blocks(path: Path, *, chunk_size: int = 262144) -> Iterator[
                         event_start = 0
                     search_from = max(6, len(buf) - (end_len - 1))
                     break
+                plausible = _is_plausible_event_end(buf, end, end_len, eof)
+                if plausible is None:
+                    if event_start > 0:
+                        buf = buf[event_start:]
+                        end -= event_start
+                        event_start = 0
+                    search_from = end
+                    break
+                if not plausible:
+                    search_from = end + end_len
+                    continue
                 block_end = end + end_len
                 yield buf[event_start:block_end]
                 event_start = -1
@@ -109,11 +134,9 @@ def parse_bash_history_file(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     timestamp: int | None = None
     command_lines: list[str] = []
-    raw_lines: list[str] = []
     with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
         for raw_line in handle:
             text = raw_line.rstrip("\r\n")
-            raw_lines.append(text)
             if BASH_TIMESTAMP_RE.fullmatch(text):
                 if timestamp is not None:
                     records.append({"timestamp": timestamp, "command_lines": command_lines})
@@ -121,10 +144,10 @@ def parse_bash_history_file(path: Path) -> list[dict[str, Any]]:
                 command_lines = []
             elif timestamp is not None:
                 command_lines.append(text)
+            elif text.strip():
+                records.append({"timestamp": None, "command_lines": [text]})
     if timestamp is not None:
         records.append({"timestamp": timestamp, "command_lines": command_lines})
-    if not records:
-        records = [{"timestamp": None, "command_lines": [line]} for line in raw_lines]
     return records
 
 

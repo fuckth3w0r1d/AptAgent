@@ -222,9 +222,8 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "COLLECT_ARCHIVE_SENSITIVE",
         "C2_DNS_TUNNEL_SUSPICIOUS",
         "C2_BITS_EXTERNAL_TRANSFER",
+        "C2_PERIODIC_BEACONING",
         "EXEC_LINUX_SUDO_REMOTE_FETCH",
-        "PERSIST_MECHANISM",
-        "IMPAIR_FIREWALL_RULE_CHANGE",
         "RECON_WEB_SCAN_BURST",
         "RECON_NET_SCAN_BURST",
     }
@@ -713,6 +712,8 @@ _CMD_EVENT_TYPES = frozenset(
         "auditd:EXECVE",
         "auditd:PROCTITLE",
         "auditd:USER_CMD",
+        "structured_json",
+        "kv_log",
     }
 )
 
@@ -1123,16 +1124,25 @@ def _eval_network_and_web_rules(event: NormalizedEvent) -> list[CandidateHit] | 
                 elif orig_bytes >= EXFIL_CONN_ASYM_MIN_BYTES and orig_bytes >= 5 * max(resp_bytes, 1):
                     out.append(_hit(event, "EXFIL_HIGH_RATIO_EXT_UPLOAD", 0.82, ("TA0010",), f"Asymmetric high-upload external transfer ({orig_bytes}B out / {resp_bytes}B in) to {event.dst_ip}:{event.dst_port}"))
         d_cls = ip_class(event.dst_ip)
-        if event.dst_port in _SUSPICIOUS_C2_PORTS and d_cls == "ext":
+        if event.dst_port in _SUSPICIOUS_C2_PORTS and d_cls in {"int", "ext"}:
             out.append(_hit(event, "C2_SUSPICIOUS_PORT", 0.86, ("TA0011",), f"Connection to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}"))
         return out
 
-    if et == "eCAR:FLOW:CONNECT" and ip_class(event.dst_ip) == "ext":
-        bytes_sent = safe_int(event.extra.get("bytes_sent"))
-        is_infra_dom = bool(event.domain and is_benign_infra_domain(event.domain))
-        if bytes_sent >= EXFIL_CONN_LARGE_BYTES and not is_infra_dom:
-            return [_hit(event, "EXFIL_LARGE_EXT_UPLOAD", 0.84, ("TA0010",), f"Large external outbound flow ({bytes_sent} bytes) to {event.dst_ip}:{event.dst_port}")]
-        return []
+    if et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}:
+        out = []
+        d_cls = ip_class(event.dst_ip)
+        if d_cls == "ext":
+            bytes_sent = safe_int(event.extra.get("bytes_sent"))
+            bytes_recv = safe_int(event.extra.get("bytes_received"))
+            is_infra_dom = bool(event.domain and is_benign_infra_domain(event.domain))
+            if not is_infra_dom:
+                if bytes_sent >= EXFIL_CONN_LARGE_BYTES:
+                    out.append(_hit(event, "EXFIL_LARGE_EXT_UPLOAD", 0.84, ("TA0010",), f"Large external outbound flow ({bytes_sent} bytes) to {event.dst_ip}:{event.dst_port}"))
+                elif bytes_sent >= EXFIL_CONN_ASYM_MIN_BYTES and bytes_sent >= 5 * max(bytes_recv, 1):
+                    out.append(_hit(event, "EXFIL_HIGH_RATIO_EXT_UPLOAD", 0.82, ("TA0010",), f"Asymmetric high-upload external flow ({bytes_sent}B out / {bytes_recv}B in) to {event.dst_ip}:{event.dst_port}"))
+        if event.dst_port in _SUSPICIOUS_C2_PORTS and d_cls in {"int", "ext"}:
+            out.append(_hit(event, "C2_SUSPICIOUS_PORT", 0.86, ("TA0011",), f"Flow to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}"))
+        return out
 
     if src == "zeek_dce_rpc":
         ep = str(event.extra.get("endpoint", "")).lower()
@@ -1390,36 +1400,42 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         if res is not None:
             return pipe_hits + res if pipe_hits else res
 
+    ids_hits: list[CandidateHit] = []
     if event.source_type == "ids_alert":
         sev_low = str(event.extra.get("severity") or "").strip().lower()
         prio = safe_int(event.extra.get("priority"))
         rlevel = safe_int(event.extra.get("rule_level"))
         is_high = rlevel >= 10 or prio in {1, 2} or sev_low in {"high", "critical"}
-        if not is_high:
-            return pipe_hits
-        tactics = _extract_ids_mitre_tactics(event)
-        if not tactics:
-            sum_low = (event.summary or "").lower()
-            if any(k in sum_low for k in ("c2", "beacon", "trojan", "cobalt", "sliver", "meterpreter")):
-                tactics = ["TA0011"]
-            elif any(k in sum_low for k in ("scan", "recon", "probe")):
-                tactics = ["TA0043"]
-            elif any(k in sum_low for k in ("exploit", "sqli", "rce", "webshell")):
-                tactics = ["TA0001"]
-            else:
-                tactics = ["TA0002"]
-        score = 0.86 if (rlevel >= 12 or prio == 1 or sev_low == "critical") else 0.82
-        return pipe_hits + [_hit(event, "IDS_HIGH_SEVERITY_ALERT", score, tuple(tactics[:2]), f"High-severity IDS/EDR alert: {event.summary[:120]}")]
+        if is_high:
+            tactics = _extract_ids_mitre_tactics(event)
+            if not tactics:
+                sum_low = (event.summary or "").lower()
+                if any(k in sum_low for k in ("c2", "beacon", "trojan", "cobalt", "sliver", "meterpreter")):
+                    tactics = ["TA0011"]
+                elif any(k in sum_low for k in ("scan", "recon", "probe")):
+                    tactics = ["TA0043"]
+                elif any(k in sum_low for k in ("exploit", "sqli", "rce", "webshell")):
+                    tactics = ["TA0001"]
+                else:
+                    tactics = ["TA0002"]
+            score = 0.86 if (rlevel >= 12 or prio == 1 or sev_low == "critical") else 0.82
+            ids_hits.append(_hit(event, "IDS_HIGH_SEVERITY_ALERT", score, tuple(tactics[:2]), f"High-severity IDS/EDR alert: {event.summary[:120]}"))
+        if not event.command_line and event.event_type not in _CMD_EVENT_TYPES:
+            return pipe_hits + ids_hits
 
-    if event.event_type not in _CMD_EVENT_TYPES and event.source_type != "syslog":
+    if event.source_type != "ids_alert" and event.event_type not in _CMD_EVENT_TYPES and event.source_type != "syslog":
         return pipe_hits
 
-    hits = pipe_hits + _eval_process_creation_rules(event)
+    hits = pipe_hits + ids_hits + _eval_process_creation_rules(event)
     cmd_text = (
         event.command_line
         or (str(event.extra.get("ScriptBlockText") or "") if event.event_type == "WinPS:4104" else "")
         or event.summary
     )
     if cmd_text:
-        hits.extend(_eval_command_rules(event, cmd_text))
+        seen_rids = {h.rule_id for h in hits}
+        for ch in _eval_command_rules(event, cmd_text):
+            if ch.rule_id not in seen_rids:
+                seen_rids.add(ch.rule_id)
+                hits.append(ch)
     return hits

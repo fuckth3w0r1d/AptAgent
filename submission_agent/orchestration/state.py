@@ -70,7 +70,6 @@ class ChallengeOutcome:
     risk_level: str = "low"
     objections: list[str] = field(default_factory=list)
     suspect_benign_clusters: list[str] = field(default_factory=list)
-    suspect_bystander_atoms: list[str] = field(default_factory=list)
     confidence: float = 0.0
     model: str = ""
 

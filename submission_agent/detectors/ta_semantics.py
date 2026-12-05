@@ -17,7 +17,7 @@ from submission_agent.validation import VALID_ATTACK_V19_TACTICS
 
 EXFIL_CONN_LARGE_BYTES = 5_000_000
 EXFIL_CONN_ASYM_MIN_BYTES = 1_000_000
-EXFIL_HTTP_POST_MIN_BYTES = 500_000
+EXFIL_HTTP_POST_MIN_BYTES = 100_000
 
 PRIV_GROUP_TOKENS = (
     "domain admins",
@@ -193,6 +193,10 @@ _DISCOVERY_CMD_TOKENS = (
     "ip addr",
     "ldapsearch",
     "find / -perm",
+    "find /",
+    "find .",
+    "dir /s",
+    "tree ",
     "sudo -l",
 )
 _LATERAL_CMD_TOKENS = (
@@ -542,6 +546,43 @@ def hit_primary_and_secondary(hit: CandidateHit) -> tuple[str, tuple[str, ...]]:
     return prim, secs
 
 
+_BROWSER_OR_PKG_PROCS = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "iexplore.exe",
+        "safari",
+        "microsoftedgeupdate.exe",
+        "googleupdate.exe",
+        "apt",
+        "apt-get",
+        "yum",
+        "dnf",
+        "pip",
+        "pip3",
+        "npm",
+    }
+)
+_REMOTE_THREAD_SAFE_PROCS = frozenset(
+    {
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "dllhost.exe",
+        "searchindexer.exe",
+        "taskhostw.exe",
+        "wmiprvse.exe",
+        "dwm.exe",
+        "msmpeng.exe",
+        "microsoftedgeupdate.exe",
+        "googleupdate.exe",
+    }
+)
+
+
 def _classify_event_tactics(
     ev: NormalizedEvent,
     *,
@@ -571,24 +612,17 @@ def _classify_event_tactics(
 
     if (
         (has_rule_hit and any(h.primary_tactic == "TA0002" or "TA0002" in h.tactics for h in rule_hits or ()))
-        or (
-            et in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688", "WinPS:4104", "bash_history", "auditd:SYSCALL", "auditd:EXECVE"}
-            and (
-                any(tok in cmd_low for tok in _EXEC_SCRIPT_OR_DROP_TOKENS)
-                or img_base in _LOLBIN_PROXY_BASES
-                or decode_ps_encoded_command(ev.command_line or "") != ""
-            )
-        )
+        or et in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688", "WinPS:4104", "bash_history", "auditd:SYSCALL", "auditd:EXECVE"}
     ):
         tactics.append("TA0002")
 
     if (
         (src in {"web_access", "zeek_http"} and ip_class(ev.src_ip) == "ext" and ev.url and _WEB_EXPLOIT_URI_RE.search(ev.url))
+        or src == "zeek_smtp"
         or (
             src == "zeek_files"
             and str(ev.extra.get("source") or "").strip().lower() == "smtp"
             and ip_class(ev.src_ip) == "ext"
-            and has_rule_hit
         )
         or (
             et == "WinSec:4624"
@@ -691,7 +725,9 @@ def _classify_event_tactics(
     )
     orig_fn = str(ev.extra.get("OriginalFileName") or ev.extra.get("original_file_name") or "").strip()
     is_masq = et in {"Sysmon:1", "eCAR:PROCESS:CREATE"} and is_masqueraded_orig_name(orig_fn, img_base)
-    is_remote_thread = et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"} and has_rule_hit
+    is_remote_thread = et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"} and (
+        has_rule_hit or img_base not in _REMOTE_THREAD_SAFE_PROCS
+    )
     is_lolbin_proxy = img_base in _LOLBIN_PROXY_BASES or any(tok in cmd_low for tok in _LOLBIN_PROXY_CMDS)
     is_obf_ps = _has_non_ops_obfuscated_ps(ev, cmd_low)
     if (
@@ -741,10 +777,14 @@ def _classify_event_tactics(
     is_cred_file = et in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"} and any(
         tok in tgt_low.replace("\\", "/") for tok in ("/etc/shadow", "/.ssh/id_rsa", "/.ssh/id_ed25519", "/.aws/credentials")
     )
+    is_auth_brute = et == "WinSec:4625" or (
+        src == "syslog" and ev.action.lower() == "sshd" and ev.extra.get("auth_outcome") == "failed"
+    )
     if (
         is_kerb_cred
         or is_lsass_cred
         or is_cred_file
+        or is_auth_brute
         or (src == "zeek_dce_rpc" and ("drsuapi" in str(ev.extra.get("endpoint") or "").lower() or "drsgetncchanges" in str(ev.extra.get("operation") or "").lower()))
         or any(tok in cmd_low for tok in _CRED_CMD_TOKENS)
     ):
@@ -771,9 +811,12 @@ def _classify_event_tactics(
             is_multi_host
             and (
                 (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS)
-                or (src == "zeek_conn" and ip_class(ev.src_ip) == "int" and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS and has_rule_hit)
-                or src in {"zeek_smb_files", "zeek_smb_mapping"}
-                or (et == "WinSec:4624" and str(ev.extra.get("LogonType") or "") in {"3", "10"} and ip_class(ev.src_ip) == "int" and has_rule_hit)
+                or (src == "zeek_conn" and ip_class(ev.src_ip) == "int" and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS)
+                or src in {"zeek_smb_files", "zeek_smb_mapping", "zeek_dce_rpc"}
+                or et == "WinSec:5140"
+                or (et == "WinSec:4624" and str(ev.extra.get("LogonType") or "") in {"3", "10"} and ip_class(ev.src_ip) == "int")
+                or (et == "eCAR:USER_SESSION:LOGIN" and ip_class(ev.src_ip) == "int")
+                or (src == "syslog" and ev.action.lower() == "sshd" and ip_class(ev.src_ip) == "int")
             )
         )
         or any(tok in cmd_low for tok in _LATERAL_CMD_TOKENS)
@@ -810,9 +853,16 @@ def _classify_event_tactics(
     subj = str(ev.extra.get("certificate.subject") or "").strip()
     iss = str(ev.extra.get("certificate.issuer") or "").strip()
     is_self_signed_ip_x509 = src == "zeek_x509" and bool(subj and iss and subj == iss and _IP_CN_RE.search(subj))
+    is_ext_c2_flow = (
+        (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or src in {"zeek_conn", "zeek_http", "zeek_ssl"})
+        and ip_class(ev.dst_ip) == "ext"
+        and not is_infra_dom
+        and img_base not in _BROWSER_OR_PKG_PROCS
+    )
     if (
         is_self_signed_ip_x509
         or is_c2_pipe
+        or is_ext_c2_flow
         or bool(_TUNNEL_TOOL_RE.search(cmd_low))
         or (et == "WinBits:59" and has_external_url_or_ip(f"{ev.url} {ev.target_path} {ev.command_line}"))
         or (has_rule_hit and any(h.primary_tactic == "TA0011" or "TA0011" in h.tactics for h in rule_hits or ()))

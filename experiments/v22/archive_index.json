@@ -1,0 +1,166 @@
+{
+  "version": "aptagent_v22",
+  "submission_tar": {
+    "path": ".local-output/submissions/apt-agent_v22.tar",
+    "size_bytes": 46546432,
+    "size_human": "45 MB"
+  },
+  "docker_image": {
+    "name": "apt-agent:v22",
+    "os": "linux",
+    "arch": "amd64",
+    "user": "root",
+    "entrypoint": [
+      "python",
+      "-m",
+      "submission_agent.runner"
+    ],
+    "labels": {
+      "contest.contract.version": "2",
+      "contest.runner.module": "submission_agent.runner",
+      "org.opencontainers.image.title": "DataCon2026 AptAgent",
+      "org.opencontainers.image.version": "0.2.0"
+    },
+    "opt_contest_entries": [
+      "configs",
+      "submission_agent"
+    ],
+    "env_files_found": 0
+  },
+  "docker_smoke_train": {
+    "profile": "rule_only",
+    "network": "none",
+    "elapsed_seconds": 135.54,
+    "mean_score": 95.0,
+    "total_id_tp": 75,
+    "total_id_fp": 0,
+    "total_id_fn": 0,
+    "total_step_hit": 23,
+    "total_step_total": 23,
+    "log_path": "experiments/v22/logs/docker_smoke_train.log",
+    "scenarios": {
+      "2024-05-30-apt28": {
+        "score": 100.0,
+        "ta_hit": 2,
+        "ta_sub": 2,
+        "ta_gold": 2,
+        "id_tp": 27,
+        "id_fp": 0,
+        "id_fn": 0,
+        "step_hit": 10,
+        "step_total": 10,
+        "predict_path": "experiments/v22/docker_smoke_train/2024-05-30-apt28/predict.json",
+        "evaluation_path": "experiments/v22/docker_smoke_train/2024-05-30-apt28/evaluation.json"
+      },
+      "apt29-adfs": {
+        "score": 100.0,
+        "ta_hit": 2,
+        "ta_sub": 2,
+        "ta_gold": 2,
+        "id_tp": 27,
+        "id_fp": 0,
+        "id_fn": 0,
+        "step_hit": 7,
+        "step_total": 7,
+        "predict_path": "experiments/v22/docker_smoke_train/apt29-adfs/predict.json",
+        "evaluation_path": "experiments/v22/docker_smoke_train/apt29-adfs/evaluation.json"
+      },
+      "uat4356": {
+        "score": 85.0,
+        "ta_hit": 2,
+        "ta_sub": 2,
+        "ta_gold": 6,
+        "id_tp": 21,
+        "id_fp": 0,
+        "id_fn": 0,
+        "step_hit": 6,
+        "step_total": 6,
+        "predict_path": "experiments/v22/docker_smoke_train/uat4356/predict.json",
+        "evaluation_path": "experiments/v22/docker_smoke_train/uat4356/evaluation.json"
+      }
+    }
+  },
+  "archived_runs": {
+    "train_rule_only": {
+      "dataset": "train",
+      "profile": "rule_only",
+      "mean_score": 95.0,
+      "elapsed_seconds": 102.4,
+      "log_path": "experiments/v22/logs/train_rule_only.log"
+    },
+    "train_rule_only_loo": {
+      "dataset": "train",
+      "profile": "leave_one_out (no LLM)",
+      "mean_score": 95.0,
+      "elapsed_seconds": 100.73,
+      "log_path": "experiments/v22/logs/train_rule_only_loo.log"
+    },
+    "train_online_loo": {
+      "dataset": "train",
+      "profile": "leave_one_out",
+      "mean_score": 95.0,
+      "cost_cny": 1.646,
+      "elapsed_seconds": 202.71,
+      "log_path": "experiments/v22/logs/train_online_loo.log"
+    },
+    "bench_dev_rule_only": {
+      "mean_score": 79.85,
+      "scenarios": 14,
+      "elapsed_seconds": 26.7,
+      "step_hit": 48,
+      "step_total": 57,
+      "id_tp": 558,
+      "id_fp": 503,
+      "id_fn": 365,
+      "ta_hit": 42,
+      "ta_sub": 44,
+      "ta_gold": 57,
+      "dataset": "data/bench_dev",
+      "profile": "rule_only",
+      "summary_path": "experiments/v22/bench_dev_rule_only/benchmark_summary.json",
+      "log_path": "experiments/v22/logs/bench_dev_rule_only.log"
+    },
+    "bench_blind_rule_only": {
+      "mean_score": 77.72,
+      "scenarios": 8,
+      "elapsed_seconds": 30.47,
+      "step_hit": 28,
+      "step_total": 31,
+      "id_tp": 365,
+      "id_fp": 333,
+      "id_fn": 226,
+      "ta_hit": 23,
+      "ta_sub": 26,
+      "ta_gold": 34,
+      "dataset": "data/bench_blind",
+      "profile": "rule_only",
+      "summary_path": "experiments/v22/bench_blind_rule_only/benchmark_summary.json",
+      "log_path": "experiments/v22/logs/bench_blind_rule_only.log"
+    },
+    "bench_blind_online_default": {
+      "dataset": "data/bench_blind",
+      "profile": "default",
+      "scenarios": 8,
+      "mean_score": 81.22,
+      "cost_cny": 5.5289,
+      "elapsed_seconds": 354.19,
+      "log_path": "experiments/v22/logs/bench_blind_online_default.log"
+    }
+  },
+  "budget_simulations": {
+    "train_online_loo_5model": {
+      "path": "experiments/v22/budget_sim/train_online_loo_5model.json",
+      "projected_21_scenarios_buffered_cny": 13.3713,
+      "stateful_mixed_17_4_buffered_cny": 8.155,
+      "stateful_stress21_buffered_cny": 10.5282,
+      "safe_for_b_board": true
+    },
+    "bench_blind_online_default_5model": {
+      "path": "experiments/v22/budget_sim/bench_blind_online_default_5model.json",
+      "projected_21_scenarios_buffered_cny": 18.2409,
+      "stateful_mixed_17_4_buffered_cny": 9.1014,
+      "stateful_stress21_buffered_cny": 10.4439,
+      "safe_for_b_board": true
+    }
+  }
+}

@@ -16,7 +16,7 @@ from scripts.simulate_platform_budget import simulate_log_to_five_model_platform
 from submission_agent.app import runner as app_runner
 from submission_agent.config import DEFAULT_ANALYZER, PipelineConfig, RuntimeEnv
 from submission_agent.context.assembler import (
-    build_adjudicator_process_tree_bundle,
+    build_adjudicator_bundle,
     build_investigator_initial_messages,
 )
 from submission_agent.detectors.sequence_detectors import RansomwareFileBurstDetector
@@ -53,6 +53,7 @@ from submission_agent.parsers.windows_xml import parse_windows_xml_record
 from submission_agent.parsers.zeek import parse_zeek_record
 from submission_agent.schema import (
     BENIGN_INFRA_DOMAIN_SUFFIXES,
+    ROUTINE_CLOUD_CDN_SUFFIXES,
     CandidateHit,
     IndexedRef,
     NormalizedEvent,
@@ -192,7 +193,7 @@ def _make_state(
 
 class TestV20Features(unittest.TestCase):
     def test_defense1_baseline_21_scenario_monotonic_and_prior_archive(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
         tpl_h = hash_template("v20_grid_template")
         lcnt_grid = (1, 2, 3, 5, 8, 12, 16, 25, 30, 40)
         for avg_other in (1, 2, 4):
@@ -300,8 +301,9 @@ class TestV20Features(unittest.TestCase):
             ".azureedge.net",
             ".googleapis.com",
         ):
-            self.assertIn(tenant_suffix, BENIGN_INFRA_DOMAIN_SUFFIXES)
-            self.assertTrue(is_benign_infra_domain(f"bucket.s3{tenant_suffix}"))
+            self.assertNotIn(tenant_suffix, BENIGN_INFRA_DOMAIN_SUFFIXES)
+            self.assertIn(tenant_suffix, ROUTINE_CLOUD_CDN_SUFFIXES)
+            self.assertFalse(is_benign_infra_domain(f"bucket.s3{tenant_suffix}"))
             self.assertTrue(is_tenant_cloud_domain(f"bucket.s3{tenant_suffix}"))
         self.assertTrue(is_benign_infra_domain("update.microsoft.com"))
         self.assertFalse(is_tenant_cloud_domain("update.microsoft.com"))
@@ -1200,7 +1202,7 @@ class TestV20Features(unittest.TestCase):
         g_asm.clusters = [c_no_proc]
         g_asm.cluster_by_id = {"C001": c_no_proc}
         basket_asm = EvidenceBasket(g_asm)
-        msgs_np, _, _, _ = build_adjudicator_process_tree_bundle(
+        msgs_np, _ = build_adjudicator_bundle(
             graph=g_asm,
             basket=basket_asm,
             confirmed_clusters=[c_no_proc],
@@ -1237,7 +1239,7 @@ class TestV20Features(unittest.TestCase):
         g_weak.clusters = [c_weak]
         g_weak.cluster_by_id = {"C001": c_weak}
         basket_weak = EvidenceBasket(g_weak)
-        msgs_wk, pmap_wk, locked_wk, is_weak = build_adjudicator_process_tree_bundle(
+        msgs_wk, is_weak = build_adjudicator_bundle(
             graph=g_weak,
             basket=basket_weak,
             confirmed_clusters=[c_weak],
@@ -1250,12 +1252,11 @@ class TestV20Features(unittest.TestCase):
         self.assertTrue(is_weak)
         self.assertNotIn("[PRUNABLE_BYSTANDER_CANDIDATE]", msgs_wk[1]["content"])
         self.assertIn("[CLUSTER_PROCESS]", msgs_wk[1]["content"])
-        self.assertEqual(set(pmap_wk.keys()), locked_wk)
         self.assertIn("Stealth LOTL chain summary", msgs_wk[1]["content"])
         self.assertIn("<INVESTIGATION_LEDGER>", msgs_wk[1]["content"])
         self.assertIn("Baseline confirmed rare host behavior", msgs_wk[1]["content"])
 
-        msgs_comp, _, _, _ = build_adjudicator_process_tree_bundle(
+        msgs_comp, _ = build_adjudicator_bundle(
             graph=g_weak,
             basket=basket_weak,
             confirmed_clusters=[c_weak],

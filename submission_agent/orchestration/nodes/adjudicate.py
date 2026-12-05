@@ -6,7 +6,7 @@ from collections import Counter
 from typing import Any
 
 from submission_agent.context.assembler import (
-    build_adjudicator_atom_bundle,
+    build_adjudicator_bundle,
     build_auto_baseline_summary,
 )
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
@@ -73,15 +73,9 @@ def _collect_protected_lifecycle_ids(
                 ]
                 if 0 < len(drops) <= 3:
                     protected.update(drops)
-        if c.has_novel_image and 0 < len(c.login_ids) + len(c.ancestor_ids) <= 8:
-            has_linux_session = any(
-                (ev := graph.events.get(lid)) is not None
-                and (ev.event_type == "eCAR:USER_SESSION:LOGIN" or ev.source_type == "syslog")
-                for lid in c.login_ids
-            )
-            if has_linux_session:
-                protected.update(c.login_ids)
-                protected.update(c.ancestor_ids)
+        if (c.has_novel_image or c.max_rule_score >= 0.85) and 0 < len(c.login_ids) + len(c.ancestor_ids) <= 10:
+            protected.update(c.login_ids)
+            protected.update(c.ancestor_ids)
         reg13_pids: list[str] = []
         auth4625_pids: list[str] = []
         strong_rule_pids: list[str] = []
@@ -96,7 +90,7 @@ def _collect_protected_lifecycle_ids(
                 reg13_pids.append(pid)
             elif ev.event_type == "WinSec:4625":
                 auth4625_pids.append(pid)
-            elif ev.event_type.startswith("zeek:") and hits:
+            elif ev.event_type.startswith("zeek:") and hits and max(h.score for h in hits) >= 0.85:
                 protected.add(pid)
         if 0 < len(reg13_pids) <= 3:
             protected.update(reg13_pids)
@@ -200,19 +194,10 @@ def _run_adjudicator_vote(
         )
         if state.challenge.suspect_benign_clusters:
             challenge_parts.append(f"suspect_clusters={state.challenge.suspect_benign_clusters}")
-        if state.challenge.suspect_bystander_atoms:
-            challenge_parts.append(f"suspect_atoms={state.challenge.suspect_bystander_atoms}")
         for obj in state.challenge.objections:
             challenge_parts.append(f"- {obj}")
     primary_only_cids = {c.cluster_id for c in primary_only_clusters}
-    (
-        msgs,
-        proc_id_to_pids,
-        locked_proc_ids,
-        atom_id_to_pids,
-        locked_atom_ids,
-        has_weak_anchor_only,
-    ) = build_adjudicator_atom_bundle(
+    msgs, has_weak_anchor_only = build_adjudicator_bundle(
         graph=graph,
         basket=basket,
         confirmed_clusters=proposal.confirmed_clusters,
@@ -241,7 +226,11 @@ def _run_adjudicator_vote(
         primary_count = 2
     else:
         primary_count = 1
-    base_prefs = [["deepseek-v4.1-flash"], ["hy4", "hy4-flash"], ["glm-5.3-flash"]]
+    base_prefs = (
+        [["deepseek-v4.1-flash"], ["glm-5.3", "glm-5.3-flash"], ["hy4", "hy4-flash"]]
+        if (state.tier == 1 and rem_b >= 0.22)
+        else [["deepseek-v4.1-flash"], ["hy4", "hy4-flash"], ["glm-5.3-flash"]]
+    )
     primary_panel = router.pick_diverse_panel(
         "adjudicator",
         count=primary_count,
@@ -330,7 +319,7 @@ def _run_adjudicator_vote(
     def _parse_vote_item(
         ok: bool,
         v_data: dict[str, Any],
-    ) -> tuple[str, set[str], set[str], set[str], set[str], float] | None:
+    ) -> tuple[str, set[str], set[str], float] | None:
         if not ok or not isinstance(v_data, dict):
             return None
         v_verdict = normalize_verdict(v_data.get("verdict"))
@@ -341,7 +330,7 @@ def _run_adjudicator_vote(
         except (TypeError, ValueError):
             v_conf = 0.85
         if v_verdict == "benign":
-            return ("benign", set(), set(), set(), set(), v_conf)
+            return ("benign", set(), set(), v_conf)
         v_clusters, _ = basket.resolve_clusters(
             v_data.get("confirmed_clusters") or v_data.get("selected_clusters"),
             allowed_ids=primary_cids,
@@ -349,22 +338,10 @@ def _run_adjudicator_vote(
         if not v_clusters and not proposal.extra_pids:
             return None
         kept_c = {c.cluster_id for c in v_clusters}
-        raw_ep = v_data.get("exclude_processes")
-        excl_p = {
-            str(p).strip().upper()
-            for p in (raw_ep if isinstance(raw_ep, list) else [])
-            if str(p).strip().upper() in proc_id_to_pids
-        }
-        raw_ea = v_data.get("exclude_atom_ids")
-        excl_a = {
-            str(a).strip().upper()
-            for a in (raw_ea if isinstance(raw_ea, list) else [])
-            if str(a).strip().upper() in atom_id_to_pids
-        }
         excl_e = set(basket.resolve_aliases(v_data.get("exclude_event_aliases")))
-        return ("attack", kept_c, excl_p, excl_a, excl_e, v_conf)
+        return ("attack", kept_c, excl_e, v_conf)
 
-    parsed_primary: list[tuple[str, set[str], set[str], set[str], set[str], float]] = []
+    parsed_primary: list[tuple[str, set[str], set[str], float]] = []
     valid_known_fams: list[str] = []
     for ok, vd, fam in results:
         item = _parse_vote_item(ok, vd)
@@ -373,28 +350,19 @@ def _run_adjudicator_vote(
             if fam and fam != "other":
                 valid_known_fams.append(fam)
 
+    attack_cluster_sets = [p[1] for p in parsed_primary if p[0] == "attack" and p[1]]
+    has_no_cluster_intersection = (
+        len(attack_cluster_sets) >= 2 and not set.intersection(*attack_cluster_sets)
+    )
     has_disagreement = len(parsed_primary) >= 2 and (
-        len({p[0] for p in parsed_primary}) > 1
-        or (
-            all(p[0] == "attack" for p in parsed_primary)
-            and len({frozenset(p[1]) for p in parsed_primary}) > 1
-        )
+        len({p[0] for p in parsed_primary}) > 1 or has_no_cluster_intersection
     )
     same_family_degraded = len(valid_known_fams) >= 2 and len(set(valid_known_fams)) < 2
-    primary_kept_cids = {cid for p in parsed_primary for cid in p[1]}
-    challenge_high_risk = state.challenge.ran and (
-        state.challenge.verdict == "downgrade_benign"
-        or (
-            state.challenge.risk_level == "high"
-            and bool(state.challenge.suspect_benign_clusters)
-            and any(cid in primary_kept_cids for cid in state.challenge.suspect_benign_clusters)
-        )
-    )
     if primary_count >= 3:
-        need_rescue = len(parsed_primary) < 2 or has_disagreement or challenge_high_risk
+        need_rescue = len(parsed_primary) < 2 or has_disagreement
     else:
         need_rescue = primary_count >= 2 and (
-            len(parsed_primary) < 2 or same_family_degraded or has_disagreement or challenge_high_risk
+            len(parsed_primary) < 2 or same_family_degraded or has_disagreement
         )
 
     rescue_ran = False
@@ -441,11 +409,9 @@ def _run_adjudicator_vote(
     benign_votes = 0
     attack_confs: list[float] = []
     cluster_keep_votes: Counter[str] = Counter()
-    exclude_proc_votes: Counter[str] = Counter()
-    exclude_atom_votes: Counter[str] = Counter()
     exclude_event_votes: Counter[str] = Counter()
 
-    for v_verdict, kept_c, excl_p, excl_a, excl_e, v_conf in parsed_primary:
+    for v_verdict, kept_c, excl_e, v_conf in parsed_primary:
         if v_verdict == "benign":
             benign_votes += 1
             continue
@@ -453,10 +419,6 @@ def _run_adjudicator_vote(
         attack_confs.append(v_conf)
         for cid in kept_c:
             cluster_keep_votes[cid] += 1
-        for ptag in excl_p:
-            exclude_proc_votes[ptag] += 1
-        for atag in excl_a:
-            exclude_atom_votes[atag] += 1
         for pid in excl_e:
             exclude_event_votes[pid] += 1
 
@@ -572,23 +534,11 @@ def _run_adjudicator_vote(
             kept_clusters = [c for c in primary_only_clusters if cluster_keep_votes[c.cluster_id] == best_cnt]
 
     excl_thresh = max(2, math.ceil(attack_votes * 2 / 3)) if v_valid >= 2 else 1
-    proc_excl_thresh = max(2, math.ceil(attack_votes * 2 / 3))
-    locked_event_pids = {
-        pid for aid in locked_atom_ids for pid in atom_id_to_pids.get(aid, ())
-    }
     voted_excl_pids = {
         pid
         for pid, cnt in exclude_event_votes.items()
-        if attack_votes > 0 and cnt >= excl_thresh and pid not in locked_event_pids
+        if attack_votes > 0 and cnt >= excl_thresh
     }
-    for atag, cnt in exclude_atom_votes.items():
-        if attack_votes > 0 and cnt >= excl_thresh and atag not in locked_atom_ids:
-            voted_excl_pids.update(p for p in atom_id_to_pids.get(atag, ()) if p not in locked_event_pids)
-    excluded_proc_tags: list[str] = []
-    for ptag, cnt in exclude_proc_votes.items():
-        if attack_votes > 0 and cnt >= proc_excl_thresh and ptag not in locked_proc_ids:
-            excluded_proc_tags.append(ptag)
-            voted_excl_pids.update(p for p in proc_id_to_pids.get(ptag, ()) if p not in locked_event_pids)
 
     kept_cids = {c.cluster_id for c in kept_clusters}
     kept_cluster_pids = {pid for c in kept_clusters for pid in cluster_core_ids(c)}
@@ -610,7 +560,6 @@ def _run_adjudicator_vote(
         "adjudicator_tiebreak": rescue_ran,
         "adjudicator_rescue": rescue_ran,
         "zero_anchor_blind": has_weak_anchor_only,
-        "excluded_processes": sorted(excluded_proc_tags),
     }
     return (
         kept_clusters,

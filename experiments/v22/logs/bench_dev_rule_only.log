@@ -1,0 +1,53 @@
+02:54:50 [INFO] aptagent.app.runner: Running without LLM (enable_llm=False, configured=False)
+02:54:57 [INFO] aptagent.app.runner: Cross-scenario baseline ready: online=14 prior=3 templates=23162 entities=853 elapsed=6.48s
+02:55:03 [INFO] aptagent.app.runner: [3/14] scenario=dev-03-msf-comsvcs-lsass budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:03 [INFO] aptagent.orchestration.build_env: [dev-03-msf-comsvcs-lsass] scanned=32111 store=32111 clusters=103 graph_s=5.28
+02:55:03 [INFO] aptagent.app.runner: [4/14] scenario=dev-04-empire-dcsync-wmi budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:05 [INFO] aptagent.orchestration.build_env: [dev-04-empire-dcsync-wmi] scanned=6000 store=6000 clusters=98 graph_s=2.03
+02:55:06 [INFO] aptagent.app.runner: [1/14] scenario=dev-01-apt29-eval-day1 budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:55:06 [INFO] aptagent.orchestration.build_env: [dev-01-apt29-eval-day1] scanned=35089 store=35089 clusters=249 graph_s=5.96
+02:55:06 [INFO] aptagent.app.runner: [6/14] scenario=dev-06-proxylogon-webshell budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:07 [INFO] aptagent.orchestration.build_env: [dev-06-proxylogon-webshell] scanned=6554 store=6554 clusters=99 graph_s=1.27
+02:55:07 [INFO] aptagent.app.runner: [7/14] scenario=dev-07-cyberclear-linux-web-privesc budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:08 [INFO] aptagent.orchestration.build_env: [dev-07-cyberclear-linux-web-privesc] scanned=1709 store=1709 clusters=49 graph_s=0.27
+02:55:08 [INFO] aptagent.app.runner: [8/14] scenario=dev-08-cyberclear-linux-ssh-ransom budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:08 [INFO] aptagent.orchestration.build_env: [dev-08-cyberclear-linux-ssh-ransom] scanned=1265 store=1265 clusters=19 graph_s=0.21
+02:55:09 [INFO] aptagent.app.runner: [2/14] scenario=dev-02-oilrig-ecar-exfil budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:55:09 [INFO] aptagent.orchestration.build_env: [dev-02-oilrig-ecar-exfil] scanned=82000 store=82000 clusters=79 graph_s=10.66
+02:55:11 [INFO] aptagent.app.runner: [9/14] scenario=dev-09-covenant-winrm-wmi-persist budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:55:11 [INFO] aptagent.orchestration.build_env: [dev-09-covenant-winrm-wmi-persist] scanned=15406 store=15406 clusters=269 graph_s=2.71
+02:55:11 [INFO] aptagent.app.runner: [11/14] scenario=dev-11-benign-win-apt-ops budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:12 [INFO] aptagent.orchestration.build_env: [dev-11-benign-win-apt-ops] scanned=6170 store=6170 clusters=50 graph_s=0.62
+02:55:12 [INFO] aptagent.app.runner: [5/14] scenario=dev-05-impair-vs-stealth budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:55:12 [INFO] aptagent.orchestration.build_env: [dev-05-impair-vs-stealth] scanned=27559 store=27559 clusters=155 graph_s=4.71
+02:55:13 [INFO] aptagent.app.runner: [10/14] scenario=dev-10-dapt-recon-rubeus-psexec budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:55:13 [INFO] aptagent.orchestration.build_env: [dev-10-dapt-recon-rubeus-psexec] scanned=11947 store=11947 clusters=439 graph_s=2.96
+02:55:13 [INFO] aptagent.app.runner: [14/14] scenario=dev-14-benign-exchange-enterprise budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:14 [INFO] aptagent.orchestration.build_env: [dev-14-benign-exchange-enterprise] scanned=1956 store=1956 clusters=30 graph_s=0.34
+02:55:14 [INFO] aptagent.app.runner: [12/14] scenario=dev-12-benign-vagrant-edge-fp-trap budget=0.0000 CNY (w=0.90) time_slice=380s tier=4
+02:55:14 [INFO] aptagent.orchestration.build_env: [dev-12-benign-vagrant-edge-fp-trap] scanned=9290 store=9290 clusters=793 graph_s=2.33
+02:55:17 [INFO] aptagent.app.runner: [13/14] scenario=dev-13-benign-it-admin-change budget=0.0000 CNY (w=0.90) time_slice=380s tier=4
+02:55:17 [INFO] aptagent.orchestration.build_env: [dev-13-benign-it-admin-change] scanned=26453 store=26453 clusters=1198 graph_s=4.24
+02:55:17 [INFO] aptagent.app.runner: Finished all scenarios. verified=True Budget snapshot: {'calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'spent_cny': 0.0, 'reserved_cny': 0.0, 'max_budget_cny': 0.0, 'effective_budget_cny': 0.0, 'elapsed_seconds': 26.92, 'remaining_seconds': 3273.08, 'per_model_calls': {}}
+
+=== AptAgent Local Benchmark (profile=rule_only, analyzer=aptagent_v22) ===
+Scenario                             |  Score |   F1_TA (h/s/g) |   F1_ID (TP/FP/FN) |   Step (h/t, P) |    Cost |   Time
+-------------------------------------------------------------------------------------------------------------------------
+dev-01-apt29-eval-day1               |  65.27 |   0.933 (7/7/8) | 0.425 (109/151/144) | 0.575 (11/12, 0.42) | 0.0000 |   6.0s
+dev-02-oilrig-ecar-exfil             |  64.00 |   1.000 (6/6/6) |  0.436 (88/172/56) | 0.506 (7/7, 0.34) | 0.0000 |  10.9s
+dev-03-msf-comsvcs-lsass             |  87.69 |   0.833 (5/5/7) |    0.820 (50/8/14) | 0.926 (5/5, 0.86) | 0.0000 |   5.4s
+dev-04-empire-dcsync-wmi             |  83.43 |   0.800 (4/4/6) |    0.814 (68/8/23) | 0.863 (5/6, 0.89) | 0.0000 |   2.4s
+dev-05-impair-vs-stealth             |  84.33 |   1.000 (3/3/3) |  0.685 (115/53/53) | 0.813 (5/5, 0.68) | 0.0000 |   4.8s
+dev-06-proxylogon-webshell           |  69.23 |   0.750 (3/3/5) |   0.612 (30/17/21) | 0.690 (3/4, 0.64) | 0.0000 |   1.3s
+dev-07-cyberclear-linux-web-privesc  |  84.04 |   0.800 (4/4/6) |    0.780 (23/0/13) | 0.889 (4/5, 1.00) | 0.0000 |   0.3s
+dev-08-cyberclear-linux-ssh-ransom   |  58.13 |   0.600 (3/4/6) |    0.578 (13/0/19) | 0.571 (2/5, 1.00) | 0.0000 |   0.2s
+dev-09-covenant-winrm-wmi-persist    |  67.49 |   1.000 (4/4/4) |    0.526 (41/70/4) | 0.539 (3/3, 0.37) | 0.0000 |   2.8s
+dev-10-dapt-recon-rubeus-psexec      |  54.25 |   0.600 (3/4/6) |   0.500 (21/24/18) | 0.525 (3/5, 0.47) | 0.0000 |   3.5s
+dev-11-benign-win-apt-ops            | 100.00 |   1.000 (0/0/0) |      1.000 (0/0/0) | 1.000 (0/0, 1.00) | 0.0000 |   0.6s
+dev-12-benign-vagrant-edge-fp-trap   | 100.00 |   1.000 (0/0/0) |      1.000 (0/0/0) | 1.000 (0/0, 1.00) | 0.0000 |   2.8s
+dev-13-benign-it-admin-change        | 100.00 |   1.000 (0/0/0) |      1.000 (0/0/0) | 1.000 (0/0, 1.00) | 0.0000 |   4.3s
+dev-14-benign-exchange-enterprise    | 100.00 |   1.000 (0/0/0) |      1.000 (0/0/0) | 1.000 (0/0, 1.00) | 0.0000 |   0.3s
+-------------------------------------------------------------------------------------------------------------------------
+MEAN (14 scenarios)                  |  79.85 | calls=0 cost=0.0000 CNY wall=26.95s
+
+Summary written to: .local-output/v22-dev-rule/benchmark_summary.json

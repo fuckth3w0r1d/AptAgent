@@ -33,15 +33,13 @@ _EXPECTED_JSON_KEYS = frozenset(
         "verdict",
         "risk_level",
         "suspect_benign_clusters",
-        "suspect_bystander_atoms",
         "selected_clusters",
         "confirmed_clusters",
         "tactics",
         "objections",
         "confirmed_physical_ids",
         "ta_physical_ids",
-        "exclude_processes",
-        "exclude_atom_ids",
+        "exclude_event_aliases",
     }
 )
 _UNSUPPORTED_MODEL_RE = re.compile(
@@ -398,9 +396,9 @@ class OpenAICompatClient:
                     if cur_effort == "none":
                         empty_reason_cap = None
                     elif cur_effort == "low" and "glm-5.3-flash" in model_key:
-                        empty_reason_cap = max(10000, min(14000, int(max_tokens * 2.5)))
+                        empty_reason_cap = max(11000, min(14000, int(max_tokens * 2.5)))
                     elif cur_effort == "low":
-                        empty_reason_cap = max(12000, min(16000, int(max_tokens * 3.0)))
+                        empty_reason_cap = max(20000, int(max_tokens * 4.2))
                     elif cur_effort == "medium":
                         empty_reason_cap = max(16000, min(24000, int(max_tokens * 3.5)))
                     else:
@@ -545,7 +543,7 @@ class OpenAICompatClient:
                             cur_effort = "low"
                             compat_switches += 1
                             continue
-                    if status == 429 and "concurrent" in detail_low:
+                    if status == 429:
                         self._shrink_inflight_limit(raw_detail)
                     if status >= 500 or status == 429:
                         should_cool_provider = True
@@ -758,6 +756,8 @@ def _read_sse_stream(
     content_chars = 0
     usage: dict[str, Any] = {}
     _set_stream_socket_timeout(resp, deadline - time.monotonic())
+    last_sock_update = time.monotonic()
+    last_had_content = False
     for raw_line in resp:
         now = time.monotonic()
         effective_deadline = deadline + content_grace_seconds if content_chars > 0 else deadline
@@ -767,7 +767,6 @@ def _read_sse_stream(
                 reasoning_chars=reasoning_chars,
                 content_chars=content_chars,
             )
-        _set_stream_socket_timeout(resp, effective_deadline - now)
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line.startswith("data:"):
             continue
@@ -804,8 +803,13 @@ def _read_sse_stream(
                     reasoning_chars=reasoning_chars,
                     content_chars=content_chars,
                 )
-        next_deadline = deadline + content_grace_seconds if content_chars > 0 else deadline
-        _set_stream_socket_timeout(resp, next_deadline - time.monotonic())
+        has_content_now = content_chars > 0
+        now_after = time.monotonic()
+        if (has_content_now and not last_had_content) or (now_after - last_sock_update >= 3.0):
+            next_deadline = deadline + content_grace_seconds if has_content_now else deadline
+            _set_stream_socket_timeout(resp, next_deadline - now_after)
+            last_sock_update = now_after
+            last_had_content = has_content_now
     return "".join(parts), reasoning_chars, usage
 
 

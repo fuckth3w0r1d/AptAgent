@@ -15,7 +15,6 @@ from submission_agent.env.models import (
 )
 from submission_agent.env.templates import normalize_text
 from submission_agent.env.witness_extractor import (
-    build_cluster_action_atoms,
     classify_process_events,
 )
 from submission_agent.schema import (
@@ -512,7 +511,6 @@ def materialize_cluster(
         has_bare_ip_tls=has_bare_tls,
         search_text=search_text,
     )
-    cluster_obj.action_atoms = build_cluster_action_atoms(graph, cluster_obj)
     return cluster_obj
 
 
@@ -540,7 +538,6 @@ def dedupe_and_rank_clusters(
             m.has_self_signed_ip_cert
             or m.has_bare_ip_tls
             or m.max_rule_score >= 0.85
-            or any(h.rule_id == "C2_PERIODIC_BEACONING" for h in m.rule_hits)
             for m in group
         )
         if cadence_tag == "PERIODIC_BG" and is_c2_beacon_like:
@@ -626,7 +623,6 @@ def dedupe_and_rank_clusters(
                 if not rep.core_witness_ids and rep.ambient_ids:
                     recomputed *= 0.15
                 rep.score = round(recomputed, 4)
-                rep.action_atoms = build_cluster_action_atoms(graph, rep)
         if cadence_tag:
             rep.cadence_tag = cadence_tag
             if rep.max_rule_score < 0.85 and not rep.has_novel_image:

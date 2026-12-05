@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from submission_agent.context import (
-    build_adjudicator_process_tree_bundle,
+    build_adjudicator_bundle,
     build_ta_specialist_messages,
     compact_messages,
     select_skills_for_scenario,
@@ -176,7 +176,7 @@ class TestToolsAndContext(unittest.TestCase):
             core_witness_ids=["e-0"],
             ambient_ids=["e-1", "e-2"],
         )
-        msgs_pt, _, _, _ = build_adjudicator_process_tree_bundle(
+        msgs_pt, _ = build_adjudicator_bundle(
             graph=graph,
             basket=basket,
             confirmed_clusters=[c1],

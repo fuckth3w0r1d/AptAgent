@@ -1,0 +1,35 @@
+02:55:24 [INFO] aptagent.app.runner: Running without LLM (enable_llm=False, configured=False)
+02:55:32 [INFO] aptagent.app.runner: Cross-scenario baseline ready: online=8 prior=3 templates=16466 entities=231 elapsed=8.24s
+02:55:34 [INFO] aptagent.app.runner: [2/8] scenario=blind-02-purplesharp-ad-winrm budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:55:34 [INFO] aptagent.orchestration.build_env: [blind-02-purplesharp-ad-winrm] scanned=8165 store=8165 clusters=65 graph_s=1.48
+02:55:37 [INFO] aptagent.app.runner: [4/8] scenario=blind-04-linux-exfil-impact-combo budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:37 [INFO] aptagent.orchestration.build_env: [blind-04-linux-exfil-impact-combo] scanned=15632 store=15632 clusters=475 graph_s=2.49
+02:55:37 [INFO] aptagent.app.runner: [5/8] scenario=blind-05-stealth-evasion-lolbin-chain budget=0.0000 CNY (w=1.00) time_slice=380s tier=4
+02:55:37 [INFO] aptagent.orchestration.build_env: [blind-05-stealth-evasion-lolbin-chain] scanned=2854 store=2854 clusters=107 graph_s=0.52
+02:55:38 [INFO] aptagent.app.runner: [3/8] scenario=blind-03-cobaltstrike-dcom-namedpipe budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:55:38 [INFO] aptagent.orchestration.build_env: [blind-03-cobaltstrike-dcom-namedpipe] scanned=17481 store=17481 clusters=172 graph_s=4.40
+02:55:41 [INFO] aptagent.app.runner: [1/8] scenario=blind-01-msf-dumpert-direct-syscall budget=0.0000 CNY (w=0.90) time_slice=380s tier=4
+02:55:41 [INFO] aptagent.orchestration.build_env: [blind-01-msf-dumpert-direct-syscall] scanned=45513 store=45513 clusters=112 graph_s=7.65
+02:55:41 [INFO] aptagent.app.runner: [6/8] scenario=blind-06-benign-pandalab-workstation budget=0.0000 CNY (w=0.90) time_slice=380s tier=4
+02:55:41 [INFO] aptagent.orchestration.build_env: [blind-06-benign-pandalab-workstation] scanned=15807 store=15807 clusters=130 graph_s=2.79
+02:55:43 [INFO] aptagent.app.runner: [7/8] scenario=blind-07-benign-dev-soc-mixed budget=0.0000 CNY (w=0.90) time_slice=380s tier=4
+02:55:43 [INFO] aptagent.orchestration.build_env: [blind-07-benign-dev-soc-mixed] scanned=27292 store=27292 clusters=479 graph_s=4.18
+02:55:54 [INFO] aptagent.app.runner: [8/8] scenario=blind-08-apt29-eval-day2 budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:55:54 [INFO] aptagent.orchestration.build_env: [blind-08-apt29-eval-day2] scanned=65325 store=65325 clusters=1433 graph_s=11.24
+02:55:54 [INFO] aptagent.app.runner: Finished all scenarios. verified=True Budget snapshot: {'calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'spent_cny': 0.0, 'reserved_cny': 0.0, 'max_budget_cny': 0.0, 'effective_budget_cny': 0.0, 'elapsed_seconds': 30.53, 'remaining_seconds': 3269.47, 'per_model_calls': {}}
+
+=== AptAgent Local Benchmark (profile=rule_only, analyzer=aptagent_v22) ===
+Scenario                             |  Score |   F1_TA (h/s/g) |   F1_ID (TP/FP/FN) |   Step (h/t, P) |    Cost |   Time
+-------------------------------------------------------------------------------------------------------------------------
+blind-01-msf-dumpert-direct-syscall  |  86.68 |   0.889 (4/4/5) |    0.764 (34/8/13) | 0.895 (4/4, 0.81) | 0.0000 |   7.9s
+blind-02-purplesharp-ad-winrm        |  70.59 |   1.000 (4/4/4) |   0.549 (87/98/45) | 0.592 (4/5, 0.47) | 0.0000 |   1.5s
+blind-03-cobaltstrike-dcom-namedpipe |  57.06 |   0.545 (3/5/6) |   0.502 (61/77/44) | 0.613 (5/5, 0.44) | 0.0000 |   5.1s
+blind-04-linux-exfil-impact-combo    |  62.10 |   0.600 (3/4/6) |     0.538 (7/0/12) | 0.667 (2/4, 1.00) | 0.0000 |   2.5s
+blind-05-stealth-evasion-lolbin-chain |  76.60 |   0.889 (4/4/5) |   0.639 (39/27/17) | 0.743 (4/4, 0.59) | 0.0000 |   0.5s
+blind-06-benign-pandalab-workstation | 100.00 |   1.000 (0/0/0) |      1.000 (0/0/0) | 1.000 (0/0, 1.00) | 0.0000 |   2.9s
+blind-07-benign-dev-soc-mixed        | 100.00 |   1.000 (0/0/0) |      1.000 (0/0/0) | 1.000 (0/0, 1.00) | 0.0000 |   4.2s
+blind-08-apt29-eval-day2             |  68.72 |   0.769 (5/5/8) | 0.557 (137/123/95) | 0.690 (9/9, 0.53) | 0.0000 |  11.5s
+-------------------------------------------------------------------------------------------------------------------------
+MEAN (8 scenarios)                   |  77.72 | calls=0 cost=0.0000 CNY wall=30.55s
+
+Summary written to: .local-output/v22-blind-rule/benchmark_summary.json

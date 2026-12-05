@@ -263,24 +263,6 @@ class ProcessNode:
 
 
 @dataclass(slots=True)
-class ActionAtom:
-    atom_id: str
-    cluster_id: str
-    host: str
-    proc_key: str
-    atom_type: str
-    ts: float | None = None
-    primary_pid: str = ""
-    member_pids: list[str] = field(default_factory=list)
-    non_term_pids: list[str] = field(default_factory=list)
-    tier: str = "T2_SKELETON"
-    max_rule_score: float = 0.0
-    rule_ids: list[str] = field(default_factory=list)
-    is_locked: bool = False
-    summary: str = ""
-
-
-@dataclass(slots=True)
 class EntityCluster:
     cluster_id: str
     hosts: list[str]
@@ -295,7 +277,6 @@ class EntityCluster:
     event_ids: list[str] = field(default_factory=list)
     core_witness_ids: list[str] = field(default_factory=list)
     ambient_ids: list[str] = field(default_factory=list)
-    action_atoms: list[ActionAtom] = field(default_factory=list)
     seed_ids: list[str] = field(default_factory=list)
     rule_hits: list[CandidateHit] = field(default_factory=list)
     max_novelty: float = 0.0

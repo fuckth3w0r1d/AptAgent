@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from submission_agent.env.models import (
-    CONTAINER_BASENAMES,
-    ActionAtom,
     cluster_core_ids,
 )
 from submission_agent.schema import (
@@ -13,8 +10,6 @@ from submission_agent.schema import (
     TERM_EVENT_TYPES,
     ip_class,
     norm_path,
-    normalize_logon_id,
-    path_basename,
 )
 
 if TYPE_CHECKING:
@@ -287,7 +282,6 @@ _ROUTINE_PIPE_PREFIXES = (
     "\\spoolss",
 )
 _FILE_DROP_ONLY_TYPES = frozenset({"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE"})
-_AUTH_ATOM_TYPES = frozenset({"eCAR:USER_SESSION:LOGIN", "WinSec:4624", "WinSec:4625", "WinSec:4648"})
 
 
 def _fold_path(path: str) -> str:
@@ -435,7 +429,7 @@ def classify_process_events(
             continue
         if aev.event_type == "Sysmon:22":
             if (not is_container and aev.domain and graph.is_rare_ext_domain(aev.domain)) or (
-                not is_container and is_strong_non_container and aid in graph.novelty_scores
+                not is_container and (is_strong_non_container or graph.novelty_scores.get(aid, 0.0) >= 0.45)
             ):
                 _add_core(aid)
             else:
@@ -517,7 +511,7 @@ def classify_process_events(
             continue
         if aid in graph.novelty_scores:
             if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
-                if graph.novelty_scores.get(aid, 0.0) >= 0.85 and is_strong_non_container:
+                if graph.novelty_scores.get(aid, 0.0) >= 0.50 or is_strong_non_container:
                     _add_core(aid)
                 else:
                     _add_ambient(aid)
@@ -540,7 +534,7 @@ def classify_process_events(
                 )
                 novel_ordinary_drops.append((-graph.novelty_scores.get(aid, 0.0), dist, aid))
                 continue
-            if graph.novelty_scores.get(aid, 0.0) >= 0.72:
+            if graph.novelty_scores.get(aid, 0.0) >= 0.45 or is_strong_non_container:
                 _add_core(aid)
             else:
                 _add_ambient(aid)
@@ -550,8 +544,11 @@ def classify_process_events(
             if (aev.timestamp is not None and anchor_timestamps)
             else 1e9
         )
-        can_tight_promote = is_strong_non_container and aev.event_type in _FILE_DROP_ONLY_TYPES and dist <= 60.0
-        ordinary_actions.append((dist, aid, can_tight_promote))
+        can_promote = (
+            not is_container
+            and (node.is_create_seed or is_strong_non_container)
+        )
+        ordinary_actions.append((dist, aid, can_promote))
 
     if container_drops:
         container_drops.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -570,8 +567,9 @@ def classify_process_events(
 
     ordinary_actions.sort(key=lambda item: (item[0], item[1]))
     promoted_ord = 0
+    ord_cap = 10 if is_strong_non_container else 8
     for _, aid, can_promote in ordinary_actions:
-        if can_promote and promoted_ord < 4:
+        if can_promote and promoted_ord < ord_cap:
             _add_core(aid)
             promoted_ord += 1
         else:
@@ -670,6 +668,14 @@ def classify_process_events(
         if is_cred_sys_dll or is_dotnet_inject_dll:
             _add_core(mev.physical_id)
             continue
+        elapsed_after_create = (
+            (mev.timestamp - node.create_ts)
+            if (node.create_ts is not None and mev.timestamp is not None)
+            else None
+        )
+        if elapsed_after_create is not None and elapsed_after_create > 300.0:
+            _add_ambient(mev.physical_id)
+            continue
         if selective_sysmon7 and (mev.source_type == "sysmon" or tgt_norm in folded_sysmon7_targets):
             _add_core(mev.physical_id)
             continue
@@ -677,9 +683,8 @@ def classify_process_events(
             _add_ambient(mev.physical_id)
             continue
         near_create = (
-            node.create_ts is not None
-            and mev.timestamp is not None
-            and -1.0 <= (mev.timestamp - node.create_ts) <= 5.0
+            elapsed_after_create is not None
+            and -1.0 <= elapsed_after_create <= 180.0
         )
         if near_create:
             in_sysmon = 0 if (tgt_norm in folded_sysmon7_targets or mev.source_type == "sysmon") else 1
@@ -757,13 +762,14 @@ def classify_process_events(
                 _add_ambient(zpid)
             continue
         if not has_sig:
-            if busy_flows or nonsig_uid_count >= 8:
+            if busy_flows or nonsig_uid_count >= 16:
                 for zpid in zpids:
                     _add_ambient(zpid)
                 continue
             nonsig_uid_count += 1
         else:
-            if sig_uid_count >= 24:
+            sig_cap = 8 if is_container else 40
+            if sig_uid_count >= sig_cap:
                 continue
             sig_uid_count += 1
         for zpid in zpids:
@@ -774,252 +780,6 @@ def classify_process_events(
                 _add_core(zpid)
 
     return core, ambient
-
-
-def _atom_file_op_bucket(event_type: str) -> str:
-    if event_type in _FILE_DROP_ONLY_TYPES:
-        return "write"
-    if event_type == "eCAR:FILE:MODIFY":
-        return "modify"
-    if event_type in {"eCAR:FILE:DELETE", "Sysmon:23", "Sysmon:26"}:
-        return "delete"
-    if event_type == "eCAR:FILE:RENAME":
-        return "rename"
-    return "read"
-
-
-def _is_atom_anchor(
-    graph: ScenarioEntityGraph,
-    *,
-    atom_type: str,
-    member_pids: list[str],
-    max_rule_score: float,
-    owner_node: ProcessNode | None,
-) -> bool:
-    if max_rule_score >= 0.85:
-        return True
-    owner_is_strong = owner_node is not None and (
-        owner_node.has_novel_image or any(h.score >= 0.85 for h in owner_node.rule_hits)
-    )
-    owner_is_container = (
-        owner_node is not None and path_basename(owner_node.image) in CONTAINER_BASENAMES
-    )
-    if atom_type == "exec" and owner_node is not None and owner_node.has_novel_image:
-        return True
-    for pid in member_pids:
-        ev = graph.events.get(pid)
-        if ev is None:
-            continue
-        if atom_type == "module" and ev.target_path:
-            tgt = _fold_path(ev.target_path)
-            tgt_base = tgt.rsplit("/", 1)[-1] if tgt else ""
-            if (
-                (tgt and not tgt.startswith(_SYS_LIB_PREFIXES))
-                or tgt_base in _CRED_DUMP_SYS_DLLS
-                or tgt_base in _DOTNET_CLR_DLLS
-                or (owner_is_strong and not owner_is_container)
-            ):
-                return True
-        if atom_type == "registry" and is_security_sensitive_registry(ev.target_path):
-            return True
-        if atom_type == "network":
-            for cand_ip in (ev.dst_ip, ev.src_ip):
-                if not cand_ip:
-                    continue
-                if cand_ip in graph.ext_ip_c2_rule_ips:
-                    return True
-                if cand_ip in graph.ext_ip_bare_access and (
-                    pid in graph.rule_hits_by_id or owner_is_strong
-                ):
-                    return True
-    return False
-
-
-def build_cluster_action_atoms(
-    graph: ScenarioEntityGraph,
-    cluster: EntityCluster,
-) -> list[ActionAtom]:
-    core_ids = [pid for pid in cluster_core_ids(cluster) if pid in graph.events]
-    if not core_ids:
-        return []
-
-    pid_to_pkey: dict[str, str] = {}
-    exec_pids_by_pkey: dict[str, set[str]] = {}
-    for pk in cluster.process_keys:
-        node = graph.procs.get(pk)
-        if node is None:
-            continue
-        exec_set = set(node.create_ids) | set(node.term_ids)
-        for aid in node.aux_ids:
-            aev = graph.events.get(aid)
-            if aev is not None and (aev.source_type == "bash_history" or (aev.source_type == "syslog" and aev.action.lower() == "sudo")):
-                exec_set.add(aid)
-        exec_pids_by_pkey[pk] = exec_set
-        for xpid in (
-            *node.create_ids,
-            *node.term_ids,
-            *node.action_ids,
-            *node.aux_ids,
-            *(m.physical_id for m in node.module_events),
-            *(f.physical_id for f in node.flow_events),
-        ):
-            pid_to_pkey.setdefault(xpid, pk)
-
-    uid_to_net_key: dict[str, tuple[object, ...]] = {}
-    for pk in cluster.process_keys:
-        node = graph.procs.get(pk)
-        if node is None:
-            continue
-        for fev in node.flow_events:
-            if fev.physical_id not in core_ids:
-                continue
-            tb = int((fev.timestamp or 0.0) // 10.0)
-            net_key = ("net", (node.host or "").lower(), pk, fev.dst_ip or "-", fev.dst_port or "-", tb)
-            for zuid in graph._match_zeek_for_flow(fev):
-                uid_to_net_key.setdefault(zuid, net_key)
-        for zuid in node.zeek_uids:
-            uid_to_net_key.setdefault(zuid, ("net_z", (node.host or "").lower(), pk, zuid))
-
-    grouped: dict[tuple[object, ...], list[str]] = defaultdict(list)
-    atom_types: dict[tuple[object, ...], str] = {}
-    atom_owners: dict[tuple[object, ...], str] = {}
-
-    for pid in core_ids:
-        ev = graph.events[pid]
-        pk = pid_to_pkey.get(pid, "")
-        host_low = (ev.host or "-").lower()
-        et = ev.event_type
-
-        if pk and pid in exec_pids_by_pkey.get(pk, ()):
-            gkey: tuple[object, ...] = ("exec", pk)
-            atype = "exec"
-        elif et in {
-            "Sysmon:11",
-            "Sysmon:23",
-            "Sysmon:26",
-            "eCAR:FILE:CREATE",
-            "eCAR:FILE:WRITE",
-            "eCAR:FILE:MODIFY",
-            "eCAR:FILE:DELETE",
-            "eCAR:FILE:RENAME",
-            "eCAR:FILE:READ",
-            "eCAR:FILE:OPEN",
-        }:
-            tb = int((ev.timestamp or 0.0) // 5.0)
-            gkey = ("file", host_low, pk, _atom_file_op_bucket(et), _fold_path(ev.target_path), tb)
-            atype = "file"
-        elif et in {"Sysmon:7", "eCAR:MODULE:LOAD"}:
-            tb = int((ev.timestamp or 0.0) // 15.0)
-            gkey = ("module", host_low, pk, _fold_path(ev.target_path), tb)
-            atype = "module"
-        elif et in {"Sysmon:3", "eCAR:FLOW:CONNECT", "eCAR:FLOW:MESSAGE", "eCAR:FLOW:START"} or ev.source_type.startswith("zeek_"):
-            if ev.uid and ev.uid in uid_to_net_key:
-                gkey = uid_to_net_key[ev.uid]
-            elif ev.source_type.startswith("zeek_") and ev.uid:
-                gkey = ("net_z", host_low, pk, ev.uid)
-            else:
-                tb = int((ev.timestamp or 0.0) // 10.0)
-                gkey = ("net", host_low, pk, ev.dst_ip or "-", ev.dst_port or "-", tb)
-            atype = "network"
-        elif et in _AUTH_ATOM_TYPES or (ev.source_type == "syslog" and ev.action.lower() == "sshd"):
-            norm_lid = normalize_logon_id(ev.logon_id) if ev.logon_id else ""
-            if norm_lid and norm_lid not in {"0x0", "0x3e7", "0x3e4", "0x3e5"}:
-                gkey = ("auth_lid", host_low, norm_lid)
-            elif ev.session_id:
-                gkey = ("auth_sid", host_low, ev.session_id)
-            else:
-                tb = int((ev.timestamp or 0.0) // 15.0)
-                gkey = ("auth", host_low, ev.src_ip or "-", (ev.user or "").lower(), tb)
-            atype = "auth"
-        elif et in {"Sysmon:12", "Sysmon:13", "Sysmon:14"} or et.startswith("eCAR:REGISTRY:"):
-            tb = int((ev.timestamp or 0.0) // 5.0)
-            gkey = ("reg", host_low, pk, _fold_path(ev.target_path), tb)
-            atype = "registry"
-        else:
-            gkey = ("other", pid)
-            atype = "other"
-
-        grouped[gkey].append(pid)
-        atom_types[gkey] = atype
-        if pk and gkey not in atom_owners:
-            atom_owners[gkey] = pk
-
-    raw_atoms: list[tuple[float, str, ActionAtom]] = []
-    for gkey, members in grouped.items():
-        members_sorted = sorted(
-            members,
-            key=lambda p: (
-                graph.events[p].timestamp if graph.events[p].timestamp is not None else 0.0,
-                1 if graph.events[p].event_type in TERM_EVENT_TYPES else 0,
-                p,
-            ),
-        )
-        non_terms = [p for p in members_sorted if graph.events[p].event_type not in TERM_EVENT_TYPES]
-        cand_primary = non_terms or members_sorted
-        primary_pid = min(
-            cand_primary,
-            key=lambda p: (
-                -max((h.score for h in graph.rule_hits_by_id.get(p, ())), default=0.0),
-                -graph.novelty_scores.get(p, 0.0),
-                graph.events[p].timestamp if graph.events[p].timestamp is not None else 0.0,
-                p,
-            ),
-        )
-        all_hits = [h for p in members_sorted for h in graph.rule_hits_by_id.get(p, ())]
-        max_rule = max((h.score for h in all_hits), default=0.0)
-        rule_ids = sorted({h.rule_id for h in all_hits})
-        owner_pk = atom_owners.get(gkey, "")
-        owner_node = graph.procs.get(owner_pk) if owner_pk else None
-        if owner_node is not None:
-            for h in owner_node.rule_hits:
-                if h.physical_id in members_sorted and h.score > max_rule:
-                    max_rule = h.score
-        atype = atom_types[gkey]
-        is_anchor = _is_atom_anchor(
-            graph,
-            atom_type=atype,
-            member_pids=members_sorted,
-            max_rule_score=max_rule,
-            owner_node=owner_node,
-        )
-        tier = "T1_ANCHOR" if is_anchor else "T2_SKELETON"
-        pev = graph.events[primary_pid]
-        ts_val = pev.timestamp
-        mirrors = len(non_terms)
-        has_term = len(non_terms) < len(members_sorted)
-        mirror_note = f" [mirrors:{mirrors}]" if mirrors > 1 else ""
-        term_note = " [+term]" if has_term else ""
-        base_sum = pev.to_prompt_line(max_len=240)
-        atom_summary = f"{atype}{mirror_note}{term_note} {base_sum}"
-        raw_atoms.append(
-            (
-                ts_val if ts_val is not None else 0.0,
-                primary_pid,
-                ActionAtom(
-                    atom_id="",
-                    cluster_id=cluster.cluster_id,
-                    host=pev.host or (owner_node.host if owner_node else ""),
-                    proc_key=owner_pk,
-                    atom_type=atype,
-                    ts=ts_val,
-                    primary_pid=primary_pid,
-                    member_pids=members_sorted,
-                    non_term_pids=non_terms,
-                    tier=tier,
-                    max_rule_score=max_rule,
-                    rule_ids=rule_ids,
-                    is_locked=is_anchor,
-                    summary=atom_summary,
-                ),
-            )
-        )
-
-    raw_atoms.sort(key=lambda item: (item[0], item[1]))
-    atoms: list[ActionAtom] = []
-    for idx, (_, _, atom) in enumerate(raw_atoms, start=1):
-        atom.atom_id = f"A{idx}"
-        atoms.append(atom)
-    return atoms
 
 
 def cap_physical_ids(
@@ -1088,19 +848,6 @@ def cap_physical_ids(
 
     if len(selected) < max_physical_ids:
         for pid in extra_ids:
-            if not _take(pid):
-                break
-
-    if len(selected) < max_physical_ids:
-        t1_anchor_pids: list[tuple[float, str]] = []
-        for c in clusters:
-            for atom in c.action_atoms:
-                if atom.tier == "T1_ANCHOR":
-                    for pid in (atom.non_term_pids or atom.member_pids):
-                        if pid in seen_all and pid not in chosen_set:
-                            t1_anchor_pids.append((-atom.max_rule_score, pid))
-        t1_anchor_pids.sort(key=lambda item: (item[0], item[1]))
-        for _, pid in t1_anchor_pids:
             if not _take(pid):
                 break
 

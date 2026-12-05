@@ -46,15 +46,23 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
         use_strong = True
         slot_prefs = [
             ["deepseek-v4.1-flash"],
-            ["deepseek-v4.1-flash"],
-            ["hy4", "hy4-flash"],
-            ["glm-5.3-flash"],
             ["glm-5.3", "glm-5.3-flash"],
+            ["hy4", "hy4-flash"],
+            ["deepseek-v4.1-flash"],
+            (
+                ["hy4", "glm-5.3", "glm-5.3-flash"]
+                if (len(confirmed_ids) > 85 or rem_b < 0.35)
+                else ["glm-5.3", "hy4", "glm-5.3-flash"]
+            ),
         ]
     elif rem_s >= 40.0 and rem_b >= 0.06:
         primary_count = 3
         use_strong = state.tier <= 2 and rem_b >= 0.12
-        slot_prefs = [["deepseek-v4.1-flash"], ["hy4", "hy4-flash"], ["glm-5.3-flash"]]
+        slot_prefs = [
+            ["deepseek-v4.1-flash"],
+            ["glm-5.3", "hy4", "glm-5.3-flash"],
+            ["hy4", "glm-5.3-flash"],
+        ]
     elif rem_s >= 18.0 and rem_b >= 0.025:
         primary_count = 2
         use_strong = False
@@ -83,7 +91,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             attack_summary=attack_summary,
             pid_to_clusters=toolbox.pid_to_clusters,
             ledger_summary=objective_context,
-            max_events=140,
+            max_events=150,
         )
 
         primary_panel = router.pick_diverse_panel(

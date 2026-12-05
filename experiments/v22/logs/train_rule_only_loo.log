@@ -1,0 +1,20 @@
+02:38:48 [INFO] aptagent.app.runner: Running without LLM (enable_llm=False, configured=False)
+02:39:16 [INFO] aptagent.app.runner: Cross-scenario baseline ready: online=3 prior=0 templates=10140 entities=1303 elapsed=27.81s
+02:39:52 [INFO] aptagent.app.runner: [1/3] scenario=2024-05-30-apt28 budget=0.0000 CNY (w=1.15) time_slice=380s tier=4
+02:39:52 [INFO] aptagent.orchestration.build_env: [2024-05-30-apt28] scanned=209109 store=209109 clusters=649 graph_s=33.00
+02:40:09 [INFO] aptagent.app.runner: [2/3] scenario=apt29-adfs budget=0.0000 CNY (w=0.90) time_slice=380s tier=4
+02:40:09 [INFO] aptagent.orchestration.build_env: [apt29-adfs] scanned=312299 store=312299 clusters=742 graph_s=49.54
+02:40:25 [INFO] aptagent.app.runner: [3/3] scenario=uat4356 budget=0.0000 CNY (w=0.90) time_slice=380s tier=4
+02:40:25 [INFO] aptagent.orchestration.build_env: [uat4356] scanned=409495 store=409495 clusters=957 graph_s=63.82
+02:40:29 [INFO] aptagent.app.runner: Finished all scenarios. verified=True Budget snapshot: {'calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'spent_cny': 0.0, 'reserved_cny': 0.0, 'max_budget_cny': 0.0, 'effective_budget_cny': 0.0, 'elapsed_seconds': 100.73, 'remaining_seconds': 3199.27, 'per_model_calls': {}}
+
+=== AptAgent Local Benchmark (profile=leave_one_out, analyzer=aptagent_v22) ===
+Scenario                             |  Score |   F1_TA (h/s/g) |   F1_ID (TP/FP/FN) |   Step (h/t, P) |    Cost |   Time
+-------------------------------------------------------------------------------------------------------------------------
+2024-05-30-apt28                     | 100.00 |   1.000 (2/2/2) |     1.000 (27/0/0) | 1.000 (10/10, 1.00) | 0.0000 |  33.5s
+apt29-adfs                           | 100.00 |   1.000 (2/2/2) |     1.000 (27/0/0) | 1.000 (7/7, 1.00) | 0.0000 |  50.5s
+uat4356                              |  85.00 |   0.500 (2/2/6) |     1.000 (21/0/0) | 1.000 (6/6, 1.00) | 0.0000 |  65.1s
+-------------------------------------------------------------------------------------------------------------------------
+MEAN (3 scenarios)                   |  95.00 | calls=0 cost=0.0000 CNY wall=100.73s
+
+Summary written to: .local-output/v22-train-rule-loo/benchmark_summary.json

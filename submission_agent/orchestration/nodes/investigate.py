@@ -249,6 +249,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
     tool_turns = 0
     did_benign_nudge = False
     did_sparse_followup = False
+    did_companion_expand = False
     did_turn0_retry = False
     best_attack = initial_best_attack
     is_finalizing_turn = False
@@ -265,11 +266,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         rem_s = state.remaining_seconds()
         if rem_s <= 16.0 or state.remaining_budget() < 0.01:
             break
-        effort = (
-            "none"
-            if (tool_turns == 0 and (did_turn0_retry or "deepseek" in (primary_model or "").lower()))
-            else "low"
-        )
+        effort = "none" if (tool_turns == 0 and did_turn0_retry) else "low"
         max_toks = 6144 if is_finalizing_turn else 4096
         timeout_s = 80.0 if is_finalizing_turn else 65.0
 
@@ -343,7 +340,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                     "content": f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n{turn_note}",
                 }
             )
-            messages = compact_messages(messages, ledger=state.ledger, max_total_chars=28000)
+            messages = compact_messages(messages, ledger=state.ledger, max_total_chars=34000)
             if tool_turns >= max_tool_turns:
                 is_finalizing_turn = True
             continue
@@ -394,7 +391,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                             ),
                         }
                     )
-                    messages = compact_messages(messages, ledger=state.ledger, max_total_chars=28000)
+                    messages = compact_messages(messages, ledger=state.ledger, max_total_chars=34000)
                     is_finalizing_turn = True
                     continue
             state.proposal = InvestigationProposal(
@@ -488,7 +485,45 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                         ),
                     }
                 )
-                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=28000)
+                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=34000)
+                continue
+
+        if (
+            not did_companion_expand
+            and tool_turns < max_tool_turns
+            and state.remaining_seconds() >= 55.0
+            and state.remaining_budget() >= 0.14
+        ):
+            conf_set = {c.cluster_id for c in confirmed_clusters}
+            uninspected_comps = [
+                c
+                for c in find_companion_clusters(graph, confirmed_clusters)
+                if c.cluster_id not in conf_set and c.cluster_id not in basket.inspected_cluster_ids
+            ][:2]
+            if uninspected_comps:
+                did_companion_expand = True
+                comp_cids = [c.cluster_id for c in uninspected_comps]
+                basket.register_visible_clusters(comp_cids, is_initial=False)
+                auto_calls = [
+                    {"tool": "inspect_cluster", "args": {"cluster_id": cid, "offset": 0, "limit": 24}}
+                    for cid in comp_cids
+                ]
+                batch = toolbox.execute_batch(auto_calls, max_calls=len(auto_calls), max_total_chars=16000)
+                tool_turns += 1
+                messages.append({"role": "assistant", "content": _serialize_turn(data)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n"
+                            f"Same-host companion cluster(s) {comp_cids} co-occur with your confirmed chain. "
+                            "Inspect objectively: include any cluster that represents a co-occurring intrusion stage or novel attacker activity, "
+                            'or omit if routine background, then submit action="finalize".'
+                        ),
+                    }
+                )
+                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=34000)
+                is_finalizing_turn = True
                 continue
 
         state.proposal = best_attack

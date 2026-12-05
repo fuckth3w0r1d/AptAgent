@@ -73,18 +73,17 @@ _STOP_TOKENS = frozenset(
     }
 )
 _MAX_POSTING_LEN = 2400
-_PERSIST_TYPES = frozenset(
+_HIGH_VALUE_PERSIST_TYPES = frozenset(
     {
         "WinSec:4698",
         "WinSec:4697",
         "WinSys:7045",
-        "Sysmon:12",
-        "Sysmon:13",
-        "Sysmon:14",
+        "WinWMI:5861",
+        "Sysmon:4",
+        "Sysmon:16",
         "Sysmon:19",
         "Sysmon:20",
         "Sysmon:21",
-        "WinWMI:5861",
         "WinSec:4720",
         "WinSec:4728",
         "WinSec:4732",
@@ -92,6 +91,15 @@ _PERSIST_TYPES = frozenset(
         "WinSec:1102",
         "WinSec:4662",
         "WinSec:4719",
+        "WinSec:5136",
+        "WinSec:4946",
+        "WinSec:4947",
+        "WinSec:4948",
+        "WinSec:4950",
+        "WinDef:1116",
+        "WinDef:1117",
+        "WinDef:5001",
+        "WinDef:5007",
         "WinBits:59",
         "syslog:sudo",
         "syslog:su",
@@ -99,6 +107,16 @@ _PERSIST_TYPES = frozenset(
         "syslog:usermod",
     }
 )
+_ROUTINE_PERSIST_TYPES = frozenset(
+    {
+        "Sysmon:12",
+        "Sysmon:13",
+        "Sysmon:14",
+        "eCAR:REGISTRY:ADD",
+        "eCAR:REGISTRY:MODIFY",
+    }
+)
+_PERSIST_TYPES = _HIGH_VALUE_PERSIST_TYPES | _ROUTINE_PERSIST_TYPES
 _INBOUND_EXT_SOURCES = frozenset({"web_access", "zeek_http", "zeek_smtp", "zeek_conn", "syslog"})
 _INBOUND_EXT_TYPES = frozenset({"WinSec:4624", "WinSec:4625"})
 _EXEC_TYPES = frozenset(
@@ -293,6 +311,8 @@ class ScenarioTelemetryStore:
         self.ext_entity_counts: Counter[str] = Counter()
         self.ext_entity_sample_slot: dict[str, int] = {}
         self.persist_slots: list[int] = []
+        self._high_persist_slots: list[int] = []
+        self._routine_persist_slots: list[int] = []
         self._persist_type_host_counts: Counter[tuple[str, int]] = Counter()
         self._xml_event_offsets: dict[Path, list[tuple[int, int]]] = {}
         self._finalized = False
@@ -367,11 +387,18 @@ class ScenarioTelemetryStore:
                     self.cmd_counts[cmd_k] += 1
                     self.cmd_sample_slot.setdefault(cmd_k, slot)
 
-        if ev.event_type in _PERSIST_TYPES and len(self.persist_slots) < 400:
+        if ev.event_type in _HIGH_VALUE_PERSIST_TYPES and len(self._high_persist_slots) < 300:
             pth_key = (ev.event_type, hid)
-            if self._persist_type_host_counts[pth_key] < 60:
+            if self._persist_type_host_counts[pth_key] < 40:
                 self._persist_type_host_counts[pth_key] += 1
-                self.persist_slots.append(slot)
+                self._high_persist_slots.append(slot)
+                self.persist_slots = self._high_persist_slots + self._routine_persist_slots
+        elif ev.event_type in _ROUTINE_PERSIST_TYPES and len(self._routine_persist_slots) < 250:
+            pth_key = (ev.event_type, hid)
+            if self._persist_type_host_counts[pth_key] < 30:
+                self._persist_type_host_counts[pth_key] += 1
+                self._routine_persist_slots.append(slot)
+                self.persist_slots = self._high_persist_slots + self._routine_persist_slots
 
         if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
             ent = ev.domain.lower() if ev.domain else ev.dst_ip
@@ -583,7 +610,10 @@ class ScenarioTelemetryStore:
         ]
         picked_persist: list[int] = []
         seen_p_keys: set[tuple[int, int]] = set()
-        for s in self.persist_slots:
+        ordered_persist = self._high_persist_slots + self._routine_persist_slots
+        if not ordered_persist and self.persist_slots:
+            ordered_persist = list(self.persist_slots)
+        for s in ordered_persist:
             pk = (self.etype_ids[s], self.host_ids[s])
             if pk not in seen_p_keys:
                 seen_p_keys.add(pk)
@@ -592,7 +622,7 @@ class ScenarioTelemetryStore:
                     break
         if len(picked_persist) < per_cat:
             picked_set = set(picked_persist)
-            for s in self.persist_slots:
+            for s in ordered_persist:
                 if s not in picked_set:
                     picked_persist.append(s)
                     picked_set.add(s)
@@ -642,49 +672,94 @@ class ScenarioTelemetryStore:
                 checkpoints = self._xml_event_offsets.get(path)
                 if checkpoints is None:
                     checkpoints = []
-                    with path.open("rb") as fb:
-                        data_bytes = fb.read()
                     ev_idx = 0
-                    pos = 0
-                    while True:
-                        idx_b = data_bytes.find(b"<Event", pos)
-                        if idx_b == -1:
-                            break
-                        next_ch = data_bytes[idx_b + 6 : idx_b + 7]
-                        if next_ch and (next_ch.isalnum() or next_ch == b"_"):
-                            pos = idx_b + 6
-                            continue
-                        ev_idx += 1
-                        if ev_idx == 1 or (ev_idx - 1) % 256 == 0:
-                            checkpoints.append((ev_idx, idx_b))
-                        end_b = data_bytes.find(b"</Event>", idx_b + 6)
-                        if end_b == -1:
-                            break
-                        pos = end_b + 8
+                    buf_b = b""
+                    base_off = 0
+                    in_event = False
+                    search_pos = 0
+                    with path.open("rb") as fb:
+                        while True:
+                            chunk_b = fb.read(262144)
+                            eof_b = not chunk_b
+                            if chunk_b:
+                                buf_b += chunk_b
+                            while True:
+                                if not in_event:
+                                    idx_b = buf_b.find(b"<Event", search_pos)
+                                    if idx_b == -1:
+                                        if not eof_b:
+                                            keep_b = max(search_pos, len(buf_b) - 6)
+                                            base_off += keep_b
+                                            buf_b = buf_b[keep_b:]
+                                            search_pos = 0
+                                        break
+                                    next_ch = buf_b[idx_b + 6 : idx_b + 7]
+                                    if next_ch and (next_ch.isalnum() or next_ch == b"_"):
+                                        search_pos = idx_b + 6
+                                        continue
+                                    ev_idx += 1
+                                    if ev_idx == 1 or (ev_idx - 1) % 256 == 0:
+                                        checkpoints.append((ev_idx, base_off + idx_b))
+                                    in_event = True
+                                    search_pos = idx_b + 6
+                                end_b = buf_b.find(b"</Event>", search_pos)
+                                if end_b == -1:
+                                    if search_pos > 0:
+                                        keep_b = max(0, len(buf_b) - 8)
+                                        if keep_b > 0:
+                                            base_off += keep_b
+                                            buf_b = buf_b[keep_b:]
+                                            search_pos = 0
+                                    break
+                                in_event = False
+                                search_pos = end_b + 8
+                            if eof_b:
+                                break
                     self._xml_event_offsets[path] = checkpoints
                 if checkpoints:
                     cp_idx = bisect.bisect_right(checkpoints, (ln, float("inf"))) - 1
                     start_idx, byte_off = checkpoints[max(0, cp_idx)]
+                    cur_idx = start_idx - 1
+                    buf_s = b""
+                    cur_pos = 0
+                    cur_start = -1
                     with path.open("rb") as fb:
                         fb.seek(byte_off)
-                        raw_tail = fb.read().decode("utf-8-sig", errors="replace")
-                    cur_pos = 0
-                    cur_idx = start_idx - 1
-                    while True:
-                        s_pos = raw_tail.find("<Event", cur_pos)
-                        if s_pos == -1:
-                            break
-                        nxt = raw_tail[s_pos + 6 : s_pos + 7]
-                        if nxt and (nxt.isalnum() or nxt == "_"):
-                            cur_pos = s_pos + 6
-                            continue
-                        e_pos = raw_tail.find("</Event>", s_pos + 6)
-                        if e_pos == -1:
-                            break
-                        cur_idx += 1
-                        if cur_idx == ln:
-                            return raw_tail[s_pos : e_pos + 8][:max_chars]
-                        cur_pos = e_pos + 8
+                        while True:
+                            chunk_b = fb.read(65536)
+                            eof_b = not chunk_b
+                            if chunk_b:
+                                buf_s += chunk_b
+                            while True:
+                                if cur_start < 0:
+                                    s_pos = buf_s.find(b"<Event", cur_pos)
+                                    if s_pos == -1:
+                                        if not eof_b:
+                                            keep_s = max(cur_pos, len(buf_s) - 6)
+                                            buf_s = buf_s[keep_s:]
+                                            cur_pos = 0
+                                        break
+                                    nxt = buf_s[s_pos + 6 : s_pos + 7]
+                                    if nxt and (nxt.isalnum() or nxt == b"_"):
+                                        cur_pos = s_pos + 6
+                                        continue
+                                    cur_start = s_pos
+                                    cur_pos = s_pos + 6
+                                e_pos = buf_s.find(b"</Event>", cur_pos)
+                                if e_pos == -1:
+                                    if cur_start > 0:
+                                        buf_s = buf_s[cur_start:]
+                                        cur_start = 0
+                                    cur_pos = max(6, len(buf_s) - 7)
+                                    break
+                                cur_idx += 1
+                                if cur_idx == ln:
+                                    raw_block = buf_s[cur_start : e_pos + 8].decode("utf-8-sig", errors="replace")
+                                    return raw_block[:max_chars]
+                                cur_start = -1
+                                cur_pos = e_pos + 8
+                            if eof_b:
+                                break
                 for idx, block in enumerate(_iter_xml_event_blocks(path), start=1):
                     if idx == ln:
                         return block[:max_chars]

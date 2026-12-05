@@ -105,10 +105,6 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         c.cadence_tag == "PERIODIC_BG" or c.repeat_count >= 4 for c in prop.confirmed_clusters
     )
     unlinked_multi_host = _has_unlinked_multi_host(state)
-    zero_tool_unanchored = (
-        prop.tool_turns == 0
-        and max((c.max_rule_score for c in prop.confirmed_clusters), default=0.0) < 0.90
-    )
 
     triggers: list[str] = []
     if zero_strong_anchor:
@@ -119,8 +115,6 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         triggers.append("periodic_or_repeat")
     if unlinked_multi_host:
         triggers.append("unlinked_multi_host")
-    if zero_tool_unanchored:
-        triggers.append("zero_tool_unanchored")
     if not triggers:
         return state
 
@@ -198,7 +192,6 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     verdict = str(res.data.get("verdict") or "uphold").strip().lower()
     risk = str(res.data.get("risk_level") or "low").strip().lower()
     susp_c = [str(c).upper() for c in (res.data.get("suspect_benign_clusters") or []) if c]
-    susp_a = [str(a).upper() for a in (res.data.get("suspect_bystander_atoms") or []) if a]
     raw_objs = res.data.get("objections")
     objs = [str(o).strip() for o in (raw_objs if isinstance(raw_objs, list) else []) if str(o).strip()][:5]
     try:
@@ -212,7 +205,6 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         risk_level=risk,
         objections=objs,
         suspect_benign_clusters=susp_c,
-        suspect_bystander_atoms=susp_a,
         confidence=conf,
         model=res.model or mdl,
     )
@@ -222,17 +214,16 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
                 target=",".join(susp_c[:4]) or "proposal",
                 verdict=verdict,
                 reason="; ".join(objs[:2])[:220],
-                exclude_aliases=susp_a[:8],
+                exclude_aliases=[],
             )
         )
     logger.info(
-        "[%s] Challenge triggers=%s model=%s verdict=%s risk=%s susp_c=%s susp_a=%s",
+        "[%s] Challenge triggers=%s model=%s verdict=%s risk=%s susp_c=%s",
         graph.scenario_name,
         triggers,
         state.challenge.model,
         verdict,
         risk,
         susp_c,
-        susp_a,
     )
     return state

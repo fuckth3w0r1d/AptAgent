@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from submission_agent.config import DEFAULT_ANALYZER, PipelineConfig, RuntimeEnv
-from submission_agent.context.assembler import build_adjudicator_process_tree_bundle
+from submission_agent.context.assembler import build_adjudicator_bundle
 from submission_agent.context.skills import select_skills_for_scenario
 from submission_agent.detectors.ta_semantics import build_semantic_ta_pool
 from submission_agent.detectors.universal_rules import evaluate_universal_rules
@@ -40,9 +40,9 @@ def _b64_utf16le(script: str) -> str:
 
 class TestV13Features(unittest.TestCase):
     def test_v13_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v21")
+        self.assertEqual(cfg.analyzer, "aptagent_v22")
 
     def test_v13_core_witness_recall_and_container_isolation(self) -> None:
         graph = ScenarioEntityGraph("v13-witness")
@@ -459,7 +459,7 @@ class TestV13Features(unittest.TestCase):
 
         basket = EvidenceBasket(graph)
         basket.register_visible_clusters(["C001", "C002"], is_initial=True)
-        msgs_pt, proc_map, locked_p, _ = build_adjudicator_process_tree_bundle(
+        msgs_pt, _ = build_adjudicator_bundle(
             graph=graph,
             basket=basket,
             confirmed_clusters=[c1, c2],
@@ -469,10 +469,8 @@ class TestV13Features(unittest.TestCase):
             pid_to_clusters={},
         )
         bundle_txt = msgs_pt[1]["content"]
-        self.assertIn("[LOCKED_ANCHOR]", bundle_txt)
+        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", bundle_txt)
         self.assertIn("sensor-net", bundle_txt)
-        self.assertIn("P1", locked_p)
-        self.assertIn("p_main", proc_map["P1"])
 
         val = validate_role_output(
             "adjudicator",
@@ -480,12 +478,12 @@ class TestV13Features(unittest.TestCase):
                 "action": "verdict",
                 "verdict": "attack",
                 "confirmed_clusters": ["C001"],
-                "exclude_processes": ["p02"],
+                "exclude_event_aliases": ["e1", "E2"],
             },
             valid_clusters={"C001", "C002"},
         )
         self.assertTrue(val.ok)
-        self.assertEqual(val.normalized["exclude_processes"], ["P2"])
+        self.assertEqual(val.normalized["exclude_event_aliases"], ["E1", "E2"])
 
         class _StubRouter(ModelRouter):
             def __init__(self, cfg: PipelineConfig) -> None:

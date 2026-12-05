@@ -19,11 +19,16 @@ from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGrap
 from submission_agent.env.models import (
     CONTAINER_BASENAMES,
     REMOTE_EXEC_PARENTS,
-    ActionAtom,
     cluster_core_ids,
 )
 from submission_agent.env.templates import ip_class, normalize_text
-from submission_agent.env.witness_extractor import build_cluster_action_atoms
+from submission_agent.schema import (
+    SKELETON_EVENT_TYPES,
+    TERM_EVENT_TYPES,
+    NormalizedEvent,
+    norm_path,
+    path_basename,
+)
 
 if TYPE_CHECKING:
     from submission_agent.tools.basket import EvidenceBasket
@@ -32,15 +37,6 @@ if TYPE_CHECKING:
 
 class _LedgerSummaryView(Protocol):
     def render_compact_summary(self) -> str: ...
-
-from submission_agent.schema import (
-    SKELETON_EVENT_TYPES,
-    TERM_EVENT_TYPES,
-    CandidateHit,
-    NormalizedEvent,
-    norm_path,
-    path_basename,
-)
 
 
 def _fmt_step_time(ts: float | None) -> str:
@@ -502,36 +498,30 @@ def build_challenge_messages(
             graph.get_event_or_hydrate(pid)
     overview = graph.render_scenario_overview()
     lines: list[str] = []
-    atom_counter = 0
     seen_pids: set[str] = set()
     for c in confirmed_clusters:
-        atoms = c.action_atoms or build_cluster_action_atoms(graph, c)
+        core_pids = [pid for pid in cluster_core_ids(c) if pid not in excluded_pids and pid in graph.events]
+        ranked_pids = _rank_cluster_bundle_events(graph, c, core_pids)
         rule_tags = sorted({h.rule_id for h in c.rule_hits})
         cad = f", {c.cadence_tag}" if c.cadence_tag else ""
         nb = ", NEW_BIN" if c.has_novel_image else ""
         lines.append(
-            f"=== CLUSTER {c.cluster_id} (hosts={','.join(c.hosts)}, max_rule={c.max_rule_score:.2f}, atoms={len(atoms)}{nb}{cad}) ==="
+            f"=== CLUSTER {c.cluster_id} (hosts={','.join(c.hosts)}, max_rule={c.max_rule_score:.2f}, events={len(ranked_pids)}{nb}{cad}) ==="
         )
         if rule_tags:
             lines.append(f"  Rules: {', '.join(rule_tags[:8])}")
-        for atom in atoms[:16]:
-            active_members = [p for p in atom.member_pids if p not in excluded_pids]
-            if not active_members:
-                continue
-            atom_counter += 1
-            seen_pids.update(active_members)
-            rep_pid = atom.primary_pid if atom.primary_pid in active_members else active_members[0]
-            ev_line = basket.format_event_line(rep_pid, max_len=280, is_discovery=False, pid_to_clusters=pid_to_clusters)
-            tier_tag = "LOCKED_ANCHOR" if atom.is_locked else "PRUNABLE_ATOM"
-            m_tag = f" [mirrors:{len(atom.non_term_pids or active_members)}]" if len(active_members) > 1 else ""
-            lines.append(f"  A{atom_counter} [{tier_tag} | {atom.atom_type}]{m_tag} {ev_line}")
-        if len(atoms) > 16:
-            lines.append(f"  ... (+{len(atoms) - 16} additional atoms in {c.cluster_id})")
+        for pid in ranked_pids[:16]:
+            seen_pids.add(pid)
+            ev_line = basket.format_event_line(pid, max_len=300, is_discovery=False, pid_to_clusters=pid_to_clusters)
+            if ev_line:
+                lines.append("  " + ev_line)
+        if len(ranked_pids) > 16:
+            lines.append(f"  ... (+{len(ranked_pids) - 16} additional events in {c.cluster_id})")
     unrendered = [p for p in extra_pids if p not in excluded_pids and p not in seen_pids and p in graph.events]
     if unrendered:
         lines.append(f"=== ADDITIONAL EVENTS ({len(unrendered)}) ===")
         for pid in unrendered[:20]:
-            ev_line = basket.format_event_line(pid, max_len=280, is_discovery=False, pid_to_clusters=pid_to_clusters)
+            ev_line = basket.format_event_line(pid, max_len=300, is_discovery=False, pid_to_clusters=pid_to_clusters)
             if ev_line:
                 lines.append("  " + ev_line)
     base_blk = f"\n<BASELINE_STATS>\n{baseline_stats[:1600]}\n</BASELINE_STATS>\n" if baseline_stats else ""
@@ -550,7 +540,7 @@ def build_challenge_messages(
     ]
 
 
-def _build_adjudicator_bundle_impl(
+def build_adjudicator_bundle(
     *,
     graph: ScenarioEntityGraph,
     basket: EvidenceBasket,
@@ -567,7 +557,7 @@ def _build_adjudicator_bundle_impl(
     challenge_summary: str = "",
     triage_dissent: bool = False,
     max_events: int = 180,
-) -> tuple[list[dict[str, str]], dict[str, list[str]], set[str], dict[str, list[str]], set[str], bool]:
+) -> tuple[list[dict[str, str]], bool]:
     for pid in extra_pids:
         if pid not in excluded_pids and pid not in graph.events and graph.store.has_pid(pid):
             graph.get_event_or_hydrate(pid)
@@ -626,33 +616,12 @@ def _build_adjudicator_bundle_impl(
         return node is not None and path_basename(node.image) in CONTAINER_BASENAMES
 
     lines: list[str] = []
-    proc_id_to_pids: dict[str, list[str]] = {}
-    locked_proc_ids: set[str] = set()
-    atom_id_to_pids: dict[str, list[str]] = {}
-    locked_atom_ids: set[str] = set()
     proc_counter = 0
-    atom_counter = 0
     rendered_pids: set[str] = set()
     carryover = 0
 
     for c_idx, (c, core_pids) in enumerate(active_clusters):
         core_set = set(core_pids)
-        atoms = c.action_atoms or build_cluster_action_atoms(graph, c)
-        pid_to_atom_tag: dict[str, str] = {}
-        pid_to_atom_meta: dict[str, tuple[str, bool, int]] = {}
-        for atom in atoms:
-            active_members = [p for p in atom.member_pids if p not in excluded_pids]
-            if not active_members:
-                continue
-            atom_counter += 1
-            a_tag = f"A{atom_counter}"
-            atom_id_to_pids[a_tag] = list(active_members)
-            if atom.is_locked:
-                locked_atom_ids.add(a_tag)
-            mirrors_cnt = len(atom.non_term_pids or active_members)
-            for mp in active_members:
-                pid_to_atom_tag[mp] = a_tag
-                pid_to_atom_meta[mp] = (a_tag, atom.is_locked, mirrors_cnt)
         cluster_budget = cluster_quotas[c_idx] + carryover
         used_in_cluster = 0
         if c.cluster_id in det_set:
@@ -701,7 +670,6 @@ def _build_adjudicator_bundle_impl(
             claimed_by_proc.update(proc_all)
             proc_counter += 1
             p_tag = f"P{proc_counter}"
-            proc_id_to_pids[p_tag] = list(proc_all)
             pkey_to_ptag[pk] = p_tag
             cluster_proc_entries.append((pk, p_tag, proc_all))
 
@@ -924,24 +892,6 @@ def _build_adjudicator_bundle_impl(
                         proc_quotas[pk_i] += add_i
                         rem_pb -= add_i
 
-        _net_file_signal_types = frozenset(
-            {
-                "Sysmon:3",
-                "Sysmon:11",
-                "Sysmon:15",
-                "Sysmon:23",
-                "Sysmon:26",
-                "eCAR:FLOW:CONNECT",
-                "eCAR:FLOW:MESSAGE",
-                "eCAR:FLOW:START",
-                "eCAR:FILE:CREATE",
-                "eCAR:FILE:WRITE",
-                "eCAR:FILE:MODIFY",
-                "eCAR:FILE:DELETE",
-                "eCAR:FILE:RENAME",
-            }
-        )
-
         for pk, p_tag, proc_all in cluster_proc_entries:
             node = graph.procs[pk]
             seen_p = set(proc_all)
@@ -976,36 +926,12 @@ def _build_adjudicator_bundle_impl(
                         sample_pids.append(tid_ev)
                         break
 
-            sampled_set = set(sample_pids)
-            has_unrendered_signal = len(sample_pids) == 0 or any(
-                xpid not in sampled_set
-                and (
-                    bool(graph.rule_hits_by_id.get(xpid))
-                    or (
-                        (xev := graph.events.get(xpid)) is not None
-                        and (
-                            xev.event_type in _net_file_signal_types
-                            or xev.source_type.startswith("zeek_")
-                            or ip_class(xev.dst_ip) == "ext"
-                            or ip_class(xev.src_ip) == "ext"
-                            or bool(xev.domain)
-                        )
-                    )
-                )
-                for xpid in proc_all
-            )
-
             if pk in anchor_pkeys:
-                lock_label = "[LOCKED_ANCHOR]"
-                locked_proc_ids.add(p_tag)
+                proc_label = "[RULE_OR_NOVEL_ANCHOR]"
             elif pk in context_locked_pkeys:
-                lock_label = "[ATTACK_CONTEXT_LOCKED]"
-                locked_proc_ids.add(p_tag)
-            elif not anchor_pkeys or has_unrendered_signal:
-                lock_label = "[CLUSTER_PROCESS]"
-                locked_proc_ids.add(p_tag)
+                proc_label = "[ATTACK_CONTEXT]"
             else:
-                lock_label = "[PRUNABLE_BYSTANDER_CANDIDATE]"
+                proc_label = "[CLUSTER_PROCESS]"
 
             p_rules = sorted({h.rule_id for h in node.rule_hits})
             p_parent = path_basename(node.parent_image) or "-"
@@ -1017,7 +943,7 @@ def _build_adjudicator_bundle_impl(
             parent_ref = f" | parent={parent_ptag}" if parent_ptag else ""
             causal_ref = f" | causal={causal_tags[pk]}" if pk in causal_tags else ""
             lines.append(
-                f"  {p_tag} {lock_label} [{node.host} | {node.user or '-'} | pid={node.pid or '-'}{parent_ref}{causal_ref}] "
+                f"  {p_tag} {proc_label} [{node.host} | {node.user or '-'} | pid={node.pid or '-'}{parent_ref}{causal_ref}] "
                 f"{p_parent}->{p_img} (events={len(proc_all)}{nb_part}{rule_part}) cmd={p_cmd}"
             )
 
@@ -1027,21 +953,11 @@ def _build_adjudicator_bundle_impl(
                     break
                 ev_line = basket.format_event_line(spid, max_len=320, is_discovery=False, pid_to_clusters=pid_to_clusters)
                 if ev_line:
-                    ameta = pid_to_atom_meta.get(spid)
-                    if ameta is not None:
-                        a_tag, a_locked, m_cnt = ameta
-                        alabel = "LOCKED_ANCHOR" if a_locked else "PRUNABLE_ATOM"
-                        m_str = f" [mirrors:{m_cnt}]" if m_cnt > 1 else ""
-                        prefix = f"{a_tag}[{alabel}]{m_str} "
-                    else:
-                        prefix = ""
-                    lines.append("    " + prefix + ev_line)
+                    lines.append("    " + ev_line)
                     rendered_pids.add(spid)
                     rendered_here_pids.add(spid)
                     proc_budget_left -= 1
                     used_in_cluster += 1
-            if not rendered_here_pids:
-                locked_proc_ids.add(p_tag)
             omitted_p = len(proc_all) - len(rendered_here_pids)
             if omitted_p > 0:
                 et_counts: dict[str, int] = defaultdict(int)
@@ -1061,15 +977,7 @@ def _build_adjudicator_bundle_impl(
             for spid in chosen_st:
                 ev_line = basket.format_event_line(spid, max_len=340, is_discovery=False, pid_to_clusters=pid_to_clusters)
                 if ev_line:
-                    ameta = pid_to_atom_meta.get(spid)
-                    if ameta is not None:
-                        a_tag, a_locked, m_cnt = ameta
-                        alabel = "LOCKED_ANCHOR" if a_locked else "PRUNABLE_ATOM"
-                        m_str = f" [mirrors:{m_cnt}]" if m_cnt > 1 else ""
-                        prefix = f"{a_tag}[{alabel}]{m_str} "
-                    else:
-                        prefix = ""
-                    lines.append("    " + prefix + ev_line)
+                    lines.append("    " + ev_line)
                     rendered_pids.add(spid)
                     used_in_cluster += 1
 
@@ -1131,90 +1039,15 @@ def _build_adjudicator_bundle_impl(
         f"{header_block}"
         f"{baseline_block}\n"
         "<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>\n\n"
-        'Audit this candidate incident for false positives, unrelated bystander clusters, bystander processes (P#), or non-locked routine atoms (A#). Return action="verdict" directly.'
+        'Audit this candidate incident for false positives, unrelated bystander clusters, or genuine standalone noise (E# via exclude_event_aliases). Return action="verdict" directly.'
     )
     return (
         [
             {"role": "system", "content": SYSTEM_ADJUDICATOR_PROMPT},
             {"role": "user", "content": user_text},
         ],
-        proc_id_to_pids,
-        locked_proc_ids,
-        atom_id_to_pids,
-        locked_atom_ids,
         has_weak_anchor_only,
     )
-
-
-def build_adjudicator_atom_bundle(
-    *,
-    graph: ScenarioEntityGraph,
-    basket: EvidenceBasket,
-    confirmed_clusters: list[EntityCluster],
-    extra_pids: list[str],
-    excluded_pids: set[str],
-    attack_summary: str,
-    pid_to_clusters: dict[str, list[str]],
-    det_anchor_cids: set[str] | None = None,
-    companion_cids: set[str] | None = None,
-    proposal_cids: set[str] | None = None,
-    ledger_summary: str = "",
-    baseline_stats: str = "",
-    challenge_summary: str = "",
-    triage_dissent: bool = False,
-    max_events: int = 180,
-) -> tuple[list[dict[str, str]], dict[str, list[str]], set[str], dict[str, list[str]], set[str], bool]:
-    return _build_adjudicator_bundle_impl(
-        graph=graph,
-        basket=basket,
-        confirmed_clusters=confirmed_clusters,
-        extra_pids=extra_pids,
-        excluded_pids=excluded_pids,
-        attack_summary=attack_summary,
-        pid_to_clusters=pid_to_clusters,
-        det_anchor_cids=det_anchor_cids,
-        companion_cids=companion_cids,
-        proposal_cids=proposal_cids,
-        ledger_summary=ledger_summary,
-        baseline_stats=baseline_stats,
-        challenge_summary=challenge_summary,
-        triage_dissent=triage_dissent,
-        max_events=max_events,
-    )
-
-
-def build_adjudicator_process_tree_bundle(
-    *,
-    graph: ScenarioEntityGraph,
-    basket: EvidenceBasket,
-    confirmed_clusters: list[EntityCluster],
-    extra_pids: list[str],
-    excluded_pids: set[str],
-    attack_summary: str,
-    pid_to_clusters: dict[str, list[str]],
-    det_anchor_cids: set[str] | None = None,
-    companion_cids: set[str] | None = None,
-    proposal_cids: set[str] | None = None,
-    ledger_summary: str = "",
-    baseline_stats: str = "",
-    max_events: int = 180,
-) -> tuple[list[dict[str, str]], dict[str, list[str]], set[str], bool]:
-    msgs, proc_id_to_pids, locked_proc_ids, _, _, has_weak = _build_adjudicator_bundle_impl(
-        graph=graph,
-        basket=basket,
-        confirmed_clusters=confirmed_clusters,
-        extra_pids=extra_pids,
-        excluded_pids=excluded_pids,
-        attack_summary=attack_summary,
-        pid_to_clusters=pid_to_clusters,
-        det_anchor_cids=det_anchor_cids,
-        companion_cids=companion_cids,
-        proposal_cids=proposal_cids,
-        ledger_summary=ledger_summary,
-        baseline_stats=baseline_stats,
-        max_events=max_events,
-    )
-    return msgs, proc_id_to_pids, locked_proc_ids, has_weak
 
 
 def _ta_action_fingerprint(ev: NormalizedEvent) -> tuple[str, str, str]:
@@ -1244,7 +1077,7 @@ def build_ta_specialist_messages(
     attack_summary: str,
     pid_to_clusters: dict[str, list[str]],
     ledger_summary: str = "",
-    max_events: int = 140,
+    max_events: int = 150,
 ) -> list[dict[str, str]]:
     for pid in confirmed_ids:
         if pid not in graph.events and graph.store.has_pid(pid):
@@ -1255,57 +1088,14 @@ def build_ta_specialist_messages(
         key=lambda pid: (graph.events[pid].timestamp or 0.0, pid),
     )
 
-    atom_by_pid: dict[str, tuple[ActionAtom, int]] = {}
-    seen_cids_ta = {cid for cids in pid_to_clusters.values() for cid in cids}
-    confirmed_set_ta = set(confirmed_ids)
-    for cid in sorted(seen_cids_ta):
-        c_obj = graph.get_cluster(cid)
-        if c_obj is None:
-            continue
-        atoms = c_obj.action_atoms or build_cluster_action_atoms(graph, c_obj)
-        for atom in atoms:
-            active_m = [p for p in atom.member_pids if p in confirmed_set_ta]
-            if not active_m:
-                continue
-            for mp in active_m:
-                atom_by_pid.setdefault(mp, (atom, len(atom.non_term_pids or active_m)))
-
-    folded_ordered: list[str] = []
-    seen_atoms_ta: set[tuple[str, str]] = set()
-    atom_mirror_counts: dict[str, int] = {}
-    atom_merged_rules: dict[str, list[CandidateHit]] = {}
-    for pid in full_ordered:
-        if pid in atom_by_pid:
-            atom, m_cnt = atom_by_pid[pid]
-            akey = (atom.cluster_id, atom.atom_id)
-            if akey in seen_atoms_ta:
-                continue
-            seen_atoms_ta.add(akey)
-            rep_pid = (
-                atom.primary_pid
-                if atom.primary_pid in confirmed_set_ta
-                else next((p for p in atom.non_term_pids if p in confirmed_set_ta), pid)
-            )
-            folded_ordered.append(rep_pid)
-            atom_mirror_counts[rep_pid] = m_cnt
-            merged_h: dict[str, CandidateHit] = {}
-            for mp in atom.member_pids:
-                if mp in confirmed_set_ta:
-                    for h in graph.rule_hits_by_id.get(mp, ()):
-                        merged_h.setdefault(h.rule_id, h)
-            if merged_h:
-                atom_merged_rules[rep_pid] = list(merged_h.values())
-        else:
-            folded_ordered.append(pid)
-
     full_semantic_pool = build_semantic_ta_pool(
-        folded_ordered,
+        full_ordered,
         events_by_id=graph.events,
         rule_hits_by_id=graph.rule_hits_by_id,
     )
 
-    ordered = folded_ordered
-    if len(folded_ordered) > max_events:
+    ordered = full_ordered
+    if len(full_ordered) > max_events:
         keep_set: set[str] = set()
         noisy_proc_counts: dict[str, int] = defaultdict(int)
         noisy_ta_types = frozenset(
@@ -1345,8 +1135,8 @@ def build_ta_specialist_messages(
         ta_candidates: dict[str, list[str]] = defaultdict(list)
         for ta, tpids in full_semantic_pool.items():
             ta_candidates[ta].extend(tpids)
-        for pid in folded_ordered:
-            for hit in atom_merged_rules.get(pid) or graph.rule_hits_by_id.get(pid, ()):
+        for pid in full_ordered:
+            for hit in graph.rule_hits_by_id.get(pid, ()):
                 for ta in hit.tactics:
                     ta_candidates[ta].append(pid)
 
@@ -1355,7 +1145,7 @@ def build_ta_specialist_messages(
                 set(ta_candidates[ta]),
                 key=lambda p: (
                     0 if graph.events[p].event_type not in TERM_EVENT_TYPES else 1,
-                    -max((h.score for h in (atom_merged_rules.get(p) or graph.rule_hits_by_id.get(p, ()))), default=0.0),
+                    -max((h.score for h in graph.rule_hits_by_id.get(p, ())), default=0.0),
                     0 if p in graph.novel_image_ids else 1,
                     graph.events[p].timestamp or 0.0,
                     p,
@@ -1367,7 +1157,7 @@ def build_ta_specialist_messages(
                 if picked_ta >= 3:
                     break
                 ev = graph.events[pid]
-                eff_hits = atom_merged_rules.get(pid) or graph.rule_hits_by_id.get(pid, ())
+                eff_hits = graph.rule_hits_by_id.get(pid, ())
                 r0 = eff_hits[0].rule_id if eff_hits else ev.event_type
                 orth_k = (ev.host.lower(), path_basename(ev.image_path), r0)
                 if orth_k in seen_orth:
@@ -1393,11 +1183,11 @@ def build_ta_specialist_messages(
         ranked_for_cov = sorted(
             (
                 pid
-                for pid in folded_ordered
+                for pid in full_ordered
                 if pid not in keep_set and graph.events[pid].event_type not in TERM_EVENT_TYPES
             ),
             key=lambda p: (
-                -max((h.score for h in (atom_merged_rules.get(p) or graph.rule_hits_by_id.get(p, ()))), default=0.0),
+                -max((h.score for h in graph.rule_hits_by_id.get(p, ())), default=0.0),
                 0 if p in graph.novel_image_ids else 1,
                 -graph.novelty_scores.get(p, 0.0),
                 graph.events[p].timestamp or 0.0,
@@ -1429,19 +1219,18 @@ def build_ta_specialist_messages(
         }
         high_sig = [
             pid
-            for pid in folded_ordered
+            for pid in full_ordered
             if pid not in keep_set
             and graph.events[pid].event_type not in TERM_EVENT_TYPES
             and (
-                pid in atom_merged_rules
-                or pid in graph.rule_hits_by_id
+                pid in graph.rule_hits_by_id
                 or pid in graph.novel_image_ids
                 or graph.events[pid].event_type in (SKELETON_EVENT_TYPES - TERM_EVENT_TYPES)
             )
         ]
         high_sig.sort(
             key=lambda p: (
-                -max((h.score for h in (atom_merged_rules.get(p) or graph.rule_hits_by_id.get(p, ()))), default=0.0),
+                -max((h.score for h in graph.rule_hits_by_id.get(p, ())), default=0.0),
                 0 if p in graph.novel_image_ids else 1,
                 -graph.novelty_scores.get(p, 0.0),
                 graph.events[p].timestamp or 0.0,
@@ -1479,7 +1268,7 @@ def build_ta_specialist_messages(
         if len(keep_set) < max_events:
             rest = [
                 pid
-                for pid in folded_ordered
+                for pid in full_ordered
                 if pid not in keep_set
                 and graph.events[pid].event_type not in TERM_EVENT_TYPES
                 and _can_add_noisy(pid)
@@ -1491,7 +1280,7 @@ def build_ta_specialist_messages(
                     break
                 _add_keep(pid)
 
-        ordered = [pid for pid in folded_ordered if pid in keep_set][:max_events]
+        ordered = [pid for pid in full_ordered if pid in keep_set][:max_events]
 
     pid_sem_tas: dict[str, list[str]] = defaultdict(list)
     ordered_set = set(ordered)
@@ -1547,18 +1336,18 @@ def build_ta_specialist_messages(
         for pid in bpids:
             ev = graph.events[pid]
             alias = basket.register_event(pid, is_discovery=False)
-            rh = atom_merged_rules.get(pid) or graph.rule_hits_by_id.get(pid, [])
+            rh = graph.rule_hits_by_id.get(pid, ())
             tags: list[str] = []
             cids = pid_to_clusters.get(pid)
             if cids:
                 tags.append(cids[0])
-            m_cnt = atom_mirror_counts.get(pid, 1)
-            if m_cnt > 1:
-                tags.append(f"mirrors:{m_cnt}")
             if pid in graph.novel_image_ids:
                 tags.append("NEW_BIN")
             if rh:
                 tags.append("RULE:" + ",".join(f"{h.rule_id}({'/'.join(h.tactics)})" for h in rh[:2]))
+            sem_tas = pid_sem_tas.get(pid, ())
+            if sem_tas:
+                tags.append("CAND:" + ",".join(sem_tas[:3]))
             tag_str = f" [{' '.join(tags)}]" if tags else ""
             lines.append("  " + ev.to_prompt_line(max_len=520, alias=alias) + tag_str)
 

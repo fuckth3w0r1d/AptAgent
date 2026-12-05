@@ -73,7 +73,7 @@ BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".ubuntu.com",
     ".debian.org",
     ".redhat.com",
-) + ROUTINE_CLOUD_CDN_SUFFIXES
+)
 TERM_EVENT_TYPES = frozenset({"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"})
 SKELETON_EVENT_TYPES = frozenset(
     {

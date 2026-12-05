@@ -18,7 +18,7 @@ from scripts.simulate_platform_budget import (
 )
 from submission_agent.config import DEFAULT_ANALYZER, PipelineConfig, RuntimeEnv
 from submission_agent.context.assembler import (
-    build_adjudicator_process_tree_bundle,
+    build_adjudicator_bundle,
     build_investigator_initial_messages,
 )
 from submission_agent.context.compactor import compact_messages
@@ -42,7 +42,7 @@ from submission_agent.llm.client import (
     extract_json_object,
 )
 from submission_agent.llm.router import ModelRouter, StructuredCallResult
-from submission_agent.llm.structured import _normalize_proc_ids, validate_role_output
+from submission_agent.llm.structured import validate_role_output
 from submission_agent.orchestration.ledger import InvestigationLedger, StepHypothesis
 from submission_agent.orchestration.nodes.adjudicate import adjudicate_node
 from submission_agent.orchestration.nodes.ta_attribute import ta_attribute_node
@@ -177,9 +177,9 @@ def _make_state(
 
 class TestV19Features(unittest.TestCase):
     def test_router_flash_isolation_exclude_families_downgrade_and_repair(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v21")
+        self.assertEqual(cfg.analyzer, "aptagent_v22")
         self.assertEqual(cfg.resolve_llm_role("adjudicator").model_reasoning_effort, {"hy4": "none"})
         self.assertEqual(cfg.resolve_llm_role("ta_specialist").model_reasoning_effort, {"hy4": "none"})
         self.assertEqual(cfg.resolve_llm_role("blindspot_audit").max_tokens, 4096)
@@ -401,18 +401,14 @@ class TestV19Features(unittest.TestCase):
         self.assertTrue(client2.is_provider_cooling("hy4"))
         self.assertFalse(client2.is_model_unavailable("hy4"))
 
-    def test_structured_proc_ids_zero_cluster_adjudicator_and_ta_dict(self) -> None:
-        self.assertEqual(_normalize_proc_ids(["P02", "p003", "P0"]), ["P2", "P3"])
-        self.assertEqual(_normalize_proc_ids("P2, P03 and P2"), ["P2", "P3"])
-        self.assertEqual(_normalize_proc_ids("P01"), ["P1"])
-
+    def test_structured_zero_cluster_adjudicator_and_ta_dict(self) -> None:
         v_adj_zero = validate_role_output(
             "adjudicator",
-            {"action": "finalize", "verdict": "attack", "confirmed_clusters": [], "exclude_processes": "P02, P3"},
+            {"action": "finalize", "verdict": "attack", "confirmed_clusters": [], "exclude_event_aliases": ["e1", "E2"]},
             valid_clusters=set(),
         )
         self.assertTrue(v_adj_zero.ok)
-        self.assertEqual(v_adj_zero.normalized["exclude_processes"], ["P2", "P3"])
+        self.assertEqual(v_adj_zero.normalized["exclude_event_aliases"], ["E1", "E2"])
 
         v_adj_nonempty = validate_role_output(
             "adjudicator",
@@ -551,7 +547,7 @@ class TestV19Features(unittest.TestCase):
         )
         graph_pt.clusters = [c_pt]
         graph_pt.cluster_by_id = {"C001": c_pt}
-        msgs_pt, pmap, locked_p, zero_blind = build_adjudicator_process_tree_bundle(
+        msgs_pt, zero_blind = build_adjudicator_bundle(
             graph=graph_pt,
             basket=EvidenceBasket(graph_pt),
             confirmed_clusters=[c_pt],
@@ -562,14 +558,10 @@ class TestV19Features(unittest.TestCase):
         )
         self.assertFalse(zero_blind)
         body_pt = msgs_pt[1]["content"]
-        self.assertIn("[LOCKED_ANCHOR]", body_pt)
-        self.assertIn("[ATTACK_CONTEXT_LOCKED]", body_pt)
+        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", body_pt)
+        self.assertIn("[ATTACK_CONTEXT]", body_pt)
         self.assertIn("parent=P1", body_pt)
-        self.assertIn("[PRUNABLE_BYSTANDER_CANDIDATE]", body_pt)
-        self.assertIn("P1", locked_p)
-        self.assertIn("P2", locked_p)
-        self.assertIn("P3", pmap)
-        self.assertNotIn("P3", locked_p)
+        self.assertIn("[CLUSTER_PROCESS]", body_pt)
 
     def test_forensic_tools_baseline_path_isolation_defaults_and_protocol(self) -> None:
         graph = ScenarioEntityGraph("v19-tools")
@@ -1225,7 +1217,7 @@ class TestV19Features(unittest.TestCase):
         g.cluster_by_id["C001"] = cluster
         basket = EvidenceBasket(g)
         tb = ForensicToolbox(g, basket)
-        msgs, pmap, locked, _ = build_adjudicator_process_tree_bundle(
+        msgs, _ = build_adjudicator_bundle(
             graph=g,
             basket=basket,
             confirmed_clusters=[cluster],
@@ -1235,7 +1227,6 @@ class TestV19Features(unittest.TestCase):
             pid_to_clusters=tb.pid_to_clusters,
             proposal_cids={"C001"},
         )
-        self.assertEqual(set(pmap.keys()), locked)
         self.assertIn("causal=file->", msgs[1]["content"])
 
         ps_node = ProcessNode(

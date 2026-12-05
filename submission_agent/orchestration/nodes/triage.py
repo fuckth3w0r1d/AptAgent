@@ -5,7 +5,6 @@ import time
 from collections import Counter
 
 from submission_agent.context.assembler import build_triage_messages
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import run_parallel_slots
 from submission_agent.orchestration.state import InvestigationState, TriageOutcome
@@ -48,44 +47,48 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         fixed_head=35,
         supplemental_focus=False,
     )
-    slot_messages: list[list[dict[str, str]]] = []
-    for idx in range(k):
-        if idx < 2 or state.is_compact:
-            slot_messages.append(shared_msgs)
-        else:
-            slot_messages.append(
-                build_triage_messages(
-                    graph=graph,
-                    basket=basket,
-                    initial_clusters=state.initial_clusters,
-                    is_compact=False,
-                    pid_to_clusters=toolbox.pid_to_clusters,
-                    max_compact_events=min(state.max_events, 120),
-                    shuffle_tail_seed=100 + idx,
-                    fixed_head=35,
-                    supplemental_focus=False,
-                )
-            )
+    focus_msgs = (
+        build_triage_messages(
+            graph=graph,
+            basket=basket,
+            initial_clusters=state.initial_clusters,
+            is_compact=state.is_compact,
+            pid_to_clusters=toolbox.pid_to_clusters,
+            max_compact_events=min(state.max_events, 120),
+            shuffle_tail_seed=None,
+            fixed_head=35,
+            supplemental_focus=True,
+        )
+        if k >= 3 and not state.is_compact
+        else shared_msgs
+    )
+    slot_messages = [focus_msgs if (k >= 3 and idx == k - 1) else shared_msgs for idx in range(k)]
 
-    fam_seq = [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
+    slot_prefs = [
+        ["deepseek-v4.1-flash"],
+        ["hy4-flash", "hy4"],
+        ["glm-5.3-flash"],
+    ][:k]
+
     panel = router.pick_diverse_panel(
         "triage",
         count=k,
         strong_tier=False,
-        family_sequence=fam_seq,
+        slot_preferences=slot_prefs,
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 55.0,
+        time.monotonic() + 65.0,
     )
     valid_cids = set(basket.visible_cluster_ids)
 
     def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
         mdl = panel[slot_idx] if slot_idx < len(panel) else None
-        eff = "none"
-        max_toks = 3072
+        low_m = (mdl or "").lower()
+        eff = "none" if ("deepseek" in low_m or ("hy4" in low_m and "flash" not in low_m)) else "low"
+        max_toks = 3072 if eff == "none" else 4096
         slot_msgs = slot_messages[slot_idx] if slot_idx < len(slot_messages) else shared_msgs
-        wait_cap = 42.0 if "glm-5.3-flash" in (mdl or "").lower() else 35.0
+        wait_cap = 40.0 if eff == "none" else 55.0
         est_c = router.estimate_call_cost(mdl, slot_msgs, effort=eff, max_tokens=max_toks) if mdl else 0.02
         slot_reserve = state.reserve_up_to(est_c)
         try:

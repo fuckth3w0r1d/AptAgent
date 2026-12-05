@@ -561,17 +561,38 @@ class ModelRouter:
             (str(m.get("content", ""))[:2400] for m in messages if m.get("role") == "system"),
             "",
         )
-        user_tail = next(
-            (str(m.get("content", ""))[-4000:] for m in reversed(messages) if m.get("role") != "system"),
+        raw_user = next(
+            (str(m.get("content", "")) for m in reversed(messages) if m.get("role") != "system"),
             "",
         )
+        if len(raw_user) <= 6000:
+            user_ctx = raw_user
+        else:
+            user_ctx = raw_user[:2000] + "\n...\n" + raw_user[-4000:]
+        constraint_hints: list[str] = []
+        if valid_clusters:
+            constraint_hints.append("Valid cluster IDs: " + ", ".join(sorted(valid_clusters)[:32]))
+        if valid_aliases:
+            sample_aliases = sorted(
+                valid_aliases,
+                key=lambda a: (int(a[1:]) if a[1:].isdigit() else 0, a),
+            )
+            if len(sample_aliases) <= 20:
+                constraint_hints.append("Valid event aliases: " + ", ".join(sample_aliases))
+            else:
+                constraint_hints.append(
+                    f"Valid event aliases ({len(sample_aliases)} total): {sample_aliases[0]}..{sample_aliases[-1]}"
+                )
         repair_msgs: list[dict[str, str]] = []
         if sys_part:
             repair_msgs.append({"role": "system", "content": sys_part})
-        if user_tail:
-            repair_msgs.append({"role": "user", "content": user_tail})
+        if user_ctx:
+            repair_msgs.append({"role": "user", "content": user_ctx})
         repair_msgs.append({"role": "assistant", "content": last_resp.content[:1200]})
-        repair_msgs.append({"role": "user", "content": format_repair_instruction(role, val.errors)})
+        instr = format_repair_instruction(role, val.errors)
+        if constraint_hints:
+            instr += "\n" + "\n".join(constraint_hints)
+        repair_msgs.append({"role": "user", "content": instr})
         flash_pool = self._active_models(flash_only=True)
         repair_model = (
             select_available_model(flash_pool, ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"])

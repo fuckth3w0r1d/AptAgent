@@ -535,7 +535,9 @@ class TestEnvAndDetectors(unittest.TestCase):
             dst_ip="10.0.0.99",
             dst_port="4444",
         )
-        self.assertFalse(any(h.rule_id == "C2_SUSPICIOUS_PORT" for h in evaluate_universal_rules(ev_c2_port_int)))
+        self.assertTrue(
+            any(h.rule_id == "C2_SUSPICIOUS_PORT" and "TA0011" in h.tactics for h in evaluate_universal_rules(ev_c2_port_int))
+        )
 
         ev_c2_port = NormalizedEvent(
             physical_id="c2-1",

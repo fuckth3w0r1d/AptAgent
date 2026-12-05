@@ -119,7 +119,7 @@ def _make_state(graph: ScenarioEntityGraph, *, router: Any = None, budget_cny: f
 
 class TestV17Features(unittest.TestCase):
     def test_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
 
     def test_multiline_baseline_ledger_and_is_compact_decoupled(self) -> None:
         graph = ScenarioEntityGraph("v17-ledger")
@@ -212,10 +212,10 @@ class TestV17Features(unittest.TestCase):
 
         from submission_agent.llm.client import extract_json_object
 
-        ref_parsed = extract_json_object('{"exclude_processes": ["P1"], "reason": "routine ping"}')
+        ref_parsed = extract_json_object('{"exclude_event_aliases": ["E1"], "reason": "routine ping"}')
         self.assertIsNotNone(ref_parsed)
         assert ref_parsed is not None
-        self.assertEqual(ref_parsed["exclude_processes"], ["P1"])
+        self.assertEqual(ref_parsed["exclude_event_aliases"], ["E1"])
 
         win_path_parsed = extract_json_object(
             r'{"action": "query", "calls": [{"tool": "search_indicator", "args": {"indicator": "C:\Users\Public\drop.exe"}}]}'

@@ -1,9 +1,9 @@
 {
   "profile_name": "default",
-  "analyzer": "aptagent_v21",
+  "analyzer": "aptagent_v22",
   "enable_llm": true,
   "max_budget_cny": 3.0,
-  "per_scenario_budget_cny": 0.90,
+  "per_scenario_budget_cny": 1.0,
   "auto_scale_budget": true,
   "budget_safety_margin": 0.92,
   "total_time_limit_seconds": 3300,
@@ -24,14 +24,14 @@
     "timeout_seconds": 120,
     "high_effort_timeout_seconds": 210,
     "max_retries": 2,
-    "max_inflight_requests": 8,
+    "max_inflight_requests": 10,
     "max_tokens": 6144,
     "temperature": 0.0,
     "roles": {
       "triage": {
         "models": ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash"],
         "reasoning_effort": "low",
-        "max_tokens": 3072
+        "max_tokens": 4096
       },
       "blindspot_audit": {
         "models": ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash"],
@@ -46,25 +46,19 @@
       "challenge": {
         "models": ["glm-5.3", "hy4", "glm-5.3-flash", "deepseek-v4.1-flash"],
         "reasoning_effort": "low",
-        "model_reasoning_effort": {
-          "hy4": "none"
-        },
-        "max_tokens": 2048
+        "model_reasoning_effort": {"hy4": "none"},
+        "max_tokens": 4096
       },
       "adjudicator": {
         "models": ["deepseek-v4.1-flash", "glm-5.3", "hy4", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
-        "model_reasoning_effort": {
-          "hy4": "none"
-        },
+        "model_reasoning_effort": {"hy4": "none"},
         "max_tokens": 6144
       },
       "ta_specialist": {
         "models": ["deepseek-v4.1-flash", "glm-5.3", "hy4", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
-        "model_reasoning_effort": {
-          "hy4": "none"
-        },
+        "model_reasoning_effort": {"hy4": "none"},
         "max_tokens": 6144
       }
     }

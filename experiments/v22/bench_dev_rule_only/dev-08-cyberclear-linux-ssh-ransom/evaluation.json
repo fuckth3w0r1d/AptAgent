@@ -1,0 +1,53 @@
+{
+  "schema_version": 2,
+  "score": 58.12698412698413,
+  "logs": "[OK] 评分完成。\nTA 阶段 F1=0.600000，物理记录 F1=0.577778，攻击步骤得分=0.571429。",
+  "status": "ok",
+  "weights": {
+    "ta_stage": 0.3,
+    "physical_id_f1": 0.2,
+    "attack_step": 0.5
+  },
+  "ta_stage": {
+    "gold_stages": 6,
+    "submitted_stages": 4,
+    "correct_stages": 3,
+    "wrong_stages": 1,
+    "missed_stages": 3,
+    "precision": 0.75,
+    "recall": 0.5,
+    "f1": 0.6,
+    "score": 0.6
+  },
+  "physical_id_set": {
+    "gold_ids": 32,
+    "submitted_ids": 13,
+    "true_positives": 13,
+    "false_positives": 0,
+    "false_negatives": 19,
+    "precision": 1.0,
+    "recall": 0.40625,
+    "f1": 0.5777777777777777,
+    "score": 0.5777777777777777
+  },
+  "storyline_attack_steps": {
+    "total_steps": 5,
+    "hit_steps": 2,
+    "missed_steps": 3,
+    "recall": 0.4,
+    "physical_id_precision": 1.0,
+    "score": 0.5714285714285715
+  },
+  "weighted_contributions": {
+    "ta_stage": 0.18,
+    "physical_id_f1": 0.11555555555555555,
+    "attack_step": 0.28571428571428575
+  },
+  "overall_score": 0.5812698412698413,
+  "overall_score_100": 58.12698412698413,
+  "submission_normalization": {
+    "ta_evidence_limit": 3,
+    "duplicate_physical_ids_ignored": 0,
+    "ta_extra_evidence_ignored": 0
+  }
+}

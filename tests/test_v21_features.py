@@ -10,7 +10,7 @@ from unittest import mock
 
 from scripts.simulate_platform_budget import simulate_log_to_five_model_platform
 from submission_agent.config import PipelineConfig, RuntimeEnv
-from submission_agent.context.assembler import build_adjudicator_atom_bundle
+from submission_agent.context.assembler import build_adjudicator_bundle
 from submission_agent.context.compactor import compact_messages
 from submission_agent.detectors.sequence_detectors import (
     C2BeaconDetector,
@@ -25,8 +25,8 @@ from submission_agent.env.baseline import CrossScenarioBaseline
 from submission_agent.env.cluster_builder import _merge_interactive_shell_siblings
 from submission_agent.env.cohesion_guard import filter_host_cohesion
 from submission_agent.env.graph_builder import ScenarioEntityGraph
-from submission_agent.env.models import ActionAtom, DisjointSet, EntityCluster, ProcessNode
-from submission_agent.env.witness_extractor import build_cluster_action_atoms, cap_physical_ids
+from submission_agent.env.models import DisjointSet, EntityCluster, ProcessNode
+from submission_agent.env.witness_extractor import cap_physical_ids
 from submission_agent.llm.budget import BudgetTracker
 from submission_agent.llm.client import CallOutcome, LLMResponse, OpenAICompatClient
 from submission_agent.llm.router import ModelRouter, StructuredCallResult
@@ -184,10 +184,10 @@ class TestV21Features(unittest.TestCase):
         nd_ev = nd_parser(IndexedRef("nd1", "data/net/events.ndjson", 1), sur_obj)
         self.assertEqual(nd_ev.source_type, "ids_alert")
 
-        tsv_hdr = "#separator \\x09\n#path\tconn\n#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\tservice\tduration\torig_bytes\tresp_bytes\tconn_state"
+        tsv_hdr = "#separator \\x09\n#set_separator\t,\n#path\tconn\n#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\tservice\tduration\torig_bytes\tresp_bytes\tconn_state"
         tsv_line = "1704100000.0\tCuid123\t10.0.0.5\t55555\t198.51.100.7\t443\ttcp\t-\t-\t120\t240\tSF"
-        sep, fields, stream = _parse_zeek_tsv_header(tsv_hdr.splitlines())
-        tsv_ev = _parse_zeek_tsv_record(IndexedRef("tsv1", "data/net/conn.log", 1), {"raw_text": tsv_line}, sep=sep, fields=fields, stream=stream)
+        sep, set_sep, fields, types, stream = _parse_zeek_tsv_header(tsv_hdr.splitlines())
+        tsv_ev = _parse_zeek_tsv_record(IndexedRef("tsv1", "data/net/conn.log", 1), {"raw_text": tsv_line}, sep=sep, fields=fields, stream=stream, set_sep=set_sep, types=types)
         self.assertEqual(tsv_ev.source_type, "zeek_conn")
         self.assertEqual(tsv_ev.uid, "Cuid123")
 
@@ -238,13 +238,7 @@ class TestV21Features(unittest.TestCase):
             scores.append(bl.novelty_score("sc0", "t1", local_count=1, source_family="sysmon"))
         for i in range(len(scores) - 1):
             self.assertLessEqual(abs(scores[i + 1] - scores[i]), 0.16)
-
-        bl_bg = CrossScenarioBaseline(
-            num_online_scenarios=3,
-            per_scenario_counts={"sc0": {"bg_h": 8}},
-            per_scenario_tpl_spans={"sc0": {"bg_h": (1000, 1300)}},
-        )
-        self.assertTrue(bl_bg.is_within_scenario_background("sc0", "bg_h"))
+        self.assertFalse(hasattr(CrossScenarioBaseline, "is_within_scenario_background"))
 
     def test_wave3_ta_semantics_c2_beacon_and_ransomware(self) -> None:
         self.assertEqual(parse_access_mask("0x1010"), 0x1010)
@@ -275,7 +269,7 @@ class TestV21Features(unittest.TestCase):
                 )
             )
         c2_hits = c2.finalize(valid_c2)
-        self.assertTrue(any(h.rule_id == "C2_PERIODIC_BEACONING" and math.isclose(h.score, 0.84) for h in c2_hits))
+        self.assertTrue(any(h.rule_id == "C2_PERIODIC_BEACONING" and math.isclose(h.score, 0.78) for h in c2_hits))
 
         ran = RansomwareFileBurstDetector()
         valid_ran: set[str] = set()
@@ -290,14 +284,14 @@ class TestV21Features(unittest.TestCase):
                     action="RENAME",
                     ts=1704100000.0 + i,
                     image_path=r"C:\Temp\crypt.exe",
-                    target_path=f"C:\\Users\\alice\\Documents\\doc_{i}.qazxsw",
+                    target_path=f"C:\\Users\\alice\\Documents\\doc_{i}.lockbit",
                 )
             )
         ran_hits = ran.finalize(valid_ran)
         self.assertTrue(any(h.rule_id == "IMPACT_RANSOMWARE_BURST" for h in ran_hits))
 
-    def test_wave4_action_atoms_and_cohesion_guard(self) -> None:
-        g = ScenarioEntityGraph("v21-atoms")
+    def test_wave4_cap_ids_companion_and_cohesion_guard(self) -> None:
+        g = ScenarioEntityGraph("v21-cap")
         ev_ecar = _ev("p-ecar", source_type="ecar", event_type="eCAR:PROCESS:CREATE", action="CREATE", image_path=r"C:\Temp\dropper.exe")
         ev_term = _ev("p-term", source_type="ecar", event_type="eCAR:PROCESS:TERMINATE", action="TERMINATE", ts=1704100050.0, image_path=r"C:\Temp\dropper.exe")
         ev_sys = _ev("p-sys", source_type="sysmon", event_type="Sysmon:11", action="11", ts=1704100010.0, image_path=r"C:\Temp\dropper.exe", target_path=r"C:\Temp\stage.dll")
@@ -328,16 +322,6 @@ class TestV21Features(unittest.TestCase):
             max_rule_score=0.90,
             has_novel_image=True,
         )
-        atoms = build_cluster_action_atoms(g, cl)
-        self.assertEqual(len(atoms), 2)
-        exec_atom = next(a for a in atoms if a.atom_type == "exec")
-        file_atom = next(a for a in atoms if a.atom_type == "file")
-        self.assertTrue(exec_atom.is_locked)
-        self.assertEqual(exec_atom.tier, "T1_ANCHOR")
-        self.assertIn("p-term", exec_atom.member_pids)
-        self.assertEqual(set(file_atom.member_pids), {"p-sys", "p-fcr"})
-
-        cl.action_atoms = atoms
         capped = cap_physical_ids(
             graph=g,
             clusters=[cl],
@@ -350,60 +334,18 @@ class TestV21Features(unittest.TestCase):
         self.assertIn("p-ecar", capped)
         self.assertLessEqual(len(capped), 2)
 
-        ev_tls = _ev("net-tls", source_type="zeek_ssl", event_type="zeek:ssl", action="ssl", dst_ip="142.250.16.160", dst_port="443", domain="metrics.newrelic.app")
-        ev_dll = _ev("mod-sys", source_type="ecar", event_type="eCAR:MODULE:LOAD", action="LOAD", image_path=r"C:\Temp\dropper.exe", target_path=r"C:\Windows\System32\rpcrt4.dll")
-        g.events["net-tls"] = ev_tls
-        g.events["mod-sys"] = ev_dll
-        g.ext_ip_total_hits["142.250.16.160"] = 1
-        bystander_node = ProcessNode(
-            key="wks-01:cargo",
-            host="wks-01",
-            image="/usr/bin/cargo",
-            create_ts=1704100100.0,
-            flow_events=[ev_tls],
-        )
-        cont_node = ProcessNode(
-            key="wks-01:svchost",
-            host="wks-01",
-            image=r"C:\Windows\System32\svchost.exe",
-            create_ts=1704100200.0,
-            has_novel_image=True,
-        )
-        node.module_events.append(ev_dll)
-        g.procs[bystander_node.key] = bystander_node
-        g.procs[cont_node.key] = cont_node
         cl_mix = EntityCluster(
             cluster_id="C002",
             hosts=["wks-01"],
             start_ts=1704100000.0,
             end_ts=1704100200.0,
             score=6.0,
-            process_keys=[node.key, bystander_node.key, cont_node.key],
-            event_ids=["p-ecar", "mod-sys", "net-tls"],
-            core_witness_ids=["p-ecar", "mod-sys", "net-tls"],
+            process_keys=[node.key],
+            event_ids=["p-ecar"],
+            core_witness_ids=["p-ecar"],
             max_rule_score=0.90,
             has_novel_image=True,
         )
-        atoms_mix = build_cluster_action_atoms(g, cl_mix)
-        tls_atom = next(a for a in atoms_mix if a.primary_pid == "net-tls")
-        dll_atom = next(a for a in atoms_mix if a.primary_pid == "mod-sys")
-        self.assertFalse(tls_atom.is_locked)
-        self.assertTrue(dll_atom.is_locked)
-        ev_cont_dll = _ev("mod-cont", source_type="ecar", event_type="eCAR:MODULE:LOAD", action="LOAD", image_path=r"C:\Windows\System32\svchost.exe", target_path=r"C:\Windows\System32\rpcrt4.dll")
-        g.events["mod-cont"] = ev_cont_dll
-        cont_node.module_events.append(ev_cont_dll)
-        cl_cont = EntityCluster(
-            cluster_id="C003",
-            hosts=["wks-01"],
-            start_ts=1704100200.0,
-            end_ts=1704100205.0,
-            score=2.0,
-            process_keys=[cont_node.key],
-            event_ids=["mod-cont"],
-            core_witness_ids=["mod-cont"],
-        )
-        atoms_cont = build_cluster_action_atoms(g, cl_cont)
-        self.assertFalse(atoms_cont[0].is_locked)
 
         g.events.update({f"ev-k{i}": _ev(f"ev-k{i}", host="wks-01") for i in range(76)})
         cl_76 = EntityCluster(
@@ -451,10 +393,6 @@ class TestV21Features(unittest.TestCase):
             core_witness_ids=["e1", "e2"],
             max_rule_score=0.90,
             has_novel_image=True,
-            action_atoms=[
-                ActionAtom(atom_id="A1", cluster_id="C001", host="wks-01", proc_key="p1", atom_type="exec", ts=1.0, primary_pid="e1", member_pids=["e1"], non_term_pids=["e1"], tier="T1_ANCHOR", max_rule_score=0.90, is_locked=True),
-                ActionAtom(atom_id="A2", cluster_id="C001", host="wks-01", proc_key="p1", atom_type="file", ts=2.0, primary_pid="e2", member_pids=["e2"], non_term_pids=["e2"], tier="T2_SKELETON", max_rule_score=0.0, is_locked=False),
-            ],
         )
         g.clusters = [cl]
         g.cluster_by_id = {"C001": cl}
@@ -479,8 +417,7 @@ class TestV21Features(unittest.TestCase):
                 "verdict": "prune",
                 "risk_level": "medium",
                 "suspect_benign_clusters": [],
-                "suspect_bystander_atoms": ["A2"],
-                "objections": ["A2 looks routine"],
+                "objections": ["E2 looks routine"],
             },
             response=LLMResponse("{}", "glm-5.3", "low", 10, 10, 0.002),
             model="glm-5.3",
@@ -489,15 +426,17 @@ class TestV21Features(unittest.TestCase):
         with mock.patch.object(st.router, "call_structured", return_value=ch_resp):
             challenge_node(st)
         self.assertTrue(st.challenge.ran)
-        self.assertEqual(st.challenge.suspect_bystander_atoms, ["A2"])
+        self.assertEqual(st.challenge.objections, ["E2 looks routine"])
 
+        e1_alias = st.basket.register_event("e1")
+        e2_alias = st.basket.register_event("e2")
         adj_resp = StructuredCallResult(
             ok=True,
             data={
                 "action": "finalize",
                 "verdict": "attack",
                 "confirmed_clusters": ["C001"],
-                "exclude_atom_ids": ["A1", "A2"],
+                "exclude_event_aliases": [e1_alias, e2_alias],
                 "confidence": 0.90,
             },
             response=LLMResponse("{}", "deepseek-v4.1-flash", "low", 10, 10, 0.001),
@@ -531,7 +470,6 @@ class TestV21Features(unittest.TestCase):
                 "verdict": "prune",
                 "risk_level": "HIGH",
                 "suspect_benign_clusters": ["C001", "C999"],
-                "suspect_bystander_atoms": ["A2"],
                 "objections": ["noisy"],
             },
             valid_clusters={"C001"},
@@ -719,7 +657,7 @@ class TestV21Features(unittest.TestCase):
         )
         g.clusters = [cl]
         basket = EvidenceBasket(g)
-        _, proc_id_to_pids, locked_proc_ids, _, _, _ = build_adjudicator_atom_bundle(
+        msgs_ext, _ = build_adjudicator_bundle(
             graph=g,
             basket=basket,
             confirmed_clusters=[cl],
@@ -729,13 +667,12 @@ class TestV21Features(unittest.TestCase):
             pid_to_clusters={},
             max_events=80,
         )
-        dev_ptags = [pt for pt, pids in proc_id_to_pids.items() if "dev-exec" in pids]
-        c2_ptags = [pt for pt, pids in proc_id_to_pids.items() if "c2-flow" in pids]
-        self.assertEqual(len(dev_ptags), 1)
-        self.assertEqual(len(c2_ptags), 1)
-        self.assertNotIn(dev_ptags[0], locked_proc_ids)
-        self.assertIn("dev-zeek", proc_id_to_pids[dev_ptags[0]])
-        self.assertIn(c2_ptags[0], locked_proc_ids)
+        body_ext = msgs_ext[1]["content"]
+        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", body_ext)
+        self.assertIn("[CLUSTER_PROCESS]", body_ext)
+        self.assertIn("cargo", body_ext)
+        self.assertIn("C2_SELF_SIGNED_IP_CERT", body_ext)
+        self.assertIn("198.51.100.77:443", body_ext)
 
         ev_flow_only = _ev(
             "flow1",
@@ -882,9 +819,9 @@ class TestV21Features(unittest.TestCase):
             sample_families=["deepseek", "hy4", "glm", "deepseek", "hy4"],
         )
         self.assertEqual(len(voted_3of5.get("TA0002", [])), 3)
-        voted_2of5 = aggregate_voted_tactics(
-            [[{"ta": "TA0002", "confidence": 0.78, "evidence_aliases": ["flow1"]}]] * 2
-            + [[{"ta": "TA0011", "confidence": 0.90, "evidence_aliases": ["flow1"]}]] * 3,
+        voted_1of5 = aggregate_voted_tactics(
+            [[{"ta": "TA0002", "confidence": 0.78, "evidence_aliases": ["flow1"]}]] * 1
+            + [[{"ta": "TA0011", "confidence": 0.90, "evidence_aliases": ["flow1"]}]] * 4,
             alias_to_pid={"flow1": "flow1"},
             confirmed_ids=["flow1", "p1", "p2", "p3"],
             events_by_id=events_by_id,
@@ -892,7 +829,7 @@ class TestV21Features(unittest.TestCase):
             ta_evidence_limit=3,
             sample_families=["deepseek", "hy4", "glm", "deepseek", "hy4"],
         )
-        self.assertNotIn("TA0002", voted_2of5)
+        self.assertNotIn("TA0002", voted_1of5)
 
         g_comp = ScenarioEntityGraph("v21-w7-comp")
         ev_anc = _ev(

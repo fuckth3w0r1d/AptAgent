@@ -845,3 +845,48 @@ AptAgent v20 在真实线上 B 榜（21 场景、5 模型池 `["glm-5.3-flash","
 - **提交包产物**：执行 `IMAGE_NAME=apt-agent TAG=v21 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 完成全量 87 项单元测试自检并导出 `.local-output/submissions/apt-agent_v21.tar`（**45 MB**）。
 - **镜像元数据与纯净度核验**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version="2"`、`contest.runner.module="submission_agent.runner"`；镜像内 `/opt/contest` 仅包含 `configs/` 与 `submission_agent/`，零 `.env` 或临时文件残留。
 - **断网只读容器冒烟验收**：以 `--network none -e AGENT_PROFILE=rule_only` 只读挂载 `train/` 运行 `apt-agent:v21` 耗时 `136.45s` 正常退出（`verified=True`）；输出目录严格仅含 `2024-05-30-apt28/predict.json`、`apt29-adfs/predict.json`、`uat4356/predict.json` 与 0 字节 `done.txt`，经官方 `scoring/score_predictions_v2.py` 逐场景校验得分 **`100.00 / 100.00 / 78.57`**（均分 **`92.86`**，`75 / 0 / 0`，`23/23` 攻击步骤全命中），冒烟目录已清理。
+
+## 18. AptAgent v22（去债重构：恢复通用语义与因果连接、取消 ActionAtom 折损、释放强模型推理与修复训练/盲测一致性）评测记录
+
+### 18.1 线上 B 榜 v21 失分归因（69.162 vs v12 历史峰值 76）
+
+AptAgent v21 在真实线上 B 榜（21 场景、5 模型池 `["glm-5.3-flash","glm-5.3","deepseek-v4.1-flash","hy4","hy4-flash"]`）得分 **`69.162`**，输入 `3,502,880` / 输出 `389,330` tokens（总计 `3,892,210`），耗时 **`1115s`**。对照 `v12` 与官方 `train/` 深度审计定位了四组导致严重掉分的技术债：
+
+1. **核心推理被“预算饥渴”与机械剪枝破坏**：`per_scenario_budget_cny` 压至 `0.90` 并踢出 `adjudicate` Tier 1 的 `glm-5.3`；`investigate` 删除了 `did_companion_expand`；`ta_calibrator` 对 4 票场景引入门槛突跳；`ActionAtom` 二次折叠加单边 `[PRUNABLE_ATOM]` / `3.3x` 恐惧提示诱导模型过度剪枝并在 `challenge`（前 16 个原子）与 `adjudicate`（全量+伴生）之间造成 `A#` 编号错位；`assembler.py:1524` 对 TA 矩阵读取未合并回全部原子规则。
+2. **检测器误报源与慢周期漏杀**：`C2BeaconDetector` 在无域名的裸 `zeek_conn` 上直接放行已知常规基础设施 IP 并强行锁入 `ext_ip_c2_rule_ips`；`RansomwareFileBurstDetector` 只要有 `>=8` 个未知非白名单扩展名即报 `0.90` 硬锚点；`baseline.py` 的 `is_within_scenario_background()` 将长跨度慢速 APT 模板误判为背景。
+3. **语义、桥接与 Core Witness 收紧过头**：`ta_semantics.py` 削弱了通用执行/横向/发现候选池导致离线 `uat4356` 仅余 1 个 TA；`cluster_builder.py` 阻塞 `SYSTEM`/`root` 横向兼容并收窄文件桥至 1 小时；`witness_extractor.py` 剥离了非种子进程 `ordinary_actions` 与稀缺文件读取。
+4. **解析与存储静默边界隐患**：`parsers/registry.py` 未解析 Zeek TSV `#types` / `#set_separator` 向量列且嗅探仅 8 行；`index_loader.py` 忽略 `.bash_history` 首时间戳前的命令行且未防脚本内字面 `</Event>` 误切；`telemetry_store.py` 共享 200 容量持久化槽会被高频注册表刷爆且 XML 回读一次性 `fb.read()`。
+
+### 18.2 AptAgent v22 重构要点与闭环调优（严格仅依据 `train/`）
+
+- **契约与解析/存储重建**：从 `BENIGN_INFRA_DOMAIN_SUFFIXES` 移除租户云存储/CDN 后缀；`registry.py` 支持 Zeek `#types`/`#set_separator` 向量与数值转换并将头部嗅探拓至 `24` 行；`index_loader.py` 保留 `.bash_history` 前导指令并校验 `</Event>` 边界；`telemetry_store.py` 将 `persist_slots` 拆为 `300` 条高信号安全池 + `250` 条常规池并改为 `64KB` 流式块读 XML。
+- **检测器、基线、图与见证重构**：`C2BeaconDetector` 接通 `known_infra_ext_ips`/`ext_ip_domains`/`rare_ext_ips` 并降至 `<0.80`；`RansomwareFileBurstDetector` 收敛至真实 `_RANSOM_EXTS`；全面恢复 `ta_semantics.py` 各战术语义覆盖与 `EXFIL_HTTP_POST_MIN_BYTES=100_000`；移除 `baseline.py` 中 `is_within_scenario_background()` 并平滑缩放 21 场景 `is_novel_image` 与 `novelty_score` 门槛，基于 `train/` 重建 `a_board_bg_templates.json.gz`（`10,099` 模板、`161` 镜像）；删除 `ActionAtom`、`build_cluster_action_atoms` 与 `exclude_processes`/`exclude_atom_ids`/`suspect_bystander_atoms`，统一 `C#`/`P#`/`E#` 视图。
+- **训练集在线 LOO 闭环归因修复（Fix 1–3）**：首次 `train/` 在线 LOO 实测出现 `uat4356 = 30.67`（未链接伴生簇 `C002` 被 `0/3` 剔除）、`hy4(low)` 5 次空正文超时与 `deepseek(triage low)` 空跑 `ct=4096` 并引发 AIMD 把并发从 10 降到 2。随后实施三项通用修复：`adjudicate.py` 恢复受 `challenged_benign` 门控的 `auto_newbin_companion`、`catalog.py`/`triage.py`/`default.json` 为 `hy4` 与 `triage(deepseek)` 保持 `effort="none"`（同时让 `glm-5.3` 恢复 `"low"`）、`client.py` 仅对 HTTP 429/503/并发限流触发 AIMD 降并发；重测 `train/` 在线 LOO 即恢复 **`95.00`** 且 **0 超时**。
+
+### 18.3 静态门禁、全量单测、训练集验收与冻结盲测实测
+
+- **静态检查与零注释门禁**：`uv run ruff check --select F,B,SIM,ARG,I,W submission_agent scripts tests` **通过（0 告警）**；`tokenize` 全仓扫描 **`non_shebang_comments = 0`**；AST 单向分层与纯标准库检查 **`arch_errors = 0`**。
+- **全量单元测试**：`uv run python -m unittest discover -s tests -v` **通过（91/91 OK，0.356s）**，新增 [test_v22_features.py](file:///home/r3t2/competition/DataCon2026/AptAgent/tests/test_v22_features.py) 覆盖解析/存储、检测/基线/见证、无折叠上下文及端到端 Mock 八节点编排集成。
+
+| 评测基准集 | 配置（`analyzer=aptagent_v22`） | 场景数 | **均分** | 纯良性满分 | 攻击步骤覆盖 | ID `TP / FP / FN` | 本地费用 | 墙钟耗时 |
+| --- | --- | ---: | ---: | --- | --- | --- | ---: | ---: |
+| 官方 A 榜 `train/` | `rule_only`（默认先验） | 3 | **95.00** | —（0 FP） | **23/23 (100.0%)** | **75 / 0 / 0** | `0.0000 元` | `102.40s` |
+| 官方 A 榜 `train/` | `rule_only` + LOO（无先验） | 3 | **95.00** | —（0 FP） | **23/23 (100.0%)** | **75 / 0 / 0** | `0.0000 元` | `100.73s` |
+| 官方 A 榜 `train/` | 在线 LOO（无先验） | 3 | **95.00** | —（0 FP） | **23/23 (100.0%)** | **75 / 0 / 0** | `1.6460 元` | `202.71s` |
+| 参考开发集 `data/bench_dev/` | `rule_only`（冻结后零 LLM） | 14 | **79.85** | **4/4 (100.00)** | 48/57 (84.2%) | 558 / 503 / 365 | `0.0000 元` | `26.95s` |
+| 参考盲测集 `data/bench_blind/` | `rule_only`（冻结后零 LLM） | 8 | **77.72** | **2/2 (100.00)** | 28/31 (90.3%) | 365 / 333 / 226 | `0.0000 元` | `30.55s` |
+| 参考盲测集 `data/bench_blind/` | `default`（冻结后在线） | 8 | **81.22** | **2/2 (100.00)** | **30/31 (96.8%)** | 431 / 331 / 160 | `5.5289 元` | `354.19s` |
+
+- **官方 A 榜 `train/` 在线 LOO 单场景明细**：`2024-05-30-apt28` **`100.00`**（`F1_TA=1.000 (2/2/2)`、`ID 27/0/0`、`Step 10/10`、`0.5038 元`、`85.2s`），`apt29-adfs` **`100.00`**（`F1_TA=1.000 (2/2/2)`、`ID 27/0/0`、`Step 7/7`、`0.5512 元`、`169.2s`），`uat4356` **`85.00`**（`F1_TA=0.500 (2/2/6)`、`ID 21/0/0`、`Step 6/6`、`0.5909 元`、`147.4s`，全场景 `0 FP`、`hy4` 0 超时、`triage(glm-5.3-flash)` 1 次空正文超时并自动恢复）。
+- **冻结后 `data/bench_blind/` 在线明细与 Oracle 消融**：
+  - `blind-01`: `82.43`（`TA 4/4/5`、`38/17/9`、`4/4` 步）、`blind-02`: `68.75`（`TA 4/5/4`、`89/107/43`、`5/5` 步）、`blind-03`: `64.32`（`TA 4/7/6`、`88/88/17`、`5/5` 步）、`blind-04`: `75.71`（`TA 3/3/6`、`9/0/10`、`3/4` 步）、`blind-05`: `79.93`（`TA 5/5/5`、`39/27/17`、`4/4` 步）、`blind-06-benign`: **`100.00`**（`0/0/0`、`9.7s`）、`blind-07-benign`: **`100.00`**（`0/0/0`、`15.0s`）、`blind-08`: `78.63`（`TA 6/6/8`、`168/92/64`、`9/9` 步）；Oracle 反事实归因显示 `O1-Bin = +0.00`（8/8 攻良零误判）、`O2-NoFP = 92.33`（`+11.11`）、`O3-Step = 82.23`（`+1.01`）、`O4-TARk = O4b-Ctx = 82.37`（`+1.15`）、`O5-TAId = 85.28`（`+4.06`）。
+- **状态化五模型 21 场景预算审计（`scripts/simulate_platform_budget.py`）**：
+  - 基于 `train/` 在线 LOO 日志：线性 21 景含 `+8%` 缓冲 **`13.3713 元`**（净额 `12.3809 元`，预计 `3.20M` 输入 / `228k` 输出 tokens）；`stateful_mixed_17_4` 含缓冲 **`8.155 元`**；`stateful_stress21` 含缓冲 **`10.5282 元`**（21/21 全程 Tier 1，`safe_for_b_board = true`）。
+  - 基于 `data/bench_blind/` 在线日志：线性 21 景含 `+8%` 缓冲 **`18.2409 元`**（预计 `3.02M` 输入 / `271k` 输出 tokens）；`stateful_mixed_17_4` 含缓冲 **`9.1014 元`**；`stateful_stress21` 含缓冲 **`10.4439 元`**（21/21 全程 Tier 1，`safe_for_b_board = true`）。
+
+### 18.4 Docker 官方契约打包、断网只读冒烟与测试数据归档
+
+- **提交包产物**：执行 `IMAGE_NAME=apt-agent TAG=v22 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 完成全量 91 项单元测试自检（`Ran 91 tests in 0.321s | OK`）并导出 `.local-output/submissions/apt-agent_v22.tar`（**45 MB** / `46,546,432` 字节）。
+- **镜像元数据与纯净度核验**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version="2"`、`contest.runner.module="submission_agent.runner"`；镜像内 `/opt/contest` 仅包含 `configs/` 与 `submission_agent/`，零 `.env` 或密钥文件残留。
+- **断网只读容器冒烟验收**：以 `--network none -e AGENT_PROFILE=rule_only` 只读挂载 `train/` 运行 `apt-agent:v22` 耗时 `135.54s` 正常退出（`verified=True`）；输出目录严格仅含 `2024-05-30-apt28/predict.json`、`apt29-adfs/predict.json`、`uat4356/predict.json` 与 `0` 字节 `done.txt`，经官方 `scoring/score_predictions_v2.py` 逐场景校验得分 **`100.00 / 100.00 / 85.00`**（均分 **`95.00`**，ID `75 / 0 / 0`，`23/23` 攻击步骤全命中），冒烟临时目录已清理。
+- **受 Git 跟踪的测试数据归档**：新建专门归档目录 [experiments/v22/](file:///home/r3t2/competition/DataCon2026/AptAgent/experiments/v22/archive_index.json)（配套说明见 [experiments/README.md](file:///home/r3t2/competition/DataCon2026/AptAgent/experiments/README.md)），完整收拢日志（`logs/`）、五模型预算仿真 JSON（`budget_sim/`）、离线全量基准输出（`bench_dev_rule_only/`、`bench_blind_rule_only/`）及 Docker 断网冒烟评分产物（`docker_smoke_train/`），并由 `.dockerignore` 排除以免打入提交镜像。

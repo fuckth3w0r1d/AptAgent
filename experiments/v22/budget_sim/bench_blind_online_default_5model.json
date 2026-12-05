@@ -1,0 +1,108 @@
+{
+  "scenarios_observed": 8,
+  "calls": 91,
+  "timeout_calls": 7,
+  "prompt_tokens": 1150069,
+  "completion_tokens": 94635,
+  "projected_21_prompt_tokens": 3018931,
+  "projected_21_completion_tokens": 271449,
+  "local_cost_cny": 5.5285,
+  "simulated_5model_cost_cny": 6.4342,
+  "timeout_cost_cny": 0.1651,
+  "projected_21_scenarios_cny": 16.8897,
+  "projected_21_scenarios_buffered_cny": 18.2409,
+  "b_board_effective_limit_cny": 18.8,
+  "b_board_hard_cap_cny": 20.0,
+  "headroom_vs_effective_cny": 0.5591,
+  "safe_for_b_board": true,
+  "per_role_calls": {
+    "adjudicator": 19,
+    "blindspot_audit": 2,
+    "challenge": 4,
+    "investigator": 21,
+    "investigator_repair": 3,
+    "ta_specialist": 23,
+    "ta_tiebreak": 1,
+    "triage": 25
+  },
+  "per_role_sim_cost_cny": {
+    "adjudicator": 2.6658,
+    "blindspot_audit": 0.0333,
+    "challenge": 0.4911,
+    "investigator": 0.7755,
+    "investigator_repair": 0.0229,
+    "ta_specialist": 1.8395,
+    "ta_specialist_timeout": 0.0743,
+    "ta_tiebreak": 0.156,
+    "triage": 0.2851,
+    "triage_timeout": 0.0908
+  },
+  "per_role_prompt_tokens": {
+    "adjudicator": 329667,
+    "blindspot_audit": 12056,
+    "challenge": 46455,
+    "investigator": 315479,
+    "investigator_repair": 10083,
+    "ta_specialist": 207407,
+    "ta_tiebreak": 24459,
+    "triage": 204463
+  },
+  "simulated_5model_calls": {
+    "deepseek-v4.1-flash": 42,
+    "deepseek-v4.1-flash:timeout": 1,
+    "glm-5.3": 20,
+    "glm-5.3-flash": 7,
+    "glm-5.3-flash:timeout": 4,
+    "hy4": 16,
+    "hy4-flash": 6,
+    "hy4-flash:timeout": 2
+  },
+  "stateful_mixed_17_4": {
+    "scenarios_replayed": 21,
+    "workers": 3,
+    "peak_concurrent_scenarios": 3,
+    "total_calls": 253,
+    "projected_cny": 8.4272,
+    "projected_buffered_cny": 9.1014,
+    "headroom_vs_effective_cny": 10.3728,
+    "safe_for_b_board": true,
+    "tier_distribution": {
+      "1": 21
+    },
+    "downgrades_to_flash": 70,
+    "model_calls": {
+      "deepseek-v4.1-flash": 101,
+      "deepseek-v4.1-flash:timeout": 4,
+      "glm-5.3": 13,
+      "glm-5.3-flash": 59,
+      "glm-5.3-flash:timeout": 10,
+      "hy4": 13,
+      "hy4-flash": 49,
+      "hy4-flash:timeout": 4
+    }
+  },
+  "stateful_stress21": {
+    "scenarios_replayed": 21,
+    "workers": 3,
+    "peak_concurrent_scenarios": 3,
+    "total_calls": 294,
+    "projected_cny": 9.6702,
+    "projected_buffered_cny": 10.4439,
+    "headroom_vs_effective_cny": 9.1298,
+    "safe_for_b_board": true,
+    "tier_distribution": {
+      "1": 21
+    },
+    "downgrades_to_flash": 81,
+    "model_calls": {
+      "deepseek-v4.1-flash": 117,
+      "deepseek-v4.1-flash:timeout": 4,
+      "glm-5.3": 15,
+      "glm-5.3-flash": 68,
+      "glm-5.3-flash:timeout": 13,
+      "hy4": 18,
+      "hy4-flash": 55,
+      "hy4-flash:timeout": 4
+    }
+  }
+}

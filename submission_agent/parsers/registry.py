@@ -115,24 +115,122 @@ def _parse_json_auto(ref: IndexedRef, raw: dict[str, Any], *, stream_hint: str) 
     return parse_ecar_record(ref, obj)
 
 
-def _parse_zeek_tsv_header(sample_lines: list[str]) -> tuple[str, list[str] | None, str]:
+_ZEEK_SET_FIELDS = frozenset(
+    {
+        "tx_hosts",
+        "rx_hosts",
+        "conn_uids",
+        "orig_fuids",
+        "resp_fuids",
+        "san.dns",
+        "san.ip",
+        "proxied",
+        "uids",
+        "cert_chain_fuids",
+        "fuids",
+        "answers",
+    }
+)
+_ZEEK_FLOAT_FIELDS = frozenset(
+    {"ts", "duration", "certificate.not_valid_before", "certificate.not_valid_after"}
+)
+_ZEEK_INT_FIELDS = frozenset(
+    {
+        "id.orig_p",
+        "id.resp_p",
+        "orig_bytes",
+        "resp_bytes",
+        "orig_ip_bytes",
+        "resp_ip_bytes",
+        "request_body_len",
+        "response_body_len",
+        "seen_bytes",
+        "total_bytes",
+        "missed_bytes",
+        "status_code",
+        "trans_depth",
+        "certificate.version",
+    }
+)
+
+
+def _decode_zeek_sep(raw_sep: str, default: str) -> str:
+    val = (raw_sep or "").strip()
+    if not val:
+        return default
+    if "\\x" in val:
+        parts = val.split("\\x")
+        out = [parts[0]]
+        for p in parts[1:]:
+            if len(p) >= 2:
+                try:
+                    out.append(chr(int(p[:2], 16)) + p[2:])
+                    continue
+                except ValueError:
+                    pass
+            out.append("\\x" + p)
+        return "".join(out)
+    return val
+
+
+def _parse_zeek_tsv_header(
+    sample_lines: list[str],
+) -> tuple[str, str, list[str] | None, list[str] | None, str]:
     sep = "\t"
+    set_sep = ","
     fields: list[str] | None = None
+    types: list[str] | None = None
     stream = ""
     for ln in sample_lines:
         if ln.startswith("#separator"):
-            raw_sep = ln[len("#separator") :].strip()
-            if raw_sep == "\\x09":
-                sep = "\t"
-            elif raw_sep:
-                sep = raw_sep
+            sep = _decode_zeek_sep(ln[len("#separator") :], "\t")
+        elif ln.startswith("#set_separator"):
+            set_sep = _decode_zeek_sep(ln[len("#set_separator") :], ",")
         elif ln.startswith("#path"):
             stream = _normalize_zeek_stream(ln[len("#path") :].strip())
         elif ln.startswith("#fields"):
-            cols = ln[len("#fields") :].strip().split(sep if sep != "\t" else None)
+            cols = [c.strip() for c in ln[len("#fields") :].strip().split(sep if sep != "\t" else None) if c.strip()]
             if cols:
                 fields = cols
-    return sep, fields, stream
+        elif ln.startswith("#types"):
+            t_cols = [c.strip() for c in ln[len("#types") :].strip().split(sep if sep != "\t" else None) if c.strip()]
+            if t_cols:
+                types = t_cols
+    return sep, set_sep, fields, types, stream
+
+
+def _coerce_zeek_tsv_value(
+    col: str,
+    raw_val: str,
+    *,
+    col_type: str = "",
+    set_sep: str = ",",
+) -> Any:
+    if not raw_val or raw_val in {"-", "(empty)"}:
+        return None
+    low_t = col_type.strip().lower()
+    if low_t.startswith(("set[", "vector[")) or col in _ZEEK_SET_FIELDS:
+        items = [x.strip() for x in raw_val.split(set_sep) if x.strip() and x.strip() not in {"-", "(empty)"}]
+        return items or None
+    if low_t in {"interval", "double", "time"} or col in _ZEEK_FLOAT_FIELDS:
+        try:
+            return float(raw_val)
+        except ValueError:
+            return raw_val
+    if low_t in {"count", "int", "port"} or col in _ZEEK_INT_FIELDS:
+        try:
+            return int(raw_val)
+        except ValueError:
+            try:
+                return float(raw_val)
+            except ValueError:
+                return raw_val
+    if low_t == "bool":
+        if raw_val in {"T", "true", "True"}:
+            return True
+        if raw_val in {"F", "false", "False"}:
+            return False
+    return raw_val
 
 
 def _parse_zeek_tsv_record(
@@ -142,6 +240,8 @@ def _parse_zeek_tsv_record(
     sep: str,
     fields: list[str] | None,
     stream: str,
+    set_sep: str = ",",
+    types: list[str] | None = None,
 ) -> NormalizedEvent:
     line = str(raw.get("raw_text", "")).rstrip("\r\n")
     if not line or line.startswith("#") or not fields:
@@ -158,13 +258,14 @@ def _parse_zeek_tsv_record(
     obj: dict[str, Any] = {}
     for idx, col in enumerate(fields):
         if idx < len(parts):
-            val = parts[idx]
-            if val and val != "-":
-                obj[col] = val
+            col_t = types[idx] if (types is not None and idx < len(types)) else ""
+            coerced = _coerce_zeek_tsv_value(col, parts[idx], col_type=col_t, set_sep=set_sep)
+            if coerced is not None:
+                obj[col] = coerced
     return parse_zeek_record(ref, obj, zeek_stream=stream or "conn")
 
 
-def _sniff_file_head(raw_filepath: str, data_dir: Path, *, max_lines: int = 8) -> list[str]:
+def _sniff_file_head(raw_filepath: str, data_dir: Path, *, max_lines: int = 24) -> list[str]:
     try:
         path = resolve_data_path(raw_filepath, data_dir)
         if not path.is_file():
@@ -218,7 +319,13 @@ class ParserRegistry:
             if sniffed == "iis_w3c":
                 return parse_iis_w3c_record, "iis_w3c"
             if sniffed == "zeek_tsv":
-                return (lambda ref, raw, _s=stem: _parse_zeek_tsv_record(ref, raw, sep="\t", fields=None, stream=_s)), "zeek_tsv"
+                z_sep, z_set_sep, z_fields, z_types, z_stream = _parse_zeek_tsv_header(sample_lines)
+                eff_stream = z_stream or stem
+                return (
+                    lambda ref, raw, _sep=z_sep, _ss=z_set_sep, _f=z_fields, _t=z_types, _s=eff_stream: _parse_zeek_tsv_record(
+                        ref, raw, sep=_sep, set_sep=_ss, fields=_f, types=_t, stream=_s
+                    )
+                ), "zeek_tsv"
             if sniffed == "suricata_fast":
                 return parse_suricata_fast_record, "suricata_fast"
             if sniffed == "suricata_eve":
@@ -290,7 +397,9 @@ def iter_normalized_events(
     format_tag = "text"
     iis_fields: list[str] | None = None
     zeek_tsv_sep = "\t"
+    zeek_tsv_set_sep = ","
     zeek_tsv_fields: list[str] | None = None
+    zeek_tsv_types: list[str] | None = None
     zeek_tsv_stream = ""
     year_votes: Counter[int] = Counter()
     inferred_year: int | None = None
@@ -316,7 +425,9 @@ def iter_normalized_events(
             parser, format_tag = ParserRegistry.resolve(ref.filepath, sample_lines=sample)
             iis_fields = None
             zeek_tsv_fields = None
+            zeek_tsv_types = None
             zeek_tsv_sep = "\t"
+            zeek_tsv_set_sep = ","
             zeek_tsv_stream = _normalize_zeek_stream(p_path.stem)
             if format_tag == "iis_w3c" and sample:
                 for sl in sample:
@@ -325,7 +436,13 @@ def iter_normalized_events(
                         iis_fields = hdr
                         break
             elif format_tag == "zeek_tsv" and sample:
-                zeek_tsv_sep, zeek_tsv_fields, parsed_stream = _parse_zeek_tsv_header(sample)
+                (
+                    zeek_tsv_sep,
+                    zeek_tsv_set_sep,
+                    zeek_tsv_fields,
+                    zeek_tsv_types,
+                    parsed_stream,
+                ) = _parse_zeek_tsv_header(sample)
                 if parsed_stream:
                     zeek_tsv_stream = parsed_stream
             last_syslog_ts = anchor_ts
@@ -340,15 +457,37 @@ def iter_normalized_events(
                 event = parse_iis_w3c_record(ref, raw, fields=iis_fields)
             elif format_tag == "zeek_tsv":
                 raw_txt = str(raw.get("raw_text", ""))
-                if raw_txt.startswith("#fields"):
-                    cols = raw_txt[len("#fields") :].strip().split(zeek_tsv_sep if zeek_tsv_sep != "\t" else None)
+                if raw_txt.startswith("#separator"):
+                    zeek_tsv_sep = _decode_zeek_sep(raw_txt[len("#separator") :], "\t")
+                elif raw_txt.startswith("#set_separator"):
+                    zeek_tsv_set_sep = _decode_zeek_sep(raw_txt[len("#set_separator") :], ",")
+                elif raw_txt.startswith("#path"):
+                    parsed_s = _normalize_zeek_stream(raw_txt[len("#path") :].strip())
+                    if parsed_s:
+                        zeek_tsv_stream = parsed_s
+                elif raw_txt.startswith("#fields"):
+                    cols = [
+                        c.strip()
+                        for c in raw_txt[len("#fields") :].strip().split(zeek_tsv_sep if zeek_tsv_sep != "\t" else None)
+                        if c.strip()
+                    ]
                     if cols:
                         zeek_tsv_fields = cols
+                elif raw_txt.startswith("#types"):
+                    t_cols = [
+                        c.strip()
+                        for c in raw_txt[len("#types") :].strip().split(zeek_tsv_sep if zeek_tsv_sep != "\t" else None)
+                        if c.strip()
+                    ]
+                    if t_cols:
+                        zeek_tsv_types = t_cols
                 event = _parse_zeek_tsv_record(
                     ref,
                     raw,
                     sep=zeek_tsv_sep,
+                    set_sep=zeek_tsv_set_sep,
                     fields=zeek_tsv_fields,
+                    types=zeek_tsv_types,
                     stream=zeek_tsv_stream,
                 )
             elif parser is parse_syslog_record:
