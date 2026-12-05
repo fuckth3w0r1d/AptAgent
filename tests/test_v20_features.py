@@ -58,6 +58,7 @@ from submission_agent.schema import (
     NormalizedEvent,
     ip_class,
     is_benign_infra_domain,
+    is_tenant_cloud_domain,
 )
 from submission_agent.tools.basket import EvidenceBasket
 from submission_agent.tools.forensic_tools import ForensicToolbox
@@ -191,7 +192,7 @@ def _make_state(
 
 class TestV20Features(unittest.TestCase):
     def test_defense1_baseline_21_scenario_monotonic_and_prior_archive(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v20")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
         tpl_h = hash_template("v20_grid_template")
         lcnt_grid = (1, 2, 3, 5, 8, 12, 16, 25, 30, 40)
         for avg_other in (1, 2, 4):
@@ -245,8 +246,8 @@ class TestV20Features(unittest.TestCase):
             num_online_scenarios=21,
             num_prior_scenarios=3,
             prior_df={tpl_h: 2},
-            online_df={tpl_h: 4},
-            online_total={tpl_h: 11},
+            online_df={tpl_h: 5},
+            online_total={tpl_h: 14},
             per_scenario_counts={"sc0": {tpl_h: 2}},
             modality_online_df={"sysmon": 21},
             per_scenario_modalities={"sc0": {"sysmon"}},
@@ -288,7 +289,7 @@ class TestV20Features(unittest.TestCase):
         with gzip.open(DEFAULT_PRIOR_PATH, "rt", encoding="utf-8") as handle:
             raw_prior = json.load(handle)
         self.assertIsInstance(raw_prior, dict)
-        self.assertEqual(set(raw_prior.keys()), {"num_scenarios", "df", "image_df"})
+        self.assertEqual(set(raw_prior.keys()), {"num_scenarios", "df", "image_df", "family_scenarios"})
 
     def test_defense1_graph_builder_schema_and_templates(self) -> None:
         for tenant_suffix in (
@@ -299,9 +300,11 @@ class TestV20Features(unittest.TestCase):
             ".azureedge.net",
             ".googleapis.com",
         ):
-            self.assertNotIn(tenant_suffix, BENIGN_INFRA_DOMAIN_SUFFIXES)
-            self.assertFalse(is_benign_infra_domain(f"bucket.s3{tenant_suffix}"))
+            self.assertIn(tenant_suffix, BENIGN_INFRA_DOMAIN_SUFFIXES)
+            self.assertTrue(is_benign_infra_domain(f"bucket.s3{tenant_suffix}"))
+            self.assertTrue(is_tenant_cloud_domain(f"bucket.s3{tenant_suffix}"))
         self.assertTrue(is_benign_infra_domain("update.microsoft.com"))
+        self.assertFalse(is_tenant_cloud_domain("update.microsoft.com"))
 
         self.assertEqual(_port_bucket("4444"), "hi:4444")
         self.assertEqual(_port_bucket("1337"), "hi:1337")
@@ -385,6 +388,7 @@ class TestV20Features(unittest.TestCase):
             online_entity_df={ent_h: 3},
             per_scenario_entities={"v20-ext": {ent_h: 200}},
         )
+        g_ext.ext_ip_bare_access.add(c2_ip)
         self.assertTrue(g_ext.is_rare_ext_ip(c2_ip))
         g_ext.baseline.online_entity_df[ent_h] = 6
         self.assertFalse(g_ext.is_rare_ext_ip(c2_ip))
@@ -771,11 +775,18 @@ class TestV20Features(unittest.TestCase):
         g_coh.slow_causal_host_links = [
             {"src_host": "app2-alias", "dst_host": "DC-01.corp.local", "type": "slow_ad_session"}
         ]
-        kept, pruned = filter_host_cohesion(
+        kept_no_src, _ = filter_host_cohesion(
             g_coh,
             ["e-wks", "e-app", "e-app2", "e-db", "e-dc", "e-noise"],
         )
-        for pid in ("e-wks", "e-app", "e-app2", "e-db", "e-dc"):
+        self.assertIn("e-wks", kept_no_src)
+        self.assertNotIn("e-app", kept_no_src)
+
+        kept, pruned = filter_host_cohesion(
+            g_coh,
+            ["e-wks", "e-mid", "e-app", "e-app2", "e-db", "e-dc", "e-noise"],
+        )
+        for pid in ("e-wks", "e-mid", "e-app", "e-app2", "e-db", "e-dc"):
             self.assertIn(pid, kept)
         self.assertNotIn("e-noise", kept)
         self.assertEqual(pruned, {"printer-99"})
@@ -853,15 +864,15 @@ class TestV20Features(unittest.TestCase):
 
         with mock.patch.object(st.router, "call_structured", side_effect=_fake_triage):
             triage_node(st)
-        self.assertEqual(len(triage_calls), 4)
+        self.assertEqual(len(triage_calls), 3)
         called_mdls = [m for m, _, _ in triage_calls]
-        self.assertEqual(called_mdls.count("deepseek-v4.1-flash"), 2)
+        self.assertEqual(called_mdls.count("deepseek-v4.1-flash"), 1)
         self.assertIn("hy4-flash", called_mdls)
         self.assertIn("glm-5.3-flash", called_mdls)
         self.assertNotIn("glm-5.3", called_mdls)
         self.assertNotIn("hy4", called_mdls)
         ds_efforts = sorted(e for m, e, _ in triage_calls if m == "deepseek-v4.1-flash")
-        self.assertEqual(ds_efforts, ["none", "none"])
+        self.assertEqual(ds_efforts, ["none"])
 
         fb_adj = router.pick_fallback_model(
             "adjudicator",
@@ -1284,7 +1295,7 @@ class TestV20Features(unittest.TestCase):
 
         with mock.patch.object(st_lock.router, "call_structured", side_effect=_fake_adj_excl_locked):
             adjudicate_node(st_lock)
-        self.assertIn("w-ev1", st_lock.final_confirmed_ids)
+        self.assertNotIn("w-ev1", st_lock.final_confirmed_ids)
 
         inv_msgs = build_investigator_initial_messages(
             graph=g_weak,
@@ -1502,7 +1513,7 @@ class TestV20Features(unittest.TestCase):
             )
             sim = simulate_log_to_five_model_platform([sim_log], num_scenarios=1)
             self.assertEqual(sim["completion_tokens"], 1000)
-            self.assertEqual(sim["projected_21_completion_tokens"], (400 + 200 + 1200 + 1200) * 21)
+            self.assertEqual(sim["projected_21_completion_tokens"], (400 + 900 + 900 + 200) * 21)
         finally:
             if tmp_sim.exists():
                 shutil.rmtree(tmp_sim)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,9 +48,25 @@ class InvestigationLedger:
     def add_counter_evidence(self, item: CounterEvidence) -> None:
         self.counter_evidence.append(item)
 
-    def add_causal_link(self, link: CausalLinkClaim) -> None:
-        src = (link.src_host or "").strip().lower().split(".", 1)[0]
-        dst = (link.dst_host or "").strip().lower().split(".", 1)[0]
+    def add_causal_link(
+        self,
+        link: CausalLinkClaim,
+        *,
+        ip_resolver: Callable[[str, float | None], str] | None = None,
+    ) -> None:
+        raw_src = (link.src_host or "").strip().lower()
+        raw_dst = (link.dst_host or "").strip().lower()
+        if ip_resolver is not None:
+            if raw_src and raw_src.count(".") == 3 and all(p.isdigit() for p in raw_src.split(".")):
+                resolved_src = ip_resolver(raw_src, None)
+                if resolved_src:
+                    raw_src = resolved_src.strip().lower()
+            if raw_dst and raw_dst.count(".") == 3 and all(p.isdigit() for p in raw_dst.split(".")):
+                resolved_dst = ip_resolver(raw_dst, None)
+                if resolved_dst:
+                    raw_dst = resolved_dst.strip().lower()
+        src = raw_src.split(".", 1)[0]
+        dst = raw_dst.split(".", 1)[0]
         if not src or not dst or src == dst:
             return
         self.causal_links.append(

@@ -91,7 +91,7 @@ def find_companion_clusters(
         if cand.cadence_tag == "PERIODIC_BG" and cand.max_rule_score < 0.90:
             continue
         cand_core = cluster_core_ids(cand)
-        if not cand_core or len(cand_core) > 60:
+        if not cand_core or len(cand_core) > 120:
             continue
         if not any(h in compromised_hosts for h in cand.hosts):
             continue

@@ -5,7 +5,7 @@ import time
 from collections import Counter
 
 from submission_agent.context.assembler import build_triage_messages
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, model_family
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import run_parallel_slots
 from submission_agent.orchestration.state import InvestigationState, TriageOutcome
@@ -17,16 +17,15 @@ logger = get_logger("aptagent.orchestration.triage")
 def _select_triage_k(state: InvestigationState) -> int:
     rem_s = state.remaining_seconds()
     rem_b = state.remaining_budget()
-    if state.tier == 1 and rem_s > 65.0 and rem_b >= 0.08:
-        return 4
-    if state.tier <= 2 and rem_s > 50.0 and rem_b >= 0.06:
+    if state.tier <= 2 and rem_s > 45.0 and rem_b >= 0.05:
         return 3
-    if state.tier <= 3 and rem_s > 35.0 and rem_b >= 0.03:
+    if state.tier <= 3 and rem_s > 30.0 and rem_b >= 0.025:
         return 2
     return 1
 
 
 def triage_node(state: InvestigationState) -> InvestigationState:
+    state.refresh_tier()
     graph = state.graph
     basket = state.basket
     toolbox = state.toolbox
@@ -68,11 +67,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
                 )
             )
 
-    fam_seq = (
-        [FAMILY_DEEPSEEK, FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
-        if k >= 4
-        else [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
-    )
+    fam_seq = [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
     panel = router.pick_diverse_panel(
         "triage",
         count=k,
@@ -81,21 +76,16 @@ def triage_node(state: InvestigationState) -> InvestigationState:
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 75.0,
+        time.monotonic() + 55.0,
     )
     valid_cids = set(basket.visible_cluster_ids)
 
     def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
         mdl = panel[slot_idx] if slot_idx < len(panel) else None
-        fam = model_family(mdl or "")
-        if fam == FAMILY_DEEPSEEK:
-            eff = "none"
-            max_toks = 2048
-        else:
-            eff = "low"
-            max_toks = 4096
+        eff = "none"
+        max_toks = 3072
         slot_msgs = slot_messages[slot_idx] if slot_idx < len(slot_messages) else shared_msgs
-        wait_cap = 48.0 if "glm-5.3-flash" in (mdl or "").lower() else 58.0
+        wait_cap = 42.0 if "glm-5.3-flash" in (mdl or "").lower() else 35.0
         est_c = router.estimate_call_cost(mdl, slot_msgs, effort=eff, max_tokens=max_toks) if mdl else 0.02
         slot_reserve = state.reserve_up_to(est_c)
         try:

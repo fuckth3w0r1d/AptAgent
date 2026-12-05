@@ -5,13 +5,21 @@ from dataclasses import dataclass
 from urllib.parse import unquote_plus
 
 from submission_agent.detectors.ta_semantics import (
+    DCSYNC_GUIDS,
+    EXFIL_CONN_ASYM_MIN_BYTES,
+    EXFIL_CONN_LARGE_BYTES,
+    EXFIL_HTTP_POST_MIN_BYTES,
+    LSASS_SAFE_PROCS,
+    PRIV_GROUP_TOKENS,
     has_external_ip,
     has_external_url_or_ip,
     is_benign_ops_ps_wrapper,
     is_defender_5007_impair,
     is_external_ps_post_exfil,
+    is_kerberoast_candidate_spn,
     is_masqueraded_orig_name,
     is_same_appdata_bundle,
+    parse_access_mask,
 )
 from submission_agent.schema import (
     CandidateHit,
@@ -51,8 +59,20 @@ _SUSPICIOUS_WEB_URI_RE = re.compile(
     re.IGNORECASE,
 )
 _SUSPICIOUS_DLL_PATH_RE = re.compile(
-    r"(?:\\users\\|\\temp\\|\\appdata\\|\\programdata\\|\\public\\|\\downloads\\).*\.dll$",
+    r"(?:/users/|/temp/|/appdata/|/programdata/|/public/|/downloads/|/tmp/|/dev/shm/|/var/tmp/).*\.(?:dll|so)$",
     re.IGNORECASE,
+)
+_USER_DLL_APP_EXEMPT = (
+    "/vscode/",
+    "/microsoft vs code/",
+    "/teams/",
+    "/zoom/",
+    "/chrome/",
+    "/google/",
+    "/edge/",
+    "/slack/",
+    "/site-packages/",
+    "/python",
 )
 _JNA_TEMP_DLL_RE = re.compile(r"/appdata/local/temp/jna-\d+/jna\d+\.dll$", re.IGNORECASE)
 _SUSPICIOUS_LINUX_EXEC_PATH_RE = re.compile(
@@ -65,24 +85,12 @@ _CURL_UPLOAD_RE = re.compile(
     re.IGNORECASE,
 )
 _SCP_UPLOAD_RE = re.compile(
-    r"\b(?:scp|rsync)\b.*(?:\.(?:tar|gz|tgz|zip|7z|rar|sql|bak|dump|db)\b|/etc/shadow|/tmp/|/dev/shm/|/var/tmp/).*\b(?:\d{1,3}\.){3}\d{1,3}:",
+    r"\b(?:scp|rsync)\b.*(?:\.(?:tar|gz|tgz|zip|7z|rar|sql|bak|dump|db)\b|/etc/shadow|/tmp/|/dev/shm/|/var/tmp/).*\b(?:\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9.-]+\.[a-z]{2,}):",
     re.IGNORECASE,
 )
 _RCLONE_EXFIL_RE = re.compile(r"\brclone(?:\.exe)?\b.*\b(?:copy|sync|move)\b", re.IGNORECASE)
-_DCSYNC_GUIDS = (
-    "1131f6aa-9c07-11d1-f79f-00c04fc2dcd2",
-    "1131f6ad-9c07-11d1-f79f-00c04fc2dcd2",
-    "89e95b76-444d-4c62-991a-0facbeda640c",
-)
-_PRIV_GROUP_TOKENS = (
-    "domain admins",
-    "enterprise admins",
-    "administrators",
-    "schema admins",
-    "backup operators",
-    "account operators",
-    "remote desktop users",
-)
+_DCSYNC_GUIDS = DCSYNC_GUIDS
+_PRIV_GROUP_TOKENS = PRIV_GROUP_TOKENS
 _OFFICE_PARENTS = (
     "\\winword.exe",
     "\\excel.exe",
@@ -215,19 +223,15 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "C2_DNS_TUNNEL_SUSPICIOUS",
         "C2_BITS_EXTERNAL_TRANSFER",
         "EXEC_LINUX_SUDO_REMOTE_FETCH",
+        "PERSIST_MECHANISM",
+        "IMPAIR_FIREWALL_RULE_CHANGE",
         "RECON_WEB_SCAN_BURST",
         "RECON_NET_SCAN_BURST",
     }
 )
-_KERB_INFRA_SPN_PREFIXES = (
-    "host/",
-    "ldap/",
-    "cifs/",
-    "dns/",
-    "gc/",
-    "time/",
-    "wsman/",
-    "restrictedkrbhost/",
+_TUNNEL_PROXY_RE = re.compile(
+    r"\b(?:frpc|frps|chisel|ligolo|ngrok|cloudflared|gost|proxychains4?)\b",
+    re.IGNORECASE,
 )
 _SYS_BIN_OS_WRITERS = frozenset(
     {
@@ -292,6 +296,14 @@ _STANDARD_LINUX_SERVICES = frozenset(
         "mysql",
         "mariadb",
         "postgresql",
+        "redis",
+        "redis-server",
+        "tomcat",
+        "tomcat9",
+        "zabbix-agent",
+        "zabbix-agent2",
+        "php-fpm",
+        "kubelet",
         "docker",
         "containerd",
         "cron",
@@ -305,26 +317,6 @@ _STANDARD_LINUX_SERVICES = frozenset(
         "networkmanager",
     }
 )
-
-
-def is_kerberoast_candidate_spn(svc: str, user: str = "") -> bool:
-    s = (svc or "").strip().lower()
-    if not s or s.endswith("$") or s == "krbtgt" or s.startswith("krbtgt/"):
-        return False
-    if any(s.startswith(pfx) for pfx in _KERB_INFRA_SPN_PREFIXES):
-        return False
-    u = (user or "").strip().lower()
-    return not u.endswith("$")
-
-
-def _parse_access_mask(raw: str) -> int | None:
-    text = (raw or "").strip().lower()
-    if not text:
-        return None
-    try:
-        return int(text, 16) if text.startswith("0x") else int(text, 0)
-    except ValueError:
-        return None
 
 
 def _decode_url_twice(raw_url: str) -> str:
@@ -472,7 +464,7 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         score=0.92,
         tactics=("TA0002",),
         patterns=_rx(
-            r"(?:powershell|pwsh)(?:\.exe)?\b.*(?:frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b\s*\()",
+            r"(?:powershell|pwsh)(?:\.exe)?\b.*(?:frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b\s*\(|\|\s*iex\b)",
         ),
     ),
     UniversalRule(
@@ -488,6 +480,8 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\brundll32(?:\.exe)?\b.*(?:javascript:|comsvcs\.dll|url\.dll|advpack\.dll|davclnt\.dll\s*,\s*davsetcookie|\\temp\\|\\public\\|\\appdata\\)",
             r"\bwmic(?:\.exe)?\b.*(?:process\s+call\s+create|/format:\s*[\"']?https?://)",
             r"\binstallutil(?:\.exe)?\b.*(?:/u\b|/logfile=)",
+            r"\bmsiexec(?:\.exe)?\b.*(?:/i|/q)\s+https?://",
+            r"\b(?:forfiles|msbuild|odbcconf)(?:\.exe)?\b.*(?:/c\s+.*(?:cmd|powershell|mshta)|\.csproj\b|/a\s+\{)",
         ),
     ),
     UniversalRule(
@@ -537,7 +531,9 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\b(?:clear-eventlog|remove-eventlog|auditctl\s+-d|fltmc(?:\.exe)?\s+unload)\b",
             r"\bauditpol(?:\.exe)?\s+(?:/clear\b|/remove\b|/set\b.*:(?:disable|none)\b)",
             r"\bsystemctl\s+(?:stop|disable|mask)\s+(?:rsyslogd?|auditd|ufw|firewalld|falcon-sensor|defender)\b",
-            r"\b(?:iptables\s+-f|ufw\s+disable|setenforce\s+0)\b",
+            r"\b(?:iptables\s+-f|ufw\s+disable|nft\s+flush|setenforce\s+0)\b",
+            r"\b(?:set-netfirewallprofile|disable-netfirewallrule)\b",
+            r"(?:truncate\s+-s\s+0|cat\s+/dev/null\s*>|>\s+)/var/log/(?:auth|secure|syslog|messages|audit)",
         ),
     ),
     UniversalRule(
@@ -583,18 +579,22 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\bcrontab\b.*(?:/dev/shm/|/tmp/|/var/tmp/|curl\b|wget\b|base64\b)",
             r"/etc/ld\.so\.preload",
             r"(?:vim|vi|nano|tee|cp|mv|>)\s+[^\n]*/etc/systemd/system/[^\s]+\.service\b",
-            r"(?:tee|>>)\s+/etc/(?:crontab|cron\.d/\S+)\b",
+            r"(?:tee|>>|>)\s+/etc/(?:crontab|cron\.d/\S+|rc\.local)\b",
+            r"\b(?:register-scheduledtask|new-service)\b.*(?:powershell|cmd|wscript|mshta|rundll32|\\temp\\|\\public\\|\\appdata\\)",
+            r"\b(?:useradd|adduser)\b.*(?:-o\s+-u\s+0|-G\s*(?:sudo|wheel|root)\b)",
         ),
     ),
     UniversalRule(
         rule_id="PRIV_LINUX_ESCALATION",
-        reason="Linux SUID bit, sudoers tampering, or privileged group addition",
+        reason="Linux SUID bit, capabilities, container escape, sudoers tampering, or privileged group addition",
         score=0.88,
         tactics=("TA0004", "TA0003"),
         patterns=_rx(
             r"\bchmod\s+(?:u\+s|\+s|47[57][57])\b",
             r"(?:>>|tee)\s+/etc/sudoers(?:\.d/\S+)?\b",
             r"\busermod\b.*-a?G\s*(?:sudo|wheel|root)\b",
+            r"\bsetcap\b.*cap_(?:setuid|sys_admin|sys_ptrace|dac_override)",
+            r"\b(?:nsenter\s+--?t\s+1|docker\s+run\b.*-v\s+/:/\S+.*--privileged)\b",
         ),
     ),
     UniversalRule(
@@ -603,12 +603,13 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
         score=0.90,
         tactics=("TA0008", "TA0002"),
         patterns=_rx(
-            r"\b(?:psexec(?:64)?|paexec|wmiexec|smbexec|atexec|evil-winrm)(?:\.exe|\.py)?\b",
+            r"\b(?:psexec(?:64)?|paexec|wmiexec|smbexec|atexec|evil-winrm|impacket|crackmapexec)(?:\.exe|\.py)?\b",
             r"\bnet(?:\.exe)?\s+use\s+\\\\[^\\\s]+\\(?:admin\$|c\$|ipc\$)(?=$|\s|\\)",
             r"\bwinrs(?:\.exe)?\s+-r:",
             r"\bwmic(?:\.exe)?\s+/node:[^\s]+\s+process\s+call\s+create\b",
             r"\bschtasks(?:\.exe)?\s+/create\b.*/s\s+[^\s]+",
             r"\bsc(?:\.exe)?\s+\\\\[^\\\s]+\s+(?:create|config|start)\b",
+            r"\binvoke-cimmethod\b.*-computername\b",
         ),
     ),
     UniversalRule(
@@ -738,30 +739,13 @@ def _eval_process_access_and_thread(event: NormalizedEvent) -> list[CandidateHit
     if et in {"Sysmon:10", "eCAR:PROCESS:OPEN"}:
         tgt_low = event.target_path.lower()
         acc = str(event.extra.get("GrantedAccess") or event.extra.get("granted_access") or event.extra.get("access_mask") or "").lower()
-        mask = _parse_access_mask(acc)
+        mask = parse_access_mask(acc)
         img_low = event.image_path.lower()
         if (
             tgt_low.endswith("lsass.exe")
             and mask is not None
-            and (mask & 0x0010) != 0
-            and not any(
-                safe in img_low
-                for safe in (
-                    "\\windows\\system32\\svchost.exe",
-                    "\\windows\\system32\\csrss.exe",
-                    "\\windows\\system32\\wininit.exe",
-                    "\\windows\\system32\\services.exe",
-                    "\\windows\\system32\\lsass.exe",
-                    "\\windows\\system32\\taskmgr.exe",
-                    "\\windows\\system32\\werfault.exe",
-                    "\\windows\\system32\\lsm.exe",
-                    "\\windows\\system32\\wbem\\wmiprvse.exe",
-                    "\\windows\\sysmon.exe",
-                    "\\windows\\sysmon64.exe",
-                    "\\programdata\\microsoft\\windows defender\\",
-                    "\\program files\\windows defender\\",
-                )
-            )
+            and ((mask & 0x0010) != 0 or (mask & 0x0040) != 0)
+            and not any(safe in img_low for safe in LSASS_SAFE_PROCS)
         ):
             return [_hit(event, "CRED_LSASS_ACCESS", 0.93, ("TA0006",), f"Suspicious LSASS memory access ({acc}) by {event.image_path}")]
         return []
@@ -916,6 +900,19 @@ def _eval_windows_telemetry(event: NormalizedEvent) -> list[CandidateHit] | None
         return [_hit(event, "IMPAIR_AUDIT_POLICY_4719", 0.85, ("TA0112",), "System audit policy modified (Event 4719)")]
 
     if et in {"WinSec:4946", "WinSec:4947", "WinSec:4948", "WinSec:4950"}:
+        fw_blob = f"{event.target_path} {event.extra.get('SettingType', '')} {event.extra.get('SettingValue', '')} {event.extra.get('ApplicationPath', '')} {event.summary}".lower()
+        is_disable_profile = "enablefirewall" in fw_blob and ("=0" in fw_blob.replace(" ", "") or "disable" in fw_blob or "off" in fw_blob)
+        is_susp_app_rule = any(tok in fw_blob for tok in ("\\temp\\", "\\public\\", "\\appdata\\", "\\programdata\\", "/tmp/"))
+        if is_disable_profile or is_susp_app_rule:
+            return [_hit(event, "IMPAIR_FIREWALL_RULE_CHANGE", 0.84, ("TA0112",), f"Suspicious Windows Firewall rule/profile modification ({et}): {event.target_path[:100]}")]
+        return []
+
+    if et == "WinTS:1149":
+        src_cls = ip_class(event.src_ip)
+        if src_cls == "ext":
+            return [_hit(event, "INIT_EXT_WIN_LOGON", 0.84, ("TA0001",), f"External RDP authentication (WinTS:1149) from {event.src_ip} for {event.user}")]
+        if src_cls == "int":
+            return [_hit(event, "LATERAL_RDP_LOGON", 0.80, ("TA0008",), f"Internal RDP authentication (WinTS:1149) from {event.src_ip} for {event.user}")]
         return []
 
     if et in {"WinDef:1116", "WinDef:1117"}:
@@ -1063,10 +1060,12 @@ def _eval_file_and_module_rules(event: NormalizedEvent) -> list[CandidateHit] | 
         tgt_slash = norm_path(event.target_path)
         img_slash = norm_path(event.image_path)
         is_pf_jna = img_slash.startswith(("c:/program files/", "c:/program files (x86)/")) and bool(_JNA_TEMP_DLL_RE.search(tgt_slash))
+        is_exempt_app = any(tok in tgt_slash for tok in _USER_DLL_APP_EXEMPT) and is_same_appdata_bundle(event.image_path, event.target_path)
         if (
-            _SUSPICIOUS_DLL_PATH_RE.search(event.target_path)
+            _SUSPICIOUS_DLL_PATH_RE.search(tgt_slash)
             and "\\programdata\\microsoft\\windows defender\\" not in tgt_low
             and not is_pf_jna
+            and not is_exempt_app
             and not is_same_appdata_bundle(event.image_path, event.target_path)
         ):
             return [_hit(event, "EVASION_USER_PATH_DLL_LOAD", 0.80, ("TA0005",), f"DLL loaded from user-writable path: {event.target_path}")]
@@ -1088,9 +1087,15 @@ def _eval_network_and_web_rules(event: NormalizedEvent) -> list[CandidateHit] | 
         if src == "zeek_http" and event.action.upper() in {"POST", "PUT"} and ip_class(event.dst_ip) == "ext":
             req_len = safe_int(event.extra.get("request_body_len"))
             is_infra_dom = bool(event.domain and is_benign_infra_domain(event.domain))
-            if req_len >= 100_000 and not is_infra_dom:
+            if req_len >= EXFIL_HTTP_POST_MIN_BYTES and not is_infra_dom:
                 out.append(_hit(event, "EXFIL_HTTP_POST_UPLOAD", 0.84, ("TA0010",), f"Large external HTTP {event.action.upper()} upload ({req_len} bytes) to {event.dst_ip}:{event.dst_port}"))
         return out
+
+    if src == "web_error":
+        sum_low = (event.summary or "").lower()
+        if any(tok in sum_low for tok in ("webshell", "${jndi:", "cmd.exe", "/bin/sh", "/bin/bash", "eval(", "system(")):
+            return [_hit(event, "INIT_WEB_EXPLOIT_OR_SHELL", 0.85, ("TA0001",), f"Suspicious web error exploit indicator: {event.summary[:120]}")]
+        return []
 
     if src == "zeek_files":
         fsrc = str(event.extra.get("source") or "").strip().lower()
@@ -1113,18 +1118,19 @@ def _eval_network_and_web_rules(event: NormalizedEvent) -> list[CandidateHit] | 
             resp_bytes = safe_int(event.extra.get("resp_bytes")) or safe_int(event.extra.get("resp_ip_bytes"))
             is_infra_dom = bool(event.domain and is_benign_infra_domain(event.domain))
             if not is_infra_dom:
-                if orig_bytes >= 5_000_000:
+                if orig_bytes >= EXFIL_CONN_LARGE_BYTES:
                     out.append(_hit(event, "EXFIL_LARGE_EXT_UPLOAD", 0.84, ("TA0010",), f"Large external outbound transfer ({orig_bytes} bytes) to {event.dst_ip}:{event.dst_port}"))
-                elif orig_bytes >= 1_000_000 and orig_bytes >= 5 * max(resp_bytes, 1):
+                elif orig_bytes >= EXFIL_CONN_ASYM_MIN_BYTES and orig_bytes >= 5 * max(resp_bytes, 1):
                     out.append(_hit(event, "EXFIL_HIGH_RATIO_EXT_UPLOAD", 0.82, ("TA0010",), f"Asymmetric high-upload external transfer ({orig_bytes}B out / {resp_bytes}B in) to {event.dst_ip}:{event.dst_port}"))
-        if event.dst_port in _SUSPICIOUS_C2_PORTS and ip_class(event.dst_ip) in {"int", "ext"}:
+        d_cls = ip_class(event.dst_ip)
+        if event.dst_port in _SUSPICIOUS_C2_PORTS and d_cls == "ext":
             out.append(_hit(event, "C2_SUSPICIOUS_PORT", 0.86, ("TA0011",), f"Connection to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}"))
         return out
 
     if et == "eCAR:FLOW:CONNECT" and ip_class(event.dst_ip) == "ext":
         bytes_sent = safe_int(event.extra.get("bytes_sent"))
         is_infra_dom = bool(event.domain and is_benign_infra_domain(event.domain))
-        if bytes_sent >= 5_000_000 and not is_infra_dom:
+        if bytes_sent >= EXFIL_CONN_LARGE_BYTES and not is_infra_dom:
             return [_hit(event, "EXFIL_LARGE_EXT_UPLOAD", 0.84, ("TA0010",), f"Large external outbound flow ({bytes_sent} bytes) to {event.dst_ip}:{event.dst_port}")]
         return []
 
@@ -1189,8 +1195,11 @@ def _eval_process_creation_rules(event: NormalizedEvent) -> list[CandidateHit]:
                 is_benign_winrm_wrapper = True
         if not is_benign_winrm_wrapper:
             hits.append(_hit(event, "LATERAL_WMI_WINRM_CHILD", 0.88, ("TA0008", "TA0002"), f"Remote WinRM host (wsmprovhost.exe) spawned shell: {event.image_path}"))
-    elif pimg_base == "wmiprvse.exe" and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe"}:
-        hits.append(_hit(event, "LATERAL_WMI_CHILD", 0.86, ("TA0002", "TA0008"), f"WMI provider host (wmiprvse.exe) spawned shell: {event.image_path}"))
+    elif pimg_base == "wmiprvse.exe" and (
+        img_base in {"powershell.exe", "pwsh.exe", "cmd.exe", "rundll32.exe", "mshta.exe", "regsvr32.exe"}
+        or any(tok in img_low for tok in ("\\temp\\", "\\public\\", "\\appdata\\", "\\programdata\\"))
+    ):
+        hits.append(_hit(event, "LATERAL_WMI_CHILD", 0.86, ("TA0002", "TA0008"), f"WMI provider host (wmiprvse.exe) spawned shell/payload: {event.image_path}"))
     elif pimg_base == "mmc.exe" and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "mshta.exe"}:
         hits.append(_hit(event, "LATERAL_DCOM_CHILD", 0.84, ("TA0008", "TA0002"), f"DCOM host (mmc.exe) spawned shell/script: {event.image_path}"))
     elif pimg_base == "scrcons.exe" and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "mshta.exe"}:
@@ -1204,9 +1213,12 @@ def _eval_process_creation_rules(event: NormalizedEvent) -> list[CandidateHit]:
 
     if any(
         w in pimg_low
-        for w in ("\\w3wp.exe", "\\httpd.exe", "\\nginx.exe", "\\tomcat", "/httpd", "/nginx", "/apache2", "php-fpm")
-    ) and any(sh in img_low for sh in ("cmd.exe", "powershell.exe", "pwsh.exe", "/sh", "/bash", "/dash", "whoami", "net.exe")):
-        hits.append(_hit(event, "EXEC_WEBSHELL_CHILD", 0.93, ("TA0002", "TA0001"), f"Web server spawned shell/command process: {event.image_path}"))
+        for w in ("\\w3wp.exe", "\\httpd.exe", "\\nginx.exe", "\\tomcat", "/httpd", "/nginx", "/apache2", "php-fpm", "/gunicorn", "/uwsgi", "/node", "/java")
+    ) and any(
+        sh in img_low
+        for sh in ("cmd.exe", "powershell.exe", "pwsh.exe", "/sh", "/bash", "/dash", "whoami", "net.exe", "/curl", "/wget", "/nc", "python")
+    ):
+        hits.append(_hit(event, "EXEC_WEBSHELL_CHILD", 0.93, ("TA0002", "TA0001"), f"Web/app server spawned shell/command process: {event.image_path}"))
 
     if any(op in pimg_low for op in _OFFICE_PARENTS) and any(
         img_low.endswith(ch) or f"\\{ch}" in img_low for ch in _SCRIPT_CHILDREN
@@ -1241,10 +1253,13 @@ def _eval_command_rules(event: NormalizedEvent, cmd_text: str) -> list[Candidate
 
     if (
         (_CURL_UPLOAD_RE.search(cmd_text) and (has_external_url_or_ip(cmd_text) or bool(_SENSITIVE_EXFIL_FILE_RE.search(cmd_text))))
-        or (_SCP_UPLOAD_RE.search(cmd_text) and has_external_ip(cmd_text))
+        or _SCP_UPLOAD_RE.search(cmd_text)
         or _RCLONE_EXFIL_RE.search(cmd_text)
     ):
         hits.append(_hit(event, "EXFIL_CMD_UPLOAD", 0.89, ("TA0010",), f"Command-line file upload/exfiltration: {cmd_text[:110]}"))
+
+    if _TUNNEL_PROXY_RE.search(cmd_text):
+        hits.append(_hit(event, "C2_TUNNEL_PROXY_TOOL", 0.87, ("TA0011",), f"C2 tunneling or proxy utility invoked: {cmd_text[:110]}"))
 
     if (
         (_WEBDAV_MOUNT_CMD_RE.search(cmd_text) and has_external_url_or_ip(cmd_text))

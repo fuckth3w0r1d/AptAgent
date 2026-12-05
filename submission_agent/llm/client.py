@@ -31,6 +31,9 @@ _EXPECTED_JSON_KEYS = frozenset(
         "action",
         "calls",
         "verdict",
+        "risk_level",
+        "suspect_benign_clusters",
+        "suspect_bystander_atoms",
         "selected_clusters",
         "confirmed_clusters",
         "tactics",
@@ -38,6 +41,7 @@ _EXPECTED_JSON_KEYS = frozenset(
         "confirmed_physical_ids",
         "ta_physical_ids",
         "exclude_processes",
+        "exclude_atom_ids",
     }
 )
 _UNSUPPORTED_MODEL_RE = re.compile(
@@ -137,6 +141,8 @@ class OpenAICompatClient:
         self._state_lock = threading.Lock()
         self._inflight_cond = threading.Condition()
         self._max_inflight = max(1, int(max_inflight_requests))
+        self._initial_max_inflight = self._max_inflight
+        self._inflight_success_streak = 0
         self._inflight_count = 0
         self.unavailable_models: set[str] = set()
         self._model_succeeded: set[str] = set()
@@ -168,11 +174,23 @@ class OpenAICompatClient:
         m = _CONCURRENT_LIMIT_RE.search(detail)
         parsed_limit = int(m.group(1)) if m else 0
         with self._inflight_cond:
+            self._inflight_success_streak = 0
             prev = self._max_inflight
             new_lim = max(1, min(prev, parsed_limit)) if parsed_limit >= 1 else max(2, prev // 2)
             if new_lim < prev:
                 self._max_inflight = new_lim
                 logger.info("Adaptive LLM concurrency reduced: %d -> %d", prev, new_lim)
+
+    def _record_inflight_success(self) -> None:
+        with self._inflight_cond:
+            self._inflight_success_streak += 1
+            if self._inflight_success_streak >= 10:
+                self._inflight_success_streak = 0
+                if self._max_inflight < self._initial_max_inflight:
+                    prev = self._max_inflight
+                    self._max_inflight += 1
+                    logger.info("Adaptive LLM concurrency recovered: %d -> %d", prev, self._max_inflight)
+                    self._inflight_cond.notify()
 
     def is_model_unavailable(self, model_name: str) -> bool:
         key = model_name.strip().lower()
@@ -382,7 +400,7 @@ class OpenAICompatClient:
                     elif cur_effort == "low" and "glm-5.3-flash" in model_key:
                         empty_reason_cap = max(10000, min(14000, int(max_tokens * 2.5)))
                     elif cur_effort == "low":
-                        empty_reason_cap = max(16000, min(24000, int(max_tokens * 4.0)))
+                        empty_reason_cap = max(12000, min(16000, int(max_tokens * 3.0)))
                     elif cur_effort == "medium":
                         empty_reason_cap = max(16000, min(24000, int(max_tokens * 3.5)))
                     else:
@@ -435,6 +453,7 @@ class OpenAICompatClient:
                         self._model_succeeded.add(model_key)
                         self._channel_fail_counts.pop(model_key, None)
                     self._reset_timeout_streak(model)
+                    self._record_inflight_success()
                     logger.info(
                         "LLM ok: role=%s model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
                         role_tag,
@@ -577,7 +596,8 @@ class OpenAICompatClient:
                         scenario_name=scenario_name,
                     )
                     settled = True
-                    self._record_timeout_for_cooling(model, sse_empty_guard=(err.content_chars == 0))
+                    if "empty reasoning cap" not in str(err).lower():
+                        self._record_timeout_for_cooling(model, sse_empty_guard=(err.content_chars == 0))
                     logger.warning(
                         "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
                         role_tag,
@@ -1033,7 +1053,7 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     if direct is not None and _has_expected_json_key(direct):
         return direct
 
-    for match in _JSON_BLOCK_RE.finditer(stripped):
+    for match in reversed(list(_JSON_BLOCK_RE.finditer(stripped))):
         parsed = _try_parse_json_dict(match.group(1))
         if parsed is not None and _has_expected_json_key(parsed):
             return parsed

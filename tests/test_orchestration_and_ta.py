@@ -307,6 +307,7 @@ class TestOrchestrationAndTA(unittest.TestCase):
                 StructuredCallResult(ok=True, data={"verdict": "attack", "confirmed_clusters": ["C001"]}, response=dummy_resp),
                 StructuredCallResult(ok=True, data={"verdict": "benign"}, response=dummy_resp),
                 StructuredCallResult(ok=True, data={"verdict": "benign"}, response=dummy_resp),
+                StructuredCallResult(ok=True, data={"verdict": "benign"}, response=dummy_resp),
             ],
         ):
             adjudicate_node(state_disp)

@@ -14,7 +14,10 @@ from submission_agent.env.models import (
     normalize_pattern_cmd,
 )
 from submission_agent.env.templates import normalize_text
-from submission_agent.env.witness_extractor import classify_process_events
+from submission_agent.env.witness_extractor import (
+    build_cluster_action_atoms,
+    classify_process_events,
+)
 from submission_agent.schema import (
     LATERAL_PORTS,
     CandidateHit,
@@ -223,6 +226,22 @@ def build_cluster_card(
 
     if not highlights:
         highlights.append(evs[0].summary[:140])
+    if len(evs) > 1:
+        best_rule_ev = max(
+            evs,
+            key=lambda e: (
+                max((h.score for h in graph.rule_hits_by_id.get(e.physical_id, ())), default=0.0),
+                e.timestamp or 0.0,
+            ),
+        )
+        if graph.rule_hits_by_id.get(best_rule_ev.physical_id):
+            br_piece = f"{best_rule_ev.event_type}:{best_rule_ev.summary[:100]}"
+            if br_piece not in highlights:
+                highlights.append(br_piece)
+        tail_ev = evs[-1]
+        tail_piece = f"latest={tail_ev.event_type}:{tail_ev.summary[:90]}"
+        if tail_ev.summary and tail_ev.summary[:60] not in " ".join(highlights):
+            highlights.append(tail_piece)
     if not sig_parts:
         sig_parts.append(normalize_text(evs[0].summary, host=evs[0].host, user=evs[0].user, max_len=100))
 
@@ -308,11 +327,13 @@ def build_cluster_card(
         if total_ev_count is not None and total_ev_count > len(evs)
         else str(len(evs))
     )
-    card = (
+    head_meta = (
         f"[{cluster_id}] ts={ts_start}{dur_str} host={host_str} evts={evts_str}"
-        f"{user_str}{score_str} src={mod_str}{ip_str}{img_str}{login_str}{rule_str} | "
-        + " ; ".join(highlights[:5])
+        f"{user_str}{score_str} src={mod_str}{ip_str}{img_str}{login_str}{rule_str}"
     )
+    hl_budget = max(80, 640 - len(head_meta) - 3)
+    hl_text = " ; ".join(highlights[:5])[:hl_budget]
+    card = f"{head_meta} | {hl_text}"
     signature = ",".join(sorted(hosts)) + "|" + "||".join(sorted(set(sig_parts))[:4])
     return signature, card[:640]
 
@@ -426,7 +447,7 @@ def materialize_cluster(
     distinct_rules = len({h.rule_id for h in uniq_hits})
     has_cross_source = len(modalities) >= 2
     has_ext_flow = any(
-        (e.event_type == "eCAR:FLOW:CONNECT" or e.source_type.startswith("zeek_"))
+        (e.event_type in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or e.source_type.startswith("zeek_"))
         and ip_class(e.dst_ip) == "ext"
         for e in core_evs
     )
@@ -463,7 +484,7 @@ def materialize_cluster(
     )
     ext_ips, ext_domains, has_self_signed, has_bare_tls, search_text = build_cluster_member_index(core_evs)
 
-    return EntityCluster(
+    cluster_obj = EntityCluster(
         cluster_id=cluster_id,
         hosts=hosts,
         start_ts=min(ts_vals) if ts_vals else None,
@@ -491,6 +512,8 @@ def materialize_cluster(
         has_bare_ip_tls=has_bare_tls,
         search_text=search_text,
     )
+    cluster_obj.action_atoms = build_cluster_action_atoms(graph, cluster_obj)
+    return cluster_obj
 
 
 def dedupe_and_rank_clusters(
@@ -516,7 +539,8 @@ def dedupe_and_rank_clusters(
         is_c2_beacon_like = any(
             m.has_self_signed_ip_cert
             or m.has_bare_ip_tls
-            or any(graph.is_rare_ext_ip(ip) for ip in m.ext_ips)
+            or m.max_rule_score >= 0.85
+            or any(h.rule_id == "C2_PERIODIC_BEACONING" for h in m.rule_hits)
             for m in group
         )
         if cadence_tag == "PERIODIC_BG" and is_c2_beacon_like:
@@ -580,6 +604,29 @@ def dedupe_and_rank_clusters(
                     rep.has_bare_ip_tls,
                     rep.search_text,
                 ) = build_cluster_member_index(core_evs)
+                distinct_rules_rep = len({h.rule_id for h in rep.rule_hits})
+                has_ext_rep = any(
+                    (e.event_type in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or e.source_type.startswith("zeek_"))
+                    and ip_class(e.dst_ip) == "ext"
+                    for e in core_evs
+                )
+                has_proc_seed_rep = any(graph.procs[k].is_create_seed for k in rep.process_keys if k in graph.procs)
+                recomputed = (
+                    rep.max_rule_score * 2.4
+                    + distinct_rules_rep * 0.55
+                    + (1.45 if rep.has_novel_image else 0.0)
+                    + rep.max_novelty * 0.85
+                    + min(len(rep.process_keys), 6) * 0.30
+                    + min(len(rep.seed_ids), 10) * 0.08
+                    + (0.35 if len(rep.modalities) >= 2 else 0.0)
+                    + (0.20 if has_proc_seed_rep else 0.0)
+                    + (0.20 if has_ext_rep else 0.0)
+                    + (0.40 if len(rep.hosts) >= 2 else 0.0)
+                )
+                if not rep.core_witness_ids and rep.ambient_ids:
+                    recomputed *= 0.15
+                rep.score = round(recomputed, 4)
+                rep.action_atoms = build_cluster_action_atoms(graph, rep)
         if cadence_tag:
             rep.cadence_tag = cadence_tag
             if rep.max_rule_score < 0.85 and not rep.has_novel_image:
@@ -677,27 +724,27 @@ def build_cross_cluster_links(graph: ScenarioEntityGraph) -> None:
 
     for ip, group in clusters_by_ext_ip.items():
         if 2 <= len(group) <= 6:
-            for i in range(len(group)):
-                for j in range(i + 1, len(group)):
-                    a, b = group[i].cluster_id, group[j].cluster_id
-                    key = (min(a, b), max(a, b), f"ext_ip:{ip}")
-                    if key not in seen_edges:
-                        seen_edges.add(key)
-                        graph.cross_cluster_links.append(
-                            {"src": a, "dst": b, "type": "shared_rare_ext_ip", "indicator": ip}
-                        )
+            hub = group[0].cluster_id
+            for peer in group[1:5]:
+                b = peer.cluster_id
+                key = (min(hub, b), max(hub, b), f"ext_ip:{ip}")
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    graph.cross_cluster_links.append(
+                        {"src": hub, "dst": b, "type": "shared_rare_ext_ip", "indicator": ip}
+                    )
 
     for dom, group in clusters_by_ext_dom.items():
         if 2 <= len(group) <= 6:
-            for i in range(len(group)):
-                for j in range(i + 1, len(group)):
-                    a, b = group[i].cluster_id, group[j].cluster_id
-                    key = (min(a, b), max(a, b), f"ext_dom:{dom}")
-                    if key not in seen_edges:
-                        seen_edges.add(key)
-                        graph.cross_cluster_links.append(
-                            {"src": a, "dst": b, "type": "shared_rare_domain", "indicator": dom}
-                        )
+            hub = group[0].cluster_id
+            for peer in group[1:5]:
+                b = peer.cluster_id
+                key = (min(hub, b), max(hub, b), f"ext_dom:{dom}")
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    graph.cross_cluster_links.append(
+                        {"src": hub, "dst": b, "type": "shared_rare_domain", "indicator": dom}
+                    )
 
     for c in graph.clusters[:250]:
         for pkey in c.process_keys:

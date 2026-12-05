@@ -1,9 +1,18 @@
 from __future__ import annotations
 
 import re
+import statistics
 from collections import Counter, defaultdict
 
-from submission_agent.schema import CandidateHit, NormalizedEvent, ip_class, safe_int, short_user
+from submission_agent.schema import (
+    CandidateHit,
+    NormalizedEvent,
+    ip_class,
+    is_benign_infra_domain,
+    path_basename,
+    safe_int,
+    short_user,
+)
 
 _DYNAMIC_WEB_EXT_RE = re.compile(
     r"\.(?:php|jsp|jspx|asp|aspx|cgi|ashx|do|action)(?:$|\?)|/(?:api|admin|console|portal|shell|upload|cmd|exec)",
@@ -42,7 +51,7 @@ class AuthBruteToCompromiseDetector:
             return
         h = ev.host.lower()
         su = short_user(ev.user)
-        if ev.event_type == "WinSec:4625" or (
+        if ev.event_type in {"WinSec:4625", "WinSec:4771"} or (
             ev.source_type == "syslog"
             and ev.action.lower() == "sshd"
             and ev.extra.get("auth_outcome") == "failed"
@@ -69,10 +78,15 @@ class AuthBruteToCompromiseDetector:
                     prior_fails = [
                         (fts, fu, fpid)
                         for fts, fu, fpid in fails
-                        if 0.0 <= (s_ts - fts) <= self.window_seconds
+                        if 0.0 <= (s_ts - fts) <= max(self.window_seconds, 1800.0)
                     ]
                     same_user_fails = [item for item in prior_fails if s_user and item[1] == s_user]
-                    pool = same_user_fails if len(same_user_fails) >= 5 else prior_fails
+                    distinct_users = {u for _, u, _ in prior_fails if u}
+                    pool = (
+                        same_user_fails
+                        if len(same_user_fails) >= 5
+                        else (prior_fails if len(distinct_users) >= 5 or len(prior_fails) >= 6 else [])
+                    )
                     if len(pool) >= 5:
                         matched_chain = True
                         emitted_pairs.add((host, src_ip))
@@ -89,7 +103,7 @@ class AuthBruteToCompromiseDetector:
                                     rule_id="CRED_BRUTE_TO_COMPROMISE",
                                     score=0.90,
                                     tactics=("TA0006", "TA0001") if ip_class(src_ip) == "ext" else ("TA0006", "TA0008"),
-                                    reason=f"Brute-force ({len(pool)} failures) followed by successful login from {src_ip} on {host}",
+                                    reason=f"Brute-force/spray ({len(pool)} failures) followed by successful login from {src_ip} on {host}",
                                 )
                             )
                         break
@@ -245,7 +259,7 @@ class PersistenceInstallSequenceDetector:
 
 
 _RECON_SKIP_PORTS = frozenset({53, 67, 68, 123, 137, 138, 1900, 5353, 5355})
-_LOW_PORT_BURST_SKIP = frozenset({67, 68, 123, 137, 138, 1900, 5353, 5355})
+_LOW_PORT_BURST_SKIP = frozenset({67, 68, 80, 88, 123, 137, 138, 389, 443, 445, 636, 1900, 5353, 5355})
 _RECON_FAIL_STATES = frozenset({"S0", "REJ", "RSTO", "RSTR", "SH", "SHR"})
 
 
@@ -303,7 +317,7 @@ class ZeekReconBurstDetector:
             return any((win_start - 300.0) <= ats <= (win_end + self.anchor_window) for ats in ts_list)
 
         for (src_ip, dst_ip), rows in self._ext_to_int.items():
-            if len(rows) < 6 or len(rows) > 30:
+            if len(rows) < 6:
                 continue
             rows.sort(key=lambda x: (x[0], x[2]))
             best_win: list[tuple[float, int, str]] = []
@@ -318,7 +332,9 @@ class ZeekReconBurstDetector:
             if not _near_anchor(dst_ip, best_win[0][0], best_win[-1][0]):
                 continue
             ports = sorted({dp for _, dp, _ in best_win})
-            for _, _, pid in best_win[:12]:
+            step = max(1, len(best_win) // 10)
+            rep_rows = [best_win[i] for i in range(0, len(best_win), step)][:10]
+            for _, _, pid in rep_rows:
                 if pid in valid_pids and pid not in emitted:
                     emitted.add(pid)
                     hits.append(
@@ -484,7 +500,7 @@ class LotlDiscoveryBurstDetector:
                         deduped[ex_idx] = (old_ts, old_cat, pid, old_nov or is_nov)
                     elif is_nov and not old_nov:
                         deduped[ex_idx] = (old_ts, old_cat, old_pid, True)
-            if len(deduped) < 4 or len(deduped) > 30:
+            if len(deduped) < 4:
                 continue
             best_win: list[tuple[float, str, str, bool]] = []
             best_cats = 0
@@ -554,10 +570,20 @@ _RANSOM_SKIP_PATH_TOKENS = (
 )
 
 
+_ROUTINE_EXTS = frozenset(
+    {
+        ".txt", ".log", ".json", ".xml", ".yaml", ".yml", ".csv", ".md", ".py", ".js", ".ts",
+        ".css", ".html", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".docx", ".xlsx",
+        ".pptx", ".zip", ".tar", ".gz", ".exe", ".dll", ".so", ".o", ".pyc", ".class", ".tmp",
+        ".bak", ".sqlite", ".db",
+    }
+)
+
+
 class RansomwareFileBurstDetector:
     def __init__(self, *, window_seconds: float = 60.0) -> None:
         self.window_seconds = window_seconds
-        self._ops_by_proc: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
+        self._ops_by_proc: dict[tuple[str, str], list[tuple[float, str, str, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.timestamp is None or not ev.host:
@@ -571,10 +597,19 @@ class RansomwareFileBurstDetector:
         tgt_norm = tgt.replace("\\", "/")
         if not tgt_norm or any(tok in tgt_norm for tok in _RANSOM_SKIP_PATH_TOKENS):
             return
-        if not tgt_norm.endswith(_RANSOM_EXTS):
+        ext = ""
+        base = tgt_norm.rsplit("/", 1)[-1]
+        if "." in base:
+            ext = "." + base.rsplit(".", 1)[-1]
+        if not tgt_norm.endswith(_RANSOM_EXTS) and (
+            not ext
+            or ext in _ROUTINE_EXTS
+            or len(ext) > 16
+            or ev.event_type not in {"eCAR:FILE:RENAME", "eCAR:FILE:CREATE", "Sysmon:11"}
+        ):
             return
         proc_k = ev.pid or img_base or "-"
-        self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt_norm, ev.physical_id))
+        self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt_norm, ext, ev.physical_id))
 
     def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
         hits: list[CandidateHit] = []
@@ -582,19 +617,24 @@ class RansomwareFileBurstDetector:
         for (host, proc_k), rows in self._ops_by_proc.items():
             if len(rows) < 6:
                 continue
-            rows.sort(key=lambda x: (x[0], x[2]))
-            best_win: list[tuple[float, str, str]] = []
+            rows.sort(key=lambda x: (x[0], x[3]))
+            best_win: list[tuple[float, str, str, str]] = []
             left = 0
             for right in range(len(rows)):
                 while rows[right][0] - rows[left][0] > self.window_seconds:
                     left += 1
                 win = rows[left : right + 1]
-                ransom_cnt = len({t for _, t, _ in win})
-                if ransom_cnt >= 6 and len(win) > len(best_win):
+                known_targets = {t for _, t, _, _ in win if t.endswith(_RANSOM_EXTS)}
+                ext_counts = Counter(ext for _, _, ext, _ in win if ext)
+                top_ext_files = max(
+                    (len({t for _, t, e, _ in win if e == ext_k}) for ext_k, cnt in ext_counts.items() if cnt >= 8),
+                    default=0,
+                )
+                if (len(known_targets) >= 6 or top_ext_files >= 8) and len(win) > len(best_win):
                     best_win = win
             if not best_win:
                 continue
-            reps = [best_win[0][2], best_win[len(best_win) // 2][2], best_win[-1][2]]
+            reps = [best_win[0][3], best_win[len(best_win) // 2][3], best_win[-1][3]]
             for pid in reps:
                 if pid in valid_pids and pid not in emitted:
                     emitted.add(pid)
@@ -608,4 +648,79 @@ class RansomwareFileBurstDetector:
                             reason=f"High-frequency ransomware file encryption/destruction burst ({len(best_win)} ops in 60s) on {host} ({proc_k})",
                         )
                     )
+        return hits
+
+
+_BEACON_SKIP_PROCS = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "iexplore.exe",
+        "safari",
+        "svchost.exe",
+        "wuauclt.exe",
+        "usoclient.exe",
+        "trustedinstaller.exe",
+        "microsoftedgeupdate.exe",
+        "googleupdate.exe",
+        "onedrive.exe",
+        "teams.exe",
+        "slack.exe",
+    }
+)
+
+
+class C2BeaconDetector:
+    def __init__(self, *, min_hits: int = 6) -> None:
+        self.min_hits = min_hits
+        self._flows: dict[tuple[str, str, str], list[tuple[float, str, bool]]] = defaultdict(list)
+
+    def observe(self, ev: NormalizedEvent) -> None:
+        if ev.timestamp is None or not ev.host or not ev.dst_ip or ip_class(ev.dst_ip) != "ext":
+            return
+        if ev.event_type not in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ev.source_type != "zeek_conn":
+            return
+        if ev.domain and is_benign_infra_domain(ev.domain):
+            return
+        img_base = path_basename(ev.image_path)
+        if img_base in _BEACON_SKIP_PROCS:
+            return
+        orig_b = safe_int(ev.extra.get("orig_bytes")) or safe_int(ev.extra.get("orig_ip_bytes")) or safe_int(ev.extra.get("bytes_sent"))
+        if orig_b > 200_000:
+            return
+        actor = img_base or ev.pid or "-"
+        bare_ip_target = not ev.domain
+        self._flows[(ev.host.lower(), actor, ev.dst_ip)].append((ev.timestamp, ev.physical_id, bare_ip_target))
+
+    def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
+        hits: list[CandidateHit] = []
+        emitted: set[str] = set()
+        for (host, actor, dst_ip), rows in self._flows.items():
+            if len(rows) < self.min_hits:
+                continue
+            rows.sort(key=lambda x: (x[0], x[1]))
+            gaps = [rows[i + 1][0] - rows[i][0] for i in range(len(rows) - 1)]
+            pos_gaps = [g for g in gaps if g >= 5.0]
+            if len(pos_gaps) < self.min_hits - 1:
+                continue
+            med_gap = statistics.median(pos_gaps)
+            mean_gap = sum(pos_gaps) / len(pos_gaps)
+            cv = (statistics.pstdev(pos_gaps) / mean_gap) if mean_gap > 1e-6 else 1.0
+            all_bare = all(b for _, _, b in rows)
+            if med_gap >= 10.0 and cv <= 0.25 and (all_bare or actor != "-"):
+                reps = [rows[0][1], rows[len(rows) // 2][1], rows[-1][1]]
+                for pid in reps:
+                    if pid in valid_pids and pid not in emitted:
+                        emitted.add(pid)
+                        hits.append(
+                            CandidateHit(
+                                physical_id=pid,
+                                detector="sequence_detectors",
+                                rule_id="C2_PERIODIC_BEACONING",
+                                score=0.84 if all_bare else 0.78,
+                                tactics=("TA0011",),
+                                reason=f"Periodic C2 beaconing ({len(rows)} conns, med_gap={med_gap:.1f}s, cv={cv:.2f}) from {host} ({actor}) to {dst_ip}",
+                            )
+                        )
         return hits

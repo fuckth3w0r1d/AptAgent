@@ -6,25 +6,13 @@ from submission_agent.parsers.common import (
     clean_str,
     normalize_host,
     normalize_ip,
-    parse_iso_timestamp,
+    parse_numeric_timestamp,
 )
-from submission_agent.schema import IndexedRef, NormalizedEvent
+from submission_agent.schema import IndexedRef, NormalizedEvent, ip_class
 
 
 def _parse_zeek_timestamp(ts_val: Any) -> float | None:
-    if isinstance(ts_val, bool) or ts_val is None:
-        return None
-    if isinstance(ts_val, (int, float)):
-        return float(ts_val)
-    if isinstance(ts_val, str):
-        text = ts_val.strip()
-        if not text:
-            return None
-        try:
-            return float(text)
-        except ValueError:
-            return parse_iso_timestamp(text)
-    return None
+    return parse_numeric_timestamp(ts_val)
 
 
 def parse_zeek_record(
@@ -59,17 +47,28 @@ def parse_zeek_record(
         or (dhcp_uids[0] if isinstance(dhcp_uids, list) and dhcp_uids else "")
     )
     object_id = clean_str(raw.get("fuid") or raw.get("id"))
-    if not uid:
+    if not uid and zeek_stream not in {"x509", "files", "ocsp", "pe"}:
         uid = object_id
 
-    domain = clean_str(
+    raw_domain = clean_str(
         raw.get("query")
         or raw.get("server_name")
         or raw.get("host")
         or raw.get("host_name")
     )
+    domain = ""
+    if raw_domain:
+        cand_dom = raw_domain.strip()
+        if cand_dom.count(":") == 1:
+            h_part, p_part = cand_dom.rsplit(":", 1)
+            if p_part.isdigit():
+                cand_dom = h_part
+        if ip_class(cand_dom) == "other":
+            domain = cand_dom
+        elif not dst_ip:
+            dst_ip = normalize_ip(cand_dom)
     uri = clean_str(raw.get("uri"))
-    url = f"{domain}{uri}" if (domain and uri) else uri
+    url = f"{raw_domain}{uri}" if (raw_domain and uri) else uri
     smb_path = clean_str(raw.get("path"))
     smb_name = clean_str(raw.get("name"))
     smb_full = f"{smb_path}\\{smb_name}" if (smb_path and smb_name) else (smb_path or smb_name)
@@ -155,10 +154,26 @@ def parse_zeek_record(
         "auth_success",
         "hassh",
         "fuids",
+        "command",
+        "arg",
+        "reply_code",
+        "error_msg",
+        "note",
+        "msg",
+        "sub",
+        "opcode",
+        "filter",
+        "base_object",
+        "cookie",
+        "result",
+        "security_protocol",
+        "tunnel_type",
     ):
         val = raw.get(key)
         if val not in (None, "", "-", []):
             extra[key] = val
+    if object_id and zeek_stream in {"x509", "files", "ocsp", "pe"} and "fuid" not in extra:
+        extra["fuid"] = object_id
 
     endpoint = f"{src_ip}:{src_port}->{dst_ip}:{dst_port}" if (src_ip or dst_ip) else ""
     ua = clean_str(raw.get("user_agent"))
@@ -189,13 +204,15 @@ def parse_zeek_record(
         if p
     ]
 
+    raw_host = clean_str(raw.get("hostname") or raw.get("server_dns_computer_name"))
+    host = normalize_host(raw_host, ref.filepath)
     return NormalizedEvent(
         physical_id=ref.physical_id,
         filepath=ref.filepath,
         linenumber=ref.linenumber,
         source_type=f"zeek_{zeek_stream}",
         timestamp=timestamp,
-        host=normalize_host("", ref.filepath),
+        host=host,
         event_type=f"zeek:{zeek_stream}",
         action=action,
         user=user,

@@ -139,6 +139,8 @@ def _extract_index_tokens(ev: NormalizedEvent) -> set[str]:
     for path_val in (ev.image_path, ev.target_path):
         if path_val:
             norm = path_val.replace("\\", "/").strip().lower()
+            if len(norm) >= 3 and norm not in _STOP_TOKENS:
+                tokens.add(norm)
             base = norm.rsplit("/", 1)[-1]
             if len(base) >= 3 and base not in _STOP_TOKENS:
                 tokens.add(base)
@@ -292,6 +294,7 @@ class ScenarioTelemetryStore:
         self.ext_entity_sample_slot: dict[str, int] = {}
         self.persist_slots: list[int] = []
         self._persist_type_host_counts: Counter[tuple[str, int]] = Counter()
+        self._xml_event_offsets: dict[Path, list[tuple[int, int]]] = {}
         self._finalized = False
 
     def __len__(self) -> int:
@@ -451,7 +454,7 @@ class ScenarioTelemetryStore:
         if inv_toks:
             inv_toks.sort(key=lambda t: len(self.inverted[t]))
         else:
-            sub_toks = [t for t in _TOKEN_RE.findall(q) if t in self.inverted]
+            sub_toks = [t for t in _TOKEN_RE.findall(q) if t not in self.overflow_tokens and t in self.inverted]
             if sub_toks:
                 sub_toks.sort(key=lambda t: len(self.inverted[t]))
                 inv_toks = [sub_toks[0]]
@@ -470,7 +473,11 @@ class ScenarioTelemetryStore:
             if len(matched) >= cand_cap:
                 break
 
-        need_supplement = (not matched) or (len(matched) < max(limit * 3, 105)) or (len(q) >= 3 and len(matched) < cand_cap)
+        overflow_sub = any(t in self.overflow_tokens for t in _TOKEN_RE.findall(q))
+        need_supplement = (
+            (not inv_toks and (len(q) >= 4 or overflow_sub))
+            or (not matched and overflow_sub)
+        )
         if need_supplement:
             scan_iter: Iterable[int]
             if allowed_hids is not None:
@@ -481,13 +488,19 @@ class ScenarioTelemetryStore:
                 )
             else:
                 scan_iter = range(len(self.pids))
+            scanned = 0
+            max_fallback_scan = 60000
+            early_stop = max(limit * 2, 60)
             for slot in scan_iter:
+                scanned += 1
+                if scanned > max_fallback_scan:
+                    break
                 if slot in seen_slots:
                     continue
                 if q in self.compact_lines[slot].lower() or q in self.etypes[self.etype_ids[slot]].lower():
                     seen_slots.add(slot)
                     matched.append(slot)
-                    if len(matched) >= cand_cap:
+                    if len(matched) >= early_stop or len(matched) >= cand_cap:
                         break
 
         total = len(matched)
@@ -626,6 +639,52 @@ class ScenarioTelemetryStore:
                 return self.format_slot_line(slot)
             suffix = path.suffix.lower()
             if suffix == ".xml":
+                checkpoints = self._xml_event_offsets.get(path)
+                if checkpoints is None:
+                    checkpoints = []
+                    with path.open("rb") as fb:
+                        data_bytes = fb.read()
+                    ev_idx = 0
+                    pos = 0
+                    while True:
+                        idx_b = data_bytes.find(b"<Event", pos)
+                        if idx_b == -1:
+                            break
+                        next_ch = data_bytes[idx_b + 6 : idx_b + 7]
+                        if next_ch and (next_ch.isalnum() or next_ch == b"_"):
+                            pos = idx_b + 6
+                            continue
+                        ev_idx += 1
+                        if ev_idx == 1 or (ev_idx - 1) % 256 == 0:
+                            checkpoints.append((ev_idx, idx_b))
+                        end_b = data_bytes.find(b"</Event>", idx_b + 6)
+                        if end_b == -1:
+                            break
+                        pos = end_b + 8
+                    self._xml_event_offsets[path] = checkpoints
+                if checkpoints:
+                    cp_idx = bisect.bisect_right(checkpoints, (ln, float("inf"))) - 1
+                    start_idx, byte_off = checkpoints[max(0, cp_idx)]
+                    with path.open("rb") as fb:
+                        fb.seek(byte_off)
+                        raw_tail = fb.read().decode("utf-8-sig", errors="replace")
+                    cur_pos = 0
+                    cur_idx = start_idx - 1
+                    while True:
+                        s_pos = raw_tail.find("<Event", cur_pos)
+                        if s_pos == -1:
+                            break
+                        nxt = raw_tail[s_pos + 6 : s_pos + 7]
+                        if nxt and (nxt.isalnum() or nxt == "_"):
+                            cur_pos = s_pos + 6
+                            continue
+                        e_pos = raw_tail.find("</Event>", s_pos + 6)
+                        if e_pos == -1:
+                            break
+                        cur_idx += 1
+                        if cur_idx == ln:
+                            return raw_tail[s_pos : e_pos + 8][:max_chars]
+                        cur_pos = e_pos + 8
                 for idx, block in enumerate(_iter_xml_event_blocks(path), start=1):
                     if idx == ln:
                         return block[:max_chars]

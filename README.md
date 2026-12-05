@@ -1,6 +1,6 @@
 # DataCon 2026 AptAgent
 
-AptAgent 是面向多源异构企业安全日志的多步攻击链发现智能体，完全基于 Python 3.12 标准库实现（运行时零第三方依赖）。系统采用清晰的五层单向无环架构：底层由异构流式解析器、通用与有状态检测器、面向 21 场景尺度的抗自抑制软先验跨场景基线、全量无损遥测存储与实体图构成确定性环境底座，能够将单个场景数十万条原始日志压缩为高信噪比候选簇并区分核心证据（Core Witness）与背景活动（Ambient）；上层由显式状态机编排引擎驱动 7 个原子节点，通过 75 簇分层视野四票跨家族初筛、4 轮只读取证调查、常驻三家族三票并行无损进程树（`P#`）终审裁决与常驻三家族三票并行证据锚定战术归因，在 60 分钟与 A 榜 3.0 元 / B 榜 20.0 元预算封顶约束内完成高精度归因与合规交付。
+AptAgent 是面向多源异构企业安全日志的多步攻击链发现智能体（当前引擎 `aptagent_v21`），完全基于 Python 3.12 标准库实现（运行时零第三方依赖）。系统采用清晰的五层单向无环架构：底层由异构流式解析注册表、通用与有状态检测器、平滑 IDF 软先验与家族分层跨场景基线、全量无损遥测存储以及多源实体图共同构成确定性环境底座，能够将单个场景数十万条原始日志收敛为去噪后的动作原子（ActionAtom）与高信噪比候选簇，并清晰区分核心攻击证据（Core Witness）与背景活动（Ambient）；上层由显式状态机编排引擎驱动 8 个原子节点，通过 75 簇动态分层视野跨家族并发初筛、盲区原始日志审计、工具取证调查、独立蓝军质询（Challenge）、跨家族进程树（`P#`）与动作原子（`A#`）终审裁决以及基于双传感器等价收敛的 ATT&CK v19 战术归因，在 60 分钟与 A 榜 3.0 元 / B 榜 20.0 元预算约束内完成高精度归因与合规交付。
 
 ## 目录结构
 
@@ -17,13 +17,13 @@ AptAgent/
 │   ├── schema.py                    # 统一事件模型、候选命中与预测契约结构
 │   ├── validation.py                # 官方评分器 v2 契约清洗与校验
 │   ├── app/                         # 应用边界层：场景发现、预算分片、并发调度与落盘核验
-│   ├── parsers/                     # 异构流式解析层：eCAR、Windows XML、Zeek、Syslog、Web/IIS、Auditd、Suricata/Wazuh、Bash 历史
-│   ├── detectors/                   # 行为检测层：通用 ATT&CK 行为规则与有状态跨事件序列检测器
-│   ├── env/                         # 环境底座层：全量无损遥测存储、跨场景基线、因果桥接、实体图、核心证据分离与主机连贯性守卫
+│   ├── parsers/                     # 异构流式解析与注册表层：ParserRegistry 统一调度 eCAR、Windows XML、Zeek（TSV/JSONL）、Syslog、Web/IIS、Auditd、Suricata/Wazuh 与 Bash 历史
+│   ├── detectors/                   # 行为检测层：通用 ATT&CK 行为规则、证据锚定语义战术池与有状态跨事件序列检测器
+│   ├── env/                         # 环境底座层：全量无损遥测存储、平滑 IDF 与家族分层基线、ActionAtom 动作原子折叠、因果桥接、实体图与主机连贯性守卫
 │   ├── tools/                       # 工具契约层：证据别名篮、ToolSpec/ToolRegistry 与 8 个只读取证工具
-│   ├── llm/                         # 模型接口层：官方 5 模型目录、线程安全预算、自适应并发流式客户端、Schema 校验与三家族路由
-│   ├── context/                     # 上下文工程层：提示词、证据视图拼装、渐进式 DFIR 领域知识与账本优先压缩器
-│   └── orchestration/               # 编排控制层：显式 StateGraph 引擎、调查账本、7 个原子状态节点与 ATT&CK v19 战术校准器
+│   ├── llm/                         # 模型接口层：官方 5 模型目录、线程安全预算池、AIMD 自适应并发流式客户端、Schema 校验与三家族防碰撞路由
+│   ├── context/                     # 上下文工程层：提示词、进程树与 ActionAtom 视图拼装、渐进式 DFIR 领域知识与账本优先压缩器
+│   └── orchestration/               # 编排控制层：显式 StateGraph 引擎、调查账本、8 个原子状态节点与 ATT&CK v19 战术校准器
 ├── scripts/                         # 本地评测、参考基准构建、Oracle 消融、5 模型预算模拟、错误诊断与镜像打包脚本
 ├── scoring/                         # 官方 v2 本地评分脚本
 ├── tests/                           # 按架构层级划分的单元测试与契约测试
@@ -66,7 +66,7 @@ uv run python scripts/oracle_ablation.py \
   --data-dir data/bench_blind --pred-dir .local-output/bench_blind_rule_only
 
 # 构建并导出线上提交镜像（{IMAGE_NAME}_{TAG}.tar）
-make package IMAGE_NAME=apt-agent TAG=v20 TARGET_PLATFORM=linux/amd64
+make package IMAGE_NAME=apt-agent TAG=v21 TARGET_PLATFORM=linux/amd64
 ```
 
 详细文档：

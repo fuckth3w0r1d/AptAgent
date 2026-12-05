@@ -533,6 +533,7 @@ class ForensicToolbox:
         lim = max(1, min(35, int(max_results)))
 
         hits: list[tuple[float, float, str]] = []
+        store_hits: list[tuple[float, float, str]] = []
         seen_pids: set[str] = set()
         for pid, ev in self.graph.events.items():
             if h_q and not self._host_matches(h_q, ev.host):
@@ -574,11 +575,20 @@ class ForensicToolbox:
                 if spid in seen_pids:
                     continue
                 seen_pids.add(spid)
-                hits.append((0.0, self.graph.store.timestamps[slot], spid))
+                store_hits.append((0.0, self.graph.store.timestamps[slot], spid))
 
         hits.sort(key=lambda item: (item[0], item[1], item[2]))
-        total = max(len(hits), store_total)
-        chosen = sorted(hits[:lim], key=lambda item: (item[1], item[2]))
+        store_quota = max(1, (lim * 35 + 99) // 100) if store_hits else 0
+        picked_store = store_hits[:store_quota]
+        picked_graph = hits[: max(0, lim - len(picked_store))]
+        chosen_raw = picked_graph + picked_store
+        if len(chosen_raw) < lim and len(store_hits) > len(picked_store):
+            chosen_raw.extend(store_hits[len(picked_store) : len(picked_store) + (lim - len(chosen_raw))])
+        if len(chosen_raw) < lim and len(hits) > len(picked_graph):
+            chosen_raw.extend(hits[len(picked_graph) : len(picked_graph) + (lim - len(chosen_raw))])
+        all_hits = hits + store_hits
+        total = max(len(all_hits), store_total)
+        chosen = sorted(chosen_raw, key=lambda item: (item[1], item[2]))
 
         related_cids: list[str] = []
         before_ev = len(self.basket.alias_to_pid)
@@ -591,7 +601,7 @@ class ForensicToolbox:
             if line:
                 lines.append("  " + line)
         if total > len(chosen):
-            facets = _format_match_facets(self.graph, [item[2] for item in hits])
+            facets = _format_match_facets(self.graph, [item[2] for item in all_hits])
             facet_note = f" [{facets}]" if facets else ""
             lines.append(f"  ... ({total - len(chosen)} more matches{facet_note}; narrow with host=... or a more specific indicator)")
         new_c = self.basket.register_visible_clusters(related_cids, is_initial=False)
@@ -667,7 +677,29 @@ class ForensicToolbox:
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]))
         total = max(len(scored), store_total)
-        chosen = sorted(scored[:lim], key=lambda item: (item[1], item[2]))
+        dedup_picked: list[tuple[float, float, str]] = []
+        deferred: list[tuple[float, float, str]] = []
+        pat_counts: Counter[tuple[str, str, str]] = Counter()
+        for item in scored:
+            if len(dedup_picked) >= lim:
+                break
+            _, _, pid = item
+            ev = self.graph.events.get(pid)
+            is_strong = max((h.score for h in self.graph.rule_hits_by_id.get(pid, ())), default=0.0) >= 0.85
+            if ev is not None and not is_strong:
+                pk = (
+                    ev.event_type,
+                    path_basename(ev.image_path),
+                    (ev.command_line or ev.target_path or ev.summary)[:48].lower(),
+                )
+                if pat_counts[pk] >= 2:
+                    deferred.append(item)
+                    continue
+                pat_counts[pk] += 1
+            dedup_picked.append(item)
+        if len(dedup_picked) < lim and deferred:
+            dedup_picked.extend(deferred[: lim - len(dedup_picked)])
+        chosen = sorted(dedup_picked[:lim], key=lambda item: (item[1], item[2]))
 
         related_cids: list[str] = []
         before_ev = len(self.basket.alias_to_pid)
@@ -799,7 +831,17 @@ class ForensicToolbox:
                 proc_notes.append(f"parent={pnode.image} (pid={pnode.pid})")
                 for xpid in pnode.create_ids[:2]:
                     _add(xpid)
-            for ckey in node.child_keys[:4]:
+            ranked_children = sorted(
+                (ck for ck in node.child_keys if ck in self.graph.procs),
+                key=lambda ck: (
+                    -max((h.score for h in self.graph.procs[ck].rule_hits), default=0.0),
+                    -(1 if self.graph.procs[ck].has_novel_image else 0),
+                    -self.graph.procs[ck].max_novelty,
+                    self.graph.procs[ck].create_ts or 0.0,
+                    ck,
+                ),
+            )
+            for ckey in ranked_children[:8]:
                 cnode = self.graph.procs[ckey]
                 for xpid in cnode.create_ids[:2]:
                     _add(xpid)

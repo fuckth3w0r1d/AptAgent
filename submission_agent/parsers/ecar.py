@@ -5,29 +5,17 @@ from typing import Any
 from submission_agent.parsers.common import (
     clean_str,
     extract_host_alias,
+    normalize_guid,
     normalize_host,
     normalize_ip,
-    parse_iso_timestamp,
+    normalize_pid,
+    parse_numeric_timestamp,
 )
 from submission_agent.schema import IndexedRef, NormalizedEvent, normalize_logon_id
 
 
 def _parse_ecar_timestamp(ts_val: Any) -> float | None:
-    if isinstance(ts_val, bool) or ts_val is None:
-        return None
-    if isinstance(ts_val, (int, float)):
-        val = float(ts_val)
-        return val / 1000.0 if val > 1e11 else val
-    if isinstance(ts_val, str):
-        text = ts_val.strip()
-        if not text:
-            return None
-        try:
-            val = float(text)
-            return val / 1000.0 if val > 1e11 else val
-        except ValueError:
-            return parse_iso_timestamp(text)
-    return None
+    return parse_numeric_timestamp(ts_val)
 
 
 def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
@@ -62,8 +50,8 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     dst_ip = normalize_ip(props.get("dst_ip") or props.get("dest_ip") or props.get("remote_ip"))
     dst_port = clean_str(props.get("dst_port") or props.get("dest_port") or props.get("remote_port"))
 
-    object_id = clean_str(raw.get("objectID"))
-    actor_id = clean_str(raw.get("actorID"))
+    object_id = normalize_guid(raw.get("objectID"))
+    actor_id = normalize_guid(raw.get("actorID"))
     logon_id = normalize_logon_id(clean_str(props.get("logon_id")))
     session_id = clean_str(props.get("session_id"))
     uid = logon_id or object_id or clean_str(raw.get("id"))
@@ -104,7 +92,16 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     ):
         val = props.get(key)
         if val not in (None, "", "-"):
-            extra[key] = val
+            if key == "target_pid":
+                np = normalize_pid(val)
+                if np:
+                    extra[key] = np
+            elif key == "target_process_uuid":
+                ng = normalize_guid(val)
+                if ng:
+                    extra[key] = ng
+            else:
+                extra[key] = val
 
     granted = clean_str(props.get("granted_access") or props.get("access_mask"))
     reg_val = clean_str(props.get("registry_value") or props.get("value"))
@@ -143,8 +140,8 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
         event_type=event_type,
         action=action,
         user=clean_str(raw.get("principal")),
-        pid=clean_str(raw.get("pid")),
-        ppid=clean_str(raw.get("ppid")),
+        pid=normalize_pid(raw.get("pid")),
+        ppid=normalize_pid(raw.get("ppid")),
         object_id=object_id,
         actor_id=actor_id,
         logon_id=logon_id,

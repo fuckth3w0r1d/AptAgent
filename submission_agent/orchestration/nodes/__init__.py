@@ -7,6 +7,7 @@ from submission_agent.orchestration.nodes.build_env import (
     emit_deterministic_prediction,
     select_deterministic_clusters,
 )
+from submission_agent.orchestration.nodes.challenge import challenge_node
 from submission_agent.orchestration.nodes.finalize import finalize_node
 from submission_agent.orchestration.nodes.investigate import investigate_node
 from submission_agent.orchestration.nodes.ta_attribute import ta_attribute_node
@@ -16,6 +17,7 @@ __all__ = [
     "adjudicate_node",
     "blindspot_audit_node",
     "build_env_node",
+    "challenge_node",
     "emit_deterministic_prediction",
     "finalize_node",
     "investigate_node",

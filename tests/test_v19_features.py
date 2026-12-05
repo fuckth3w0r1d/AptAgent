@@ -177,11 +177,11 @@ def _make_state(
 
 class TestV19Features(unittest.TestCase):
     def test_router_flash_isolation_exclude_families_downgrade_and_repair(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v20")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v20")
-        self.assertEqual(cfg.resolve_llm_role("adjudicator").model_reasoning_effort, {})
-        self.assertEqual(cfg.resolve_llm_role("ta_specialist").model_reasoning_effort, {})
+        self.assertEqual(cfg.analyzer, "aptagent_v21")
+        self.assertEqual(cfg.resolve_llm_role("adjudicator").model_reasoning_effort, {"hy4": "none"})
+        self.assertEqual(cfg.resolve_llm_role("ta_specialist").model_reasoning_effort, {"hy4": "none"})
         self.assertEqual(cfg.resolve_llm_role("blindspot_audit").max_tokens, 4096)
 
         five_models = ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"]
@@ -312,10 +312,10 @@ class TestV19Features(unittest.TestCase):
             )
         self.assertTrue(rep_ds.ok and rep_ds.repaired)
         self.assertEqual(repair_payloads[1].get("reasoning_effort"), "none")
-        self.assertEqual(repair_payloads[1].get("max_tokens"), 2048)
+        self.assertEqual(repair_payloads[1].get("max_tokens"), 1536)
         self.assertTrue(rep_glm.ok and rep_glm.repaired)
-        self.assertEqual(repair_payloads[3].get("reasoning_effort"), "low")
-        self.assertEqual(repair_payloads[3].get("max_tokens"), 3072)
+        self.assertEqual(repair_payloads[3].get("reasoning_effort"), "none")
+        self.assertEqual(repair_payloads[3].get("max_tokens"), 1536)
 
     def test_client_budget_fuse_sse_empty_data_json_repair_and_channel_cooldown(self) -> None:
         budget = BudgetTracker(max_budget_cny=5.0, total_time_limit_seconds=600.0)
@@ -834,8 +834,11 @@ class TestV19Features(unittest.TestCase):
 
         with mock.patch.object(st_ta.router, "call_structured", side_effect=_same_fam_ta):
             ta_attribute_node(st_ta)
-        self.assertEqual([r for r, _ in ta_calls_log], ["ta_specialist", "ta_specialist", "ta_specialist", "ta_tiebreak"])
-        self.assertNotIn("deepseek", ta_calls_log[3][1])
+        self.assertEqual(
+            [r for r, _ in ta_calls_log],
+            ["ta_specialist", "ta_specialist", "ta_specialist", "ta_specialist", "ta_specialist", "ta_tiebreak"],
+        )
+        self.assertNotIn("deepseek", ta_calls_log[5][1])
 
     def test_baseline_templates_graph_witness_rules_and_parsers(self) -> None:
         tpl_h = hash_template("mono_tpl")
@@ -1079,18 +1082,18 @@ class TestV19Features(unittest.TestCase):
             sim = simulate_log_to_five_model_platform([log_p], num_scenarios=1)
             sim_calls = sim["simulated_5model_calls"]
             assert isinstance(sim_calls, dict)
-            self.assertEqual(sim_calls.get("deepseek-v4.1-flash"), 3)
+            self.assertEqual(sim_calls.get("deepseek-v4.1-flash"), 4)
             self.assertEqual(sim_calls.get("hy4-flash"), 1)
             self.assertEqual(sim_calls.get("glm-5.3-flash"), 1)
-            self.assertEqual(sim_calls.get("hy4"), 1)
+            self.assertIsNone(sim_calls.get("hy4"))
             self.assertEqual(sim_calls.get("hy4:timeout"), 1)
 
             expected_triage_ds0 = estimate_cost_cny("deepseek-v4.1-flash", 10000, 400)
             expected_triage_ds1 = estimate_cost_cny("deepseek-v4.1-flash", 10000, 200)
-            expected_triage_hy4f = estimate_cost_cny("hy4-flash", 10000, 1200)
-            expected_triage_glmf = estimate_cost_cny("glm-5.3-flash", 10000, 1200)
+            expected_triage_hy4f = estimate_cost_cny("hy4-flash", 10000, 900)
+            expected_triage_glmf = estimate_cost_cny("glm-5.3-flash", 10000, 900)
             expected_bs_ds = estimate_cost_cny("deepseek-v4.1-flash", 10000, 500)
-            expected_rep_hy4 = estimate_cost_cny("hy4", 10000, 300)
+            expected_rep_ds = estimate_cost_cny("deepseek-v4.1-flash", 10000, 300)
             expected_to_hy4 = _scale_timeout_cost(0.05, "deepseek-v4.1-flash", "hy4")
             expected_total = (
                 expected_triage_ds0
@@ -1098,7 +1101,7 @@ class TestV19Features(unittest.TestCase):
                 + expected_triage_hy4f
                 + expected_triage_glmf
                 + expected_bs_ds
-                + expected_rep_hy4
+                + expected_rep_ds
                 + expected_to_hy4
             )
             self.assertAlmostEqual(float(sim["simulated_5model_cost_cny"]), round(expected_total, 4), places=4)

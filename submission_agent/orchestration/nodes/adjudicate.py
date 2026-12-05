@@ -6,13 +6,13 @@ from collections import Counter
 from typing import Any
 
 from submission_agent.context.assembler import (
-    build_adjudicator_process_tree_bundle,
+    build_adjudicator_atom_bundle,
     build_auto_baseline_summary,
 )
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.models import cluster_core_ids
 from submission_agent.env.witness_extractor import cap_physical_ids, is_security_sensitive_registry
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, model_family
+from submission_agent.llm.router import is_flash_model, model_family
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import (
     find_companion_clusters,
@@ -193,8 +193,26 @@ def _run_adjudicator_vote(
         extra_pids=proposal.extra_pids,
         max_entities=8,
     )
+    challenge_parts: list[str] = []
+    if state.challenge.ran:
+        challenge_parts.append(
+            f"verdict={state.challenge.verdict} risk={state.challenge.risk_level} model={state.challenge.model}"
+        )
+        if state.challenge.suspect_benign_clusters:
+            challenge_parts.append(f"suspect_clusters={state.challenge.suspect_benign_clusters}")
+        if state.challenge.suspect_bystander_atoms:
+            challenge_parts.append(f"suspect_atoms={state.challenge.suspect_bystander_atoms}")
+        for obj in state.challenge.objections:
+            challenge_parts.append(f"- {obj}")
     primary_only_cids = {c.cluster_id for c in primary_only_clusters}
-    msgs, proc_id_to_pids, locked_proc_ids, has_weak_anchor_only = build_adjudicator_process_tree_bundle(
+    (
+        msgs,
+        proc_id_to_pids,
+        locked_proc_ids,
+        atom_id_to_pids,
+        locked_atom_ids,
+        has_weak_anchor_only,
+    ) = build_adjudicator_atom_bundle(
         graph=graph,
         basket=basket,
         confirmed_clusters=proposal.confirmed_clusters,
@@ -207,6 +225,8 @@ def _run_adjudicator_vote(
         proposal_cids=primary_only_cids,
         ledger_summary=state.ledger.render_compact_summary(),
         baseline_stats=baseline_stats,
+        challenge_summary="\n".join(challenge_parts),
+        triage_dissent=(state.triage.benign_votes >= 1),
         max_events=state.max_events,
     )
 
@@ -214,18 +234,19 @@ def _run_adjudicator_vote(
     triage_benign_majority = state.triage.benign_votes > state.triage.attack_votes
     effective_strict = strict_attack_majority or has_periodic_primary or triage_benign_majority
 
-    use_strong_panel = state.tier == 1 and rem_b >= 0.32 and rem_s >= 65.0
-    if rem_s >= 50.0 and rem_b >= 0.06:
+    use_base_strong = state.tier <= 2 and rem_b >= 0.14
+    if rem_s >= 45.0 and rem_b >= 0.06:
         primary_count = 3
-    elif rem_s >= (32.0 if effective_strict else 40.0) and rem_b >= 0.04:
+    elif rem_s >= (32.0 if effective_strict else 38.0) and rem_b >= 0.04:
         primary_count = 2
     else:
         primary_count = 1
+    base_prefs = [["deepseek-v4.1-flash"], ["hy4", "hy4-flash"], ["glm-5.3-flash"]]
     primary_panel = router.pick_diverse_panel(
         "adjudicator",
         count=primary_count,
-        strong_tier=use_strong_panel,
-        family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
+        strong_tier=use_base_strong,
+        slot_preferences=base_prefs,
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
@@ -241,6 +262,7 @@ def _run_adjudicator_vote(
         log_role: str,
         call_deadline: float,
         exclude_families: set[str] | None = None,
+        slot_strong: bool = use_base_strong,
     ) -> tuple[bool, dict[str, Any], str]:
         if mdl:
             eff_val, max_toks = router.resolve_effort_and_tokens(
@@ -269,7 +291,7 @@ def _run_adjudicator_vote(
                 allow_fallback=True,
                 allow_repair=True,
                 exclude_families=exclude_families,
-                strong_tier=use_strong_panel,
+                strong_tier=slot_strong,
             )
             state.record_llm_usage(
                 res.cost_cny,
@@ -296,6 +318,7 @@ def _run_adjudicator_vote(
             log_role="adjudicator",
             call_deadline=stage_deadline,
             exclude_families=other_fams or None,
+            slot_strong=use_base_strong and bool(mdl) and not is_flash_model(mdl),
         )
 
     results: list[tuple[bool, dict[str, Any], str]] = run_parallel_slots(
@@ -304,7 +327,10 @@ def _run_adjudicator_vote(
         default_on_error=(False, {}, ""),
     )
 
-    def _parse_vote_item(ok: bool, v_data: dict[str, Any]) -> tuple[str, set[str], set[str], set[str], float] | None:
+    def _parse_vote_item(
+        ok: bool,
+        v_data: dict[str, Any],
+    ) -> tuple[str, set[str], set[str], set[str], set[str], float] | None:
         if not ok or not isinstance(v_data, dict):
             return None
         v_verdict = normalize_verdict(v_data.get("verdict"))
@@ -315,7 +341,7 @@ def _run_adjudicator_vote(
         except (TypeError, ValueError):
             v_conf = 0.85
         if v_verdict == "benign":
-            return ("benign", set(), set(), set(), v_conf)
+            return ("benign", set(), set(), set(), set(), v_conf)
         v_clusters, _ = basket.resolve_clusters(
             v_data.get("confirmed_clusters") or v_data.get("selected_clusters"),
             allowed_ids=primary_cids,
@@ -329,10 +355,16 @@ def _run_adjudicator_vote(
             for p in (raw_ep if isinstance(raw_ep, list) else [])
             if str(p).strip().upper() in proc_id_to_pids
         }
+        raw_ea = v_data.get("exclude_atom_ids")
+        excl_a = {
+            str(a).strip().upper()
+            for a in (raw_ea if isinstance(raw_ea, list) else [])
+            if str(a).strip().upper() in atom_id_to_pids
+        }
         excl_e = set(basket.resolve_aliases(v_data.get("exclude_event_aliases")))
-        return ("attack", kept_c, excl_p, excl_e, v_conf)
+        return ("attack", kept_c, excl_p, excl_a, excl_e, v_conf)
 
-    parsed_primary: list[tuple[str, set[str], set[str], set[str], float]] = []
+    parsed_primary: list[tuple[str, set[str], set[str], set[str], set[str], float]] = []
     valid_known_fams: list[str] = []
     for ok, vd, fam in results:
         item = _parse_vote_item(ok, vd)
@@ -345,41 +377,45 @@ def _run_adjudicator_vote(
         len({p[0] for p in parsed_primary}) > 1
         or (
             all(p[0] == "attack" for p in parsed_primary)
-            and (
-                len({frozenset(p[1]) for p in parsed_primary}) > 1
-                or len({frozenset(p[2]) for p in parsed_primary}) > 1
-            )
+            and len({frozenset(p[1]) for p in parsed_primary}) > 1
         )
     )
     same_family_degraded = len(valid_known_fams) >= 2 and len(set(valid_known_fams)) < 2
+    primary_kept_cids = {cid for p in parsed_primary for cid in p[1]}
+    challenge_high_risk = state.challenge.ran and (
+        state.challenge.verdict == "downgrade_benign"
+        or (
+            state.challenge.risk_level == "high"
+            and bool(state.challenge.suspect_benign_clusters)
+            and any(cid in primary_kept_cids for cid in state.challenge.suspect_benign_clusters)
+        )
+    )
     if primary_count >= 3:
-        need_rescue = len(parsed_primary) < 2 or (same_family_degraded and has_disagreement)
+        need_rescue = len(parsed_primary) < 2 or has_disagreement or challenge_high_risk
     else:
         need_rescue = primary_count >= 2 and (
-            len(parsed_primary) < 2 or same_family_degraded or has_disagreement
+            len(parsed_primary) < 2 or same_family_degraded or has_disagreement or challenge_high_risk
         )
 
     rescue_ran = False
-    if need_rescue and state.remaining_seconds() >= 30.0 and state.remaining_budget() >= 0.025:
+    tb_min_rem_s = 30.0 if len(parsed_primary) < 2 else 55.0
+    if need_rescue and state.remaining_seconds() >= tb_min_rem_s and state.remaining_budget() >= 0.025:
         used_valid_fams = set(valid_known_fams)
-        base_tb_order = [FAMILY_HY4, FAMILY_GLM, FAMILY_DEEPSEEK]
-        tb_fam_seq = [f for f in base_tb_order if f not in used_valid_fams] + [
-            f for f in base_tb_order if f in used_valid_fams
-        ]
+        tb_strong = state.tier == 1 and state.remaining_budget() >= 0.20
         tb_excl_fams = used_valid_fams if len(used_valid_fams) < 3 else None
         tb_panel = router.pick_diverse_panel(
             "adjudicator",
             count=1,
-            strong_tier=use_strong_panel,
-            family_sequence=tb_fam_seq,
+            strong_tier=tb_strong,
+            slot_preferences=[["glm-5.3", "hy4", "deepseek-v4.1-flash"]],
             exclude_families=tb_excl_fams,
         )
-        if not tb_panel and len(parsed_primary) < 2:
+        if not tb_panel:
             tb_panel = router.pick_diverse_panel(
                 "adjudicator",
                 count=1,
-                strong_tier=use_strong_panel,
-                family_sequence=tb_fam_seq,
+                strong_tier=tb_strong,
+                slot_preferences=[["glm-5.3", "hy4", "deepseek-v4.1-flash"]],
             )
         tb_model = tb_panel[0] if tb_panel else None
         if tb_model:
@@ -391,9 +427,10 @@ def _run_adjudicator_vote(
             tb_ok, tb_data, _ = _run_vote_call(
                 tb_model,
                 eff_override=None,
-                log_role="adjudicator_rescue",
+                log_role="adjudicator_tiebreak",
                 call_deadline=tb_deadline,
                 exclude_families=tb_excl_fams,
+                slot_strong=tb_strong,
             )
             rescue_ran = True
             tb_parsed = _parse_vote_item(tb_ok, tb_data)
@@ -405,9 +442,10 @@ def _run_adjudicator_vote(
     attack_confs: list[float] = []
     cluster_keep_votes: Counter[str] = Counter()
     exclude_proc_votes: Counter[str] = Counter()
+    exclude_atom_votes: Counter[str] = Counter()
     exclude_event_votes: Counter[str] = Counter()
 
-    for v_verdict, kept_c, excl_p, excl_e, v_conf in parsed_primary:
+    for v_verdict, kept_c, excl_p, excl_a, excl_e, v_conf in parsed_primary:
         if v_verdict == "benign":
             benign_votes += 1
             continue
@@ -417,6 +455,8 @@ def _run_adjudicator_vote(
             cluster_keep_votes[cid] += 1
         for ptag in excl_p:
             exclude_proc_votes[ptag] += 1
+        for atag in excl_a:
+            exclude_atom_votes[atag] += 1
         for pid in excl_e:
             exclude_event_votes[pid] += 1
 
@@ -493,19 +533,29 @@ def _run_adjudicator_vote(
 
     if kept_clusters:
         kept_id_set = {c.cluster_id for c in kept_clusters}
+        challenged_benign = set(state.challenge.suspect_benign_clusters) if state.challenge.ran else set()
         for c in proposal.confirmed_clusters:
             if c.cluster_id in kept_id_set:
                 continue
             c_votes = cluster_keep_votes[c.cluster_id]
-            unanimously_rejected_3 = v_valid >= 3 and c_votes == 0
-            allow_newbin_stage = (
-                is_overlapping_same_host_newbin_stage(graph, c, kept_clusters)
-                and not unanimously_rejected_3
+            unanimously_rejected = v_valid >= 2 and c_votes == 0
+            novel_proc_cnt = sum(
+                1
+                for pk in c.process_keys
+                if (pn := graph.procs.get(pk)) is not None and pn.has_novel_image
+            )
+            auto_newbin_companion = (
+                c.cluster_id in comp_set
+                and novel_proc_cnt >= 2
+                and c.cluster_id not in challenged_benign
+            )
+            allow_newbin_stage = is_overlapping_same_host_newbin_stage(graph, c, kept_clusters) and (
+                not unanimously_rejected or auto_newbin_companion
             )
             allow_det_stage = (
                 c.cluster_id in det_anchor_set
                 and is_corroborated_deterministic_stage(graph, c, kept_clusters)
-                and not unanimously_rejected_3
+                and not unanimously_rejected
             )
             if allow_newbin_stage or allow_det_stage:
                 kept_clusters.append(c)
@@ -524,27 +574,31 @@ def _run_adjudicator_vote(
     excl_thresh = max(2, math.ceil(attack_votes * 2 / 3)) if v_valid >= 2 else 1
     proc_excl_thresh = max(2, math.ceil(attack_votes * 2 / 3))
     locked_event_pids = {
-        pid for ptag in locked_proc_ids for pid in proc_id_to_pids.get(ptag, ())
+        pid for aid in locked_atom_ids for pid in atom_id_to_pids.get(aid, ())
     }
     voted_excl_pids = {
         pid
         for pid, cnt in exclude_event_votes.items()
         if attack_votes > 0 and cnt >= excl_thresh and pid not in locked_event_pids
     }
+    for atag, cnt in exclude_atom_votes.items():
+        if attack_votes > 0 and cnt >= excl_thresh and atag not in locked_atom_ids:
+            voted_excl_pids.update(p for p in atom_id_to_pids.get(atag, ()) if p not in locked_event_pids)
     excluded_proc_tags: list[str] = []
     for ptag, cnt in exclude_proc_votes.items():
         if attack_votes > 0 and cnt >= proc_excl_thresh and ptag not in locked_proc_ids:
             excluded_proc_tags.append(ptag)
-            voted_excl_pids.update(proc_id_to_pids.get(ptag, ()))
+            voted_excl_pids.update(p for p in proc_id_to_pids.get(ptag, ()) if p not in locked_event_pids)
 
     kept_cids = {c.cluster_id for c in kept_clusters}
     kept_cluster_pids = {pid for c in kept_clusters for pid in cluster_core_ids(c)}
+    extra_keep_set = set(proposal.extra_pids)
     pruned_only_pids = {
         pid
         for c in proposal.confirmed_clusters
         if c.cluster_id not in kept_cids
         for pid in c.event_ids
-        if pid not in kept_cluster_pids
+        if pid not in kept_cluster_pids and pid not in extra_keep_set
     }
     merged_excl = set(proposal.excluded_pids) | pruned_only_pids | voted_excl_pids
     merged_extra = [pid for pid in proposal.extra_pids if pid not in merged_excl]
@@ -567,6 +621,7 @@ def _run_adjudicator_vote(
 
 
 def adjudicate_node(state: InvestigationState) -> InvestigationState:
+    state.refresh_tier()
     graph = state.graph
     basket = state.basket
     toolbox = state.toolbox
@@ -811,7 +866,7 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
         clusters=final_clusters,
         excluded_pids=effective_excluded,
         extra_ids=expanded_extra,
-        must_keep_ids=[],
+        must_keep_ids=sorted(protected_pids & set(all_confirmed_ids)),
         max_physical_ids=state.max_physical_ids,
         apply_cohesion=False,
         use_core_witness_only=True,

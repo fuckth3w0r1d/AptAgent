@@ -4,6 +4,7 @@ from submission_agent.orchestration.nodes import (
     adjudicate_node,
     blindspot_audit_node,
     build_env_node,
+    challenge_node,
     finalize_node,
     investigate_node,
     ta_attribute_node,
@@ -47,6 +48,8 @@ def _route_after_investigate(state: InvestigationState) -> str:
         and not state.strong_signal_clusters
     ):
         return "blindspot_audit"
+    if state.proposal.verdict == "attack":
+        return "challenge"
     return "adjudicate"
 
 
@@ -70,6 +73,7 @@ def build_investigation_graph() -> StateGraph[InvestigationState]:
     graph.add_node("triage", triage_node)
     graph.add_node("blindspot_audit", blindspot_audit_node)
     graph.add_node("investigate", investigate_node)
+    graph.add_node("challenge", challenge_node)
     graph.add_node("adjudicate", adjudicate_node)
     graph.add_node("ta_attribute", ta_attribute_node)
     graph.add_node("finalize", finalize_node)
@@ -81,6 +85,7 @@ def build_investigation_graph() -> StateGraph[InvestigationState]:
     graph.add_conditional_edges("triage", _route_after_triage)
     graph.add_conditional_edges("blindspot_audit", _route_after_blindspot)
     graph.add_conditional_edges("investigate", _route_after_investigate)
+    graph.add_edge("challenge", "adjudicate")
     graph.add_conditional_edges("adjudicate", _route_after_adjudicate)
     graph.add_edge("ta_attribute", "finalize")
     graph.add_edge("finalize", END)
@@ -90,7 +95,7 @@ def build_investigation_graph() -> StateGraph[InvestigationState]:
 def run_scenario_workflow(ctx: ScenarioRunContext) -> tuple[ScenarioPrediction, GraphRunResult[InvestigationState]]:
     state = InvestigationState(ctx=ctx)
     workflow = build_investigation_graph()
-    result = workflow.run(state, max_steps=16, should_abort=_should_abort_to_finalize)
+    result = workflow.run(state, max_steps=20, should_abort=_should_abort_to_finalize)
     pred = result.state.final_prediction
     if pred is None:
         pred = result.state.checkpoint_prediction or ScenarioPrediction(

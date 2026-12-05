@@ -26,6 +26,7 @@ _AUDIT_ALLOWED_TOOLS = frozenset(
 
 
 def blindspot_audit_node(state: InvestigationState) -> InvestigationState:
+    state.refresh_tier()
     state.blindspot_audited = True
     graph = state.graph
     basket = state.basket
@@ -97,7 +98,7 @@ def blindspot_audit_node(state: InvestigationState) -> InvestigationState:
                     calls,
                     allowed_tools=_AUDIT_ALLOWED_TOOLS,
                     max_calls=4,
-                    max_total_chars=12000,
+                    max_total_chars=16000,
                 )
                 tool_turns += 1
                 messages.append({"role": "assistant", "content": json.dumps(data, ensure_ascii=False)[:2400]})

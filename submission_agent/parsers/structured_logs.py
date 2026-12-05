@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from datetime import UTC, datetime
@@ -10,7 +11,9 @@ from submission_agent.parsers.common import (
     clean_str,
     normalize_host,
     normalize_ip,
+    normalize_pid,
     parse_iso_timestamp,
+    parse_numeric_timestamp,
 )
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
@@ -65,12 +68,20 @@ def sniff_log_format(filepath: str, sample_lines: list[str]) -> str:
         return "auditd"
     if _SURICATA_FAST_RE.match(first):
         return "suricata_fast"
+    if first.startswith("#separator"):
+        return "zeek_tsv"
     if first.startswith("{") and first.endswith("}"):
         try:
             obj = json.loads(first)
             if isinstance(obj, dict):
                 if "rule" in obj and ("agent" in obj or "full_log" in obj or "manager" in obj):
                     return "wazuh_json"
+                if "event_type" in obj and ("alert" in obj or "src_ip" in obj or "dest_ip" in obj):
+                    return "suricata_eve"
+                if "ts" in obj and any(k in obj for k in ("id.orig_h", "id.resp_h", "conn_uids", "uid")):
+                    return "zeek_json"
+                if "object" in obj or "properties" in obj or "timestamp_ms" in obj:
+                    return "ecar_json"
                 return "jsonl_generic"
         except json.JSONDecodeError:
             pass
@@ -262,8 +273,26 @@ def parse_wazuh_json_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
     user = clean_str(data.get("srcuser") or data.get("dstuser") or data.get("user"))
     audit_obj = data.get("audit")
     execve_obj = audit_obj.get("execve") if isinstance(audit_obj, dict) else None
-    execve_a0 = execve_obj.get("a0") if isinstance(execve_obj, dict) else None
-    cmd = clean_str(data.get("command") or execve_a0)
+    execve_cmd = ""
+    if isinstance(execve_obj, dict):
+        arg_items: list[tuple[int, str]] = []
+        for k, v in execve_obj.items():
+            if k.startswith("a") and k[1:].isdigit() and v not in (None, ""):
+                arg_items.append((int(k[1:]), str(v)))
+        if arg_items:
+            arg_items.sort(key=lambda item: item[0])
+            execve_cmd = " ".join(v for _, v in arg_items)
+    win_obj = data.get("win") if isinstance(data.get("win"), dict) else {}
+    win_sys = win_obj.get("system") if isinstance(win_obj.get("system"), dict) else {}
+    win_ed = win_obj.get("eventdata") if isinstance(win_obj.get("eventdata"), dict) else {}
+    win_cmd = clean_str(win_ed.get("commandLine") or win_ed.get("CommandLine"))
+    win_img = clean_str(win_ed.get("image") or win_ed.get("Image") or win_ed.get("newProcessName"))
+    win_pimg = clean_str(win_ed.get("parentImage") or win_ed.get("ParentImage"))
+    win_user = clean_str(win_ed.get("targetUserName") or win_ed.get("subjectUserName"))
+    win_eid = clean_str(win_sys.get("eventID"))
+    cmd = clean_str(data.get("command") or execve_cmd or win_cmd)
+    if not user and win_user:
+        user = win_user
     extra: dict[str, Any] = {}
     if rule_id:
         extra["rule_id"] = rule_id
@@ -313,12 +342,76 @@ def parse_wazuh_json_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
         timestamp=ts_val,
         host=host,
         event_type=f"wazuh:{rule_id}" if rule_id else "wazuh:alert",
-        action=rule_id,
+        action=rule_id or win_eid,
         user=user,
+        image_path=win_img,
+        parent_image=win_pimg,
         src_ip=src_ip,
         dst_ip=dst_ip,
         command_line=cmd,
         summary=summary[:360],
+        extra=extra,
+    )
+
+
+def parse_suricata_eve_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
+    obj = raw
+    if "raw_text" in raw and len(raw) == 1:
+        try:
+            parsed = json.loads(str(raw["raw_text"]))
+            if isinstance(parsed, dict):
+                obj = parsed
+        except json.JSONDecodeError:
+            obj = {}
+    ts_val = parse_iso_timestamp(str(obj.get("timestamp") or ""))
+    if ts_val is None:
+        ts_val = parse_numeric_timestamp(obj.get("ts"))
+    host = normalize_host(str(obj.get("host") or obj.get("sensor") or ""), ref.filepath)
+    src_ip = normalize_ip(obj.get("src_ip"))
+    dst_ip = normalize_ip(obj.get("dest_ip") or obj.get("dst_ip"))
+    src_port = clean_str(obj.get("src_port"))
+    dst_port = clean_str(obj.get("dest_port") or obj.get("dst_port"))
+    eve_type = clean_str(obj.get("event_type") or "alert").lower()
+    alert = obj.get("alert") if isinstance(obj.get("alert"), dict) else {}
+    sig = clean_str(alert.get("signature"))
+    sid = clean_str(alert.get("signature_id"))
+    cat = clean_str(alert.get("category"))
+    sev = alert.get("severity")
+    http_obj = obj.get("http") if isinstance(obj.get("http"), dict) else {}
+    dns_obj = obj.get("dns") if isinstance(obj.get("dns"), dict) else {}
+    tls_obj = obj.get("tls") if isinstance(obj.get("tls"), dict) else {}
+    domain = clean_str(http_obj.get("hostname") or dns_obj.get("rrname") or tls_obj.get("sni"))
+    url = clean_str(http_obj.get("url"))
+    extra: dict[str, Any] = {"proto": clean_str(obj.get("proto"))}
+    if sid:
+        extra["sid"] = sid
+    if cat:
+        extra["classification"] = cat
+    if sev is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            extra["priority"] = int(sev)
+    if http_obj.get("http_user_agent"):
+        extra["user_agent"] = clean_str(http_obj.get("http_user_agent"))
+    if http_obj.get("status") is not None:
+        extra["status_code"] = http_obj.get("status")
+    msg = sig or f"suricata:{eve_type}"
+    return NormalizedEvent(
+        physical_id=ref.physical_id,
+        filepath=ref.filepath,
+        linenumber=ref.linenumber,
+        source_type="ids_alert",
+        timestamp=ts_val,
+        host=host,
+        event_type=f"suricata:{eve_type}" if eve_type else "suricata:alert",
+        action=sid or eve_type,
+        src_ip=src_ip,
+        src_port=src_port,
+        dst_ip=dst_ip,
+        dst_port=dst_port,
+        domain=domain,
+        url=url,
+        uid=clean_str(obj.get("flow_id")),
+        summary=f"suricata[{sid or eve_type}] {msg} | {src_ip}:{src_port or '-'}->{dst_ip}:{dst_port or '-'}"[:360],
         extra=extra,
     )
 
@@ -390,11 +483,7 @@ def parse_generic_jsonl_record(ref: IndexedRef, raw: dict[str, Any]) -> Normaliz
         except json.JSONDecodeError:
             pass
     ts_raw = obj.get("timestamp") or obj.get("@timestamp") or obj.get("ts") or obj.get("time")
-    ts_val: float | None = None
-    if isinstance(ts_raw, (int, float)):
-        ts_val = float(ts_raw) / 1000.0 if float(ts_raw) > 1e11 else float(ts_raw)
-    elif isinstance(ts_raw, str):
-        ts_val = parse_iso_timestamp(ts_raw)
+    ts_val = parse_numeric_timestamp(ts_raw)
     host = normalize_host(str(obj.get("host") or obj.get("hostname") or obj.get("computer") or ""), ref.filepath)
     evt_type = clean_str(obj.get("event_type") or obj.get("type") or obj.get("event") or "jsonl")
     user = clean_str(obj.get("user") or obj.get("username") or obj.get("principal"))
@@ -415,7 +504,7 @@ def parse_generic_jsonl_record(ref: IndexedRef, raw: dict[str, Any]) -> Normaliz
         event_type=evt_type,
         action=clean_str(obj.get("action") or obj.get("level")),
         user=user,
-        pid=clean_str(obj.get("pid")),
+        pid=normalize_pid(obj.get("pid")),
         image_path=img,
         command_line=cmd,
         target_path=tgt,
@@ -442,7 +531,7 @@ def parse_kv_text_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEven
         event_type=kv.get("event_type") or kv.get("type") or "kv_log",
         action=kv.get("action") or "",
         user=clean_str(kv.get("user") or kv.get("username")),
-        pid=clean_str(kv.get("pid")),
+        pid=normalize_pid(kv.get("pid")),
         image_path=clean_str(kv.get("exe") or kv.get("image")),
         command_line=clean_str(kv.get("cmd") or kv.get("command")),
         target_path=clean_str(kv.get("path") or kv.get("file")),

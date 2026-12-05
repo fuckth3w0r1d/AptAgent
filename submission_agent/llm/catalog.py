@@ -45,7 +45,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         output_cny_per_million=18.0,
         safe_efforts=("none", "low", "medium", "high", "max"),
         supports_none_off=True,
-        default_effort="low",
+        default_effort="none",
     ),
     "glm-5.3": ModelSpec(
         name="glm-5.3",

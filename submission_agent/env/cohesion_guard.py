@@ -6,7 +6,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from submission_agent.env.baseline import source_family
-from submission_agent.schema import NormalizedEvent
+from submission_agent.schema import TERM_EVENT_TYPES, NormalizedEvent
 
 if TYPE_CHECKING:
     from submission_agent.env.graph_builder import ScenarioEntityGraph
@@ -162,7 +162,10 @@ def filter_host_cohesion(
 
     windows: dict[str, tuple[float, float]] = {}
     for h, evs in host_events.items():
-        ts = [ev.timestamp for ev in evs if ev.timestamp is not None]
+        non_term_ts = [
+            ev.timestamp for ev in evs if ev.timestamp is not None and ev.event_type not in TERM_EVENT_TYPES
+        ]
+        ts = non_term_ts or [ev.timestamp for ev in evs if ev.timestamp is not None]
         if ts:
             windows[h] = (min(ts) - window_before_s, max(ts) + window_after_s)
 
@@ -196,6 +199,8 @@ def filter_host_cohesion(
         a = graph.cluster_by_id.get(str(lk.get("src", "")))
         b = graph.cluster_by_id.get(str(lk.get("dst", "")))
         if a is None or b is None:
+            continue
+        if not any(p in pid_set for p in a.event_ids) or not any(p in pid_set for p in b.event_ids):
             continue
         hosts_a = [
             ca
@@ -276,9 +281,13 @@ def filter_host_cohesion(
                 else:
                     merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
             total_cnt = len(stamps)
-            if total_cnt <= 4:
+            pair_strong = (
+                max(strength.get(ha, 0.0), strength.get(hb, 0.0)) >= 0.80
+                or bool(ext_by_host[ha] & ext_by_host[hb])
+            )
+            if total_cnt <= 4 and pair_strong:
                 wide_intervals = [
-                    (windows[h][0] - 9000.0, windows[h][1] + 600.0)
+                    (windows[h][0] - 3600.0, windows[h][1] + 600.0)
                     for h in (ha, hb)
                     if h in windows
                 ]

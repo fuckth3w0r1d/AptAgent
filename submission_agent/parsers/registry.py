@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
+from collections import Counter
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from submission_agent.parsers.auditd import AuditdSequenceAssembler, parse_auditd_record
+from submission_agent.parsers.common import normalize_host
 from submission_agent.parsers.ecar import parse_ecar_record
 from submission_agent.parsers.index_loader import (
     is_bash_history_path,
@@ -24,6 +27,7 @@ from submission_agent.parsers.structured_logs import (
     parse_iis_fields_header,
     parse_iis_w3c_record,
     parse_kv_text_record,
+    parse_suricata_eve_record,
     parse_suricata_fast_record,
     parse_wazuh_json_record,
     sniff_log_format,
@@ -47,7 +51,13 @@ ZEEK_STREAMS = frozenset(
         "dhcp",
         "dns",
         "files",
+        "ftp",
         "http",
+        "kerberos",
+        "ldap",
+        "ldap_search",
+        "mysql",
+        "notice",
         "ntlm",
         "ocsp",
         "pe",
@@ -55,8 +65,11 @@ ZEEK_STREAMS = frozenset(
         "smb_files",
         "smb_mapping",
         "smtp",
+        "socks",
         "ssh",
         "ssl",
+        "tunnel",
+        "weird",
         "x509",
     }
 )
@@ -80,16 +93,75 @@ _ZEEK_INDICATOR_KEYS = (
 
 
 def _parse_json_auto(ref: IndexedRef, raw: dict[str, Any], *, stream_hint: str) -> NormalizedEvent:
-    if isinstance(raw, dict):
-        if "ts" in raw and any(k in raw for k in _ZEEK_INDICATOR_KEYS):
+    obj = raw
+    if "raw_text" in raw and len(raw) == 1:
+        try:
+            parsed = json.loads(str(raw["raw_text"]))
+            if isinstance(parsed, dict):
+                obj = parsed
+        except json.JSONDecodeError:
+            pass
+    if isinstance(obj, dict):
+        if "ts" in obj and any(k in obj for k in _ZEEK_INDICATOR_KEYS):
             stream = _normalize_zeek_stream(stream_hint) or "unknown"
-            return parse_zeek_record(ref, raw, zeek_stream=stream)
-        if "rule" in raw and ("agent" in raw or "full_log" in raw or "manager" in raw):
-            return parse_wazuh_json_record(ref, raw)
-        if "object" in raw or "properties" in raw or "timestamp_ms" in raw:
-            return parse_ecar_record(ref, raw)
-        return parse_generic_jsonl_record(ref, raw)
-    return parse_ecar_record(ref, raw)
+            return parse_zeek_record(ref, obj, zeek_stream=stream)
+        if "rule" in obj and ("agent" in obj or "full_log" in obj or "manager" in obj):
+            return parse_wazuh_json_record(ref, obj)
+        if "event_type" in obj and ("alert" in obj or "src_ip" in obj or "dest_ip" in obj):
+            return parse_suricata_eve_record(ref, obj)
+        if "object" in obj or "properties" in obj or "timestamp_ms" in obj:
+            return parse_ecar_record(ref, obj)
+        return parse_generic_jsonl_record(ref, obj)
+    return parse_ecar_record(ref, obj)
+
+
+def _parse_zeek_tsv_header(sample_lines: list[str]) -> tuple[str, list[str] | None, str]:
+    sep = "\t"
+    fields: list[str] | None = None
+    stream = ""
+    for ln in sample_lines:
+        if ln.startswith("#separator"):
+            raw_sep = ln[len("#separator") :].strip()
+            if raw_sep == "\\x09":
+                sep = "\t"
+            elif raw_sep:
+                sep = raw_sep
+        elif ln.startswith("#path"):
+            stream = _normalize_zeek_stream(ln[len("#path") :].strip())
+        elif ln.startswith("#fields"):
+            cols = ln[len("#fields") :].strip().split(sep if sep != "\t" else None)
+            if cols:
+                fields = cols
+    return sep, fields, stream
+
+
+def _parse_zeek_tsv_record(
+    ref: IndexedRef,
+    raw: dict[str, Any],
+    *,
+    sep: str,
+    fields: list[str] | None,
+    stream: str,
+) -> NormalizedEvent:
+    line = str(raw.get("raw_text", "")).rstrip("\r\n")
+    if not line or line.startswith("#") or not fields:
+        return NormalizedEvent(
+            physical_id=ref.physical_id,
+            filepath=ref.filepath,
+            linenumber=ref.linenumber,
+            source_type=f"zeek_{stream or 'conn'}",
+            host=normalize_host("", ref.filepath),
+            event_type=f"zeek:{stream or 'comment'}",
+            summary=line[:240],
+        )
+    parts = line.split(sep)
+    obj: dict[str, Any] = {}
+    for idx, col in enumerate(fields):
+        if idx < len(parts):
+            val = parts[idx]
+            if val and val != "-":
+                obj[col] = val
+    return parse_zeek_record(ref, obj, zeek_stream=stream or "conn")
 
 
 def _sniff_file_head(raw_filepath: str, data_dir: Path, *, max_lines: int = 8) -> list[str]:
@@ -126,7 +198,7 @@ class ParserRegistry:
         if name == "ecar.json":
             return parse_ecar_record, "ecar"
         norm_zeek = _normalize_zeek_stream(stem)
-        if suffix == ".json" and norm_zeek in ZEEK_STREAMS:
+        if suffix in {".json", ".jsonl", ".ndjson"} and norm_zeek in ZEEK_STREAMS:
             return (lambda ref, raw, _s=norm_zeek: parse_zeek_record(ref, raw, zeek_stream=_s)), f"zeek_{norm_zeek}"
         if suffix == ".xml":
             if "sysmon" in name:
@@ -136,7 +208,7 @@ class ParserRegistry:
             return (lambda ref, raw: parse_windows_xml_record(ref, raw, source_type="win_xml")), "win_xml"
         if is_bash_history_path(path):
             return parse_bash_history_record, "bash_history"
-        if suffix == ".json":
+        if suffix in {".json", ".jsonl", ".ndjson"}:
             return (lambda ref, raw, _s=stem: _parse_json_auto(ref, raw, stream_hint=_s)), "json_auto"
 
         if sample_lines:
@@ -145,16 +217,24 @@ class ParserRegistry:
                 return parse_auditd_record, "auditd"
             if sniffed == "iis_w3c":
                 return parse_iis_w3c_record, "iis_w3c"
+            if sniffed == "zeek_tsv":
+                return (lambda ref, raw, _s=stem: _parse_zeek_tsv_record(ref, raw, sep="\t", fields=None, stream=_s)), "zeek_tsv"
             if sniffed == "suricata_fast":
                 return parse_suricata_fast_record, "suricata_fast"
+            if sniffed == "suricata_eve":
+                return parse_suricata_eve_record, "ids_alert"
             if sniffed == "wazuh_json":
                 return parse_wazuh_json_record, "wazuh_json"
+            if sniffed == "zeek_json":
+                return (lambda ref, raw, _s=stem: _parse_json_auto(ref, raw, stream_hint=_s)), "json_auto"
+            if sniffed == "ecar_json":
+                return parse_ecar_record, "ecar"
             if sniffed == "apache_error":
                 return parse_apache_error_record, "apache_error"
             if sniffed == "web_access":
                 return parse_web_access_record, "web_access"
             if sniffed == "jsonl_generic":
-                return parse_generic_jsonl_record, "jsonl_generic"
+                return (lambda ref, raw, _s=stem: _parse_json_auto(ref, raw, stream_hint=_s)), "jsonl_generic"
             if sniffed == "kv_generic":
                 return parse_kv_text_record, "kv_generic"
             if sniffed == "syslog":
@@ -209,6 +289,10 @@ def iter_normalized_events(
     parser: RecordParser = parse_text_fallback
     format_tag = "text"
     iis_fields: list[str] | None = None
+    zeek_tsv_sep = "\t"
+    zeek_tsv_fields: list[str] | None = None
+    zeek_tsv_stream = ""
+    year_votes: Counter[int] = Counter()
     inferred_year: int | None = None
     anchor_ts: float | None = None
     last_syslog_ts: float | None = None
@@ -231,12 +315,19 @@ def iter_normalized_events(
                 sample = _sniff_file_head(ref.filepath, data_dir)
             parser, format_tag = ParserRegistry.resolve(ref.filepath, sample_lines=sample)
             iis_fields = None
+            zeek_tsv_fields = None
+            zeek_tsv_sep = "\t"
+            zeek_tsv_stream = _normalize_zeek_stream(p_path.stem)
             if format_tag == "iis_w3c" and sample:
                 for sl in sample:
                     hdr = parse_iis_fields_header(sl)
                     if hdr:
                         iis_fields = hdr
                         break
+            elif format_tag == "zeek_tsv" and sample:
+                zeek_tsv_sep, zeek_tsv_fields, parsed_stream = _parse_zeek_tsv_header(sample)
+                if parsed_stream:
+                    zeek_tsv_stream = parsed_stream
             last_syslog_ts = anchor_ts
             file_event_seq = 0
         file_event_seq += 1
@@ -247,6 +338,19 @@ def iter_normalized_events(
                 if hdr:
                     iis_fields = hdr
                 event = parse_iis_w3c_record(ref, raw, fields=iis_fields)
+            elif format_tag == "zeek_tsv":
+                raw_txt = str(raw.get("raw_text", ""))
+                if raw_txt.startswith("#fields"):
+                    cols = raw_txt[len("#fields") :].strip().split(zeek_tsv_sep if zeek_tsv_sep != "\t" else None)
+                    if cols:
+                        zeek_tsv_fields = cols
+                event = _parse_zeek_tsv_record(
+                    ref,
+                    raw,
+                    sep=zeek_tsv_sep,
+                    fields=zeek_tsv_fields,
+                    stream=zeek_tsv_stream,
+                )
             elif parser is parse_syslog_record:
                 event = parse_syslog_record(
                     ref,
@@ -258,12 +362,14 @@ def iter_normalized_events(
                     last_syslog_ts = event.timestamp
             else:
                 event = parser(ref, raw)
-                if anchor_ts is None and event.timestamp is not None:
+                if event.timestamp is not None and len(year_votes) < 256:
                     try:
                         yr = datetime.fromtimestamp(event.timestamp, tz=UTC).year
                         if 2000 <= yr <= 2035:
-                            inferred_year = yr
-                            anchor_ts = event.timestamp
+                            year_votes[yr] += 1
+                            inferred_year = year_votes.most_common(1)[0][0]
+                            if anchor_ts is None:
+                                anchor_ts = event.timestamp
                     except (OverflowError, OSError, ValueError):
                         pass
         except Exception as err:

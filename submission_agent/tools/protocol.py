@@ -58,12 +58,14 @@ class ToolRegistry:
         *,
         allowed_tools: set[str] | None = None,
         max_calls: int = 4,
-        max_total_chars: int = 12000,
+        max_total_chars: int = 16000,
         query_cache: dict[str, str] | None = None,
     ) -> ToolBatchResult:
         if not isinstance(calls, list) or not calls:
             return ToolBatchResult("No valid tool calls provided.", 0, 0)
 
+        capped_calls = calls[:max_calls]
+        total_batch_calls = len(capped_calls)
         cache = self.default_cache if query_cache is None else query_cache
         blocks: list[str] = []
         errors: list[str] = []
@@ -71,7 +73,7 @@ class ToolRegistry:
         executed = 0
         cached = 0
 
-        for idx, raw_call in enumerate(calls[:max_calls], start=1):
+        for idx, raw_call in enumerate(capped_calls, start=1):
             if not isinstance(raw_call, dict):
                 continue
             tool_name = str(raw_call.get("tool") or raw_call.get("name") or "").strip().lower()
@@ -104,6 +106,9 @@ class ToolRegistry:
             if remaining_budget <= 120:
                 blocks.append(f"[Call {idx}: {tool_name}] omitted due to turn output budget ({max_total_chars} chars).")
                 break
+            remaining_calls = max(1, total_batch_calls - (idx - 1))
+            per_call_cap = max(3000, remaining_budget // remaining_calls)
+            call_limit = min(remaining_budget, per_call_cap)
 
             cache_key = self._canonical_cache_key(spec, raw_args)
             if cache_key in cache:
@@ -126,8 +131,8 @@ class ToolRegistry:
                 errors.append(out_text)
 
             executed += 1
-            if len(out_text) > remaining_budget:
-                cut_limit = max(40, remaining_budget - 44)
+            if len(out_text) > call_limit:
+                cut_limit = max(40, call_limit - 44)
                 nl_pos = out_text.rfind("\n", 0, cut_limit)
                 shown_prefix = out_text[:nl_pos] if nl_pos > 40 else out_text[:cut_limit]
                 shown_aliases = {

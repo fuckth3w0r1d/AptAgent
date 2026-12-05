@@ -5,11 +5,11 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from typing import Any
 
-from submission_agent.parsers.common import clean_str, normalize_host, normalize_ip
+from submission_agent.parsers.common import clean_str, normalize_host, normalize_ip, normalize_pid
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
 _AUDIT_HEADER_RE = re.compile(
-    r"^type=([A-Z0-9_]+)\s+msg=audit\((\d+(?:\.\d+)?):(\d+)\):\s*(.*)$"
+    r"^(?:node=(\S+)\s+)?type=([A-Z0-9_]+)\s+msg=audit\((\d+(?:\.\d+)?):(\d+)\):\s*(.*)$"
 )
 _AUDIT_KV_RE = re.compile(r"""([A-Za-z0-9_]+)=(?:"([^"]*)"|'([^']*)'|([^\s\x1d]+))""")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{4,}$")
@@ -73,7 +73,7 @@ def _extract_audit_kv(body: str) -> tuple[dict[str, str], set[str]]:
     return kv, quoted_keys
 
 
-def _decode_saddr_ipv4(hex_saddr: str) -> tuple[str, str]:
+def _decode_saddr(hex_saddr: str) -> tuple[str, str]:
     raw = (hex_saddr or "").strip()
     if len(raw) < 16 or not _HEX_RE.fullmatch(raw):
         return "", ""
@@ -84,11 +84,23 @@ def _decode_saddr_ipv4(hex_saddr: str) -> tuple[str, str]:
     if len(data) < 8:
         return "", ""
     family = int.from_bytes(data[0:2], "little")
-    if family != 2:
-        return "", ""
     port = int.from_bytes(data[2:4], "big")
-    ip = ".".join(str(b) for b in data[4:8])
-    return normalize_ip(ip), str(port) if port > 0 else ""
+    port_str = str(port) if port > 0 else ""
+    if family == 2:
+        ip = ".".join(str(b) for b in data[4:8])
+        return normalize_ip(ip), port_str
+    if family == 10 and len(data) >= 24:
+        addr_bytes = data[8:24]
+        if addr_bytes[:12] == b"\x00" * 10 + b"\xff\xff":
+            ip = ".".join(str(b) for b in addr_bytes[12:16])
+            return normalize_ip(ip), port_str
+        groups = [f"{int.from_bytes(addr_bytes[i : i + 2], 'big'):x}" for i in range(0, 16, 2)]
+        return ":".join(groups), port_str
+    return "", ""
+
+
+def _decode_saddr_ipv4(hex_saddr: str) -> tuple[str, str]:
+    return _decode_saddr(hex_saddr)
 
 
 def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
@@ -106,15 +118,17 @@ def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
             summary=line[:320],
         )
 
-    rec_type, ts_str, seq, body = m.groups()
+    rec_node, rec_type, ts_str, seq, body = m.groups()
+    if rec_node:
+        host = normalize_host(rec_node, ref.filepath)
     try:
         timestamp: float | None = float(ts_str)
     except ValueError:
         timestamp = None
 
     kv, quoted_keys = _extract_audit_kv(body)
-    pid = clean_str(kv.get("pid"))
-    ppid = clean_str(kv.get("ppid"))
+    pid = normalize_pid(kv.get("pid"))
+    ppid = normalize_pid(kv.get("ppid"))
     user = clean_str(kv.get("UID") or kv.get("EUID") or kv.get("acct") or kv.get("uid"))
     image_path = clean_str(kv.get("exe"))
     comm = clean_str(kv.get("comm"))
@@ -150,7 +164,7 @@ def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
     elif rec_type == "CWD":
         target_path = _decode_if_unquoted("cwd")
     elif rec_type == "SOCKADDR":
-        dst_ip, dst_port = _decode_saddr_ipv4(kv.get("saddr", ""))
+        dst_ip, dst_port = _decode_saddr(kv.get("saddr", ""))
 
     extra: dict[str, Any] = {"audit_type": rec_type, "audit_seq": seq}
     for key in ("key", "success", "exit", "ses", "tty", "auid", "AUID", "comm", "nametype"):

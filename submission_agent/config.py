@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ANALYZER = "aptagent_v20"
+DEFAULT_ANALYZER = "aptagent_v21"
 
 
 def parse_openai_models(raw_value: str | None) -> list[str]:
@@ -73,6 +73,7 @@ class PipelineConfig:
     detectors: dict[str, Any] = field(default_factory=dict)
     correlator: dict[str, Any] = field(default_factory=dict)
     harness: dict[str, Any] = field(default_factory=dict)
+    budget: dict[str, Any] = field(default_factory=dict)
     llm: dict[str, Any] = field(default_factory=dict)
     output: dict[str, Any] = field(default_factory=dict)
 
@@ -148,6 +149,7 @@ class PipelineConfig:
             detectors=dict(merged.get("detectors", {})),
             correlator=dict(merged.get("correlator", {})),
             harness=dict(merged.get("harness", {})),
+            budget=dict(merged.get("budget", {})),
             llm=dict(merged.get("llm", {})),
             output=dict(merged.get("output", {})),
         )

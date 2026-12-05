@@ -295,13 +295,13 @@ class ModelRouter:
         approx_in = max(100, math.ceil(utf8_bytes / 3.2) + 64)
         eff = safe_reasoning_effort(model, effort)
         if eff in {"high", "max"}:
-            exp_out = max_tokens
+            exp_out = min(max_tokens, 4096)
         elif eff == "medium":
-            exp_out = min(max_tokens, 3200)
+            exp_out = min(max_tokens, 2600)
         elif eff == "none":
-            exp_out = min(max_tokens, 1000)
+            exp_out = min(max_tokens, 700)
         else:
-            exp_out = min(max_tokens, 2200)
+            exp_out = min(max_tokens, 1400)
         return estimate_cost_cny(model, approx_in, exp_out)
 
     def resolve_effort_and_tokens(
@@ -376,7 +376,7 @@ class ModelRouter:
         last_outcome: CallOutcome | None = None
         last_resp: LLMResponse | None = None
 
-        max_attempts = 3 if allow_fallback else 1
+        max_attempts = 2 if allow_fallback else 1
         same_model_downgrades = 0
         cross_model_switches = 0
 
@@ -427,6 +427,25 @@ class ModelRouter:
             if not allow_fallback or attempt + 1 >= max_attempts:
                 break
             err_low = (outcome.error or "").lower()
+            if err_low == "scenario_budget_exhausted" and not self.client.budget.is_hard_fused():
+                rem_scen_b = (
+                    max(0.0, scenario_budget_remaining_cny - total_cost)
+                    if scenario_budget_remaining_cny is not None
+                    else self.client.budget.remaining_cny
+                )
+                if not is_flash_model(current_model) and rem_scen_b > 0.005:
+                    alt_flash = self.pick_fallback_model(
+                        role,
+                        current_model,
+                        exclude=tried_models,
+                        exclude_families=exclude_families,
+                        strong_tier=False,
+                    )
+                    if alt_flash:
+                        current_model = alt_flash
+                        current_effort_override = "none" if get_model_spec(alt_flash).supports_none_off else "low"
+                        cross_model_switches += 1
+                        continue
             if self.client.budget.is_hard_fused() or err_low in {
                 "global_budget_exhausted",
                 "scenario_budget_exhausted",
@@ -463,7 +482,11 @@ class ModelRouter:
                 )
                 if alt_model:
                     current_model = alt_model
-                    current_effort_override = None
+                    current_effort_override = (
+                        "none"
+                        if (effort_override == "none" and get_model_spec(alt_model).supports_none_off)
+                        else None
+                    )
                     cross_model_switches += 1
                     continue
             if same_model_downgrades == 0 and (is_empty_trunc or outcome.timed_out):
@@ -523,7 +546,7 @@ class ModelRouter:
             if scenario_budget_remaining_cny is not None
             else self.client.budget.remaining_cny
         )
-        if self.client.budget.is_hard_fused() or rem_time <= 18.0 or rem_budget <= 0.015:
+        if self.client.budget.is_hard_fused() or rem_time <= 18.0 or rem_budget <= 0.008:
             return StructuredCallResult(
                 ok=False,
                 data=val.normalized,
@@ -534,16 +557,31 @@ class ModelRouter:
                 cost_cny=total_cost,
             )
 
-        repair_msgs = [
-            *messages,
-            {"role": "assistant", "content": last_resp.content[:1200]},
-            {"role": "user", "content": format_repair_instruction(role, val.errors)},
-        ]
-        repair_spec = get_model_spec(last_resp.model)
-        repair_eff = "none" if repair_spec.supports_none_off else safe_reasoning_effort(last_resp.model, "low")
-        repair_max_tokens = 2048 if repair_eff == "none" else 3072
+        sys_part = next(
+            (str(m.get("content", ""))[:2400] for m in messages if m.get("role") == "system"),
+            "",
+        )
+        user_tail = next(
+            (str(m.get("content", ""))[-4000:] for m in reversed(messages) if m.get("role") != "system"),
+            "",
+        )
+        repair_msgs: list[dict[str, str]] = []
+        if sys_part:
+            repair_msgs.append({"role": "system", "content": sys_part})
+        if user_tail:
+            repair_msgs.append({"role": "user", "content": user_tail})
+        repair_msgs.append({"role": "assistant", "content": last_resp.content[:1200]})
+        repair_msgs.append({"role": "user", "content": format_repair_instruction(role, val.errors)})
+        flash_pool = self._active_models(flash_only=True)
+        repair_model = (
+            select_available_model(flash_pool, ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"])
+            or last_resp.model
+        )
+        repair_spec = get_model_spec(repair_model)
+        repair_eff = "none" if repair_spec.supports_none_off else safe_reasoning_effort(repair_model, "low")
+        repair_max_tokens = 1536 if repair_eff == "none" else 2048
         repair_outcome = self.client.chat_completion_outcome(
-            model=last_resp.model,
+            model=repair_model,
             messages=repair_msgs,
             reasoning_effort=repair_eff,
             max_tokens=repair_max_tokens,

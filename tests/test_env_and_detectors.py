@@ -343,7 +343,8 @@ class TestEnvAndDetectors(unittest.TestCase):
             self.assertIn("h1-2", c_main[0].core_witness_ids)
             self.assertIn("h1-17", c_main[0].core_witness_ids)
             self.assertGreaterEqual(len(c_main[0].ambient_ids), 10)
-            self.assertIn("h2-2", c_main[0].core_witness_ids)
+            self.assertNotIn("h2-2", c_main[0].core_witness_ids)
+            self.assertTrue(any(any("h2-2" in c.core_witness_ids for c in graph.clusters) for _ in [0]))
             self.assertTrue(len(graph.slow_causal_host_links) >= 1)
 
             capped = cap_physical_ids(
@@ -522,8 +523,8 @@ class TestEnvAndDetectors(unittest.TestCase):
         )
         self.assertTrue(any(h.rule_id == "COLLECT_NET_SNIFF_PROMISC" and "TA0009" in h.tactics for h in evaluate_universal_rules(ev_promisc)))
 
-        ev_c2_port = NormalizedEvent(
-            physical_id="c2-1",
+        ev_c2_port_int = NormalizedEvent(
+            physical_id="c2-0",
             filepath="data/NET/conn.json",
             linenumber=1,
             source_type="zeek_conn",
@@ -532,6 +533,20 @@ class TestEnvAndDetectors(unittest.TestCase):
             action="SF",
             src_ip="10.0.0.5",
             dst_ip="10.0.0.99",
+            dst_port="4444",
+        )
+        self.assertFalse(any(h.rule_id == "C2_SUSPICIOUS_PORT" for h in evaluate_universal_rules(ev_c2_port_int)))
+
+        ev_c2_port = NormalizedEvent(
+            physical_id="c2-1",
+            filepath="data/NET/conn.json",
+            linenumber=2,
+            source_type="zeek_conn",
+            host="net",
+            event_type="zeek:conn",
+            action="SF",
+            src_ip="10.0.0.5",
+            dst_ip="198.51.100.99",
             dst_port="4444",
         )
         self.assertTrue(any(h.rule_id == "C2_SUSPICIOUS_PORT" and "TA0011" in h.tactics for h in evaluate_universal_rules(ev_c2_port)))

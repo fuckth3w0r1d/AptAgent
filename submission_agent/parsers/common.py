@@ -7,6 +7,7 @@ from pathlib import Path
 
 _ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$")
 _CLF_TIME_FMT = "%d/%b/%Y:%H:%M:%S %z"
+_CLF_NO_TZ_FMT = "%d/%b/%Y:%H:%M:%S"
 _RFC3164_TIME_FMT = "%Y %b %d %H:%M:%S"
 
 
@@ -17,6 +18,58 @@ def normalize_ip(value: str | None) -> str:
     if text.lower().startswith("::ffff:"):
         return text[7:]
     return text
+
+
+def normalize_pid(raw_pid: object) -> str:
+    if isinstance(raw_pid, bool) or raw_pid is None:
+        return ""
+    if isinstance(raw_pid, int):
+        return str(raw_pid) if raw_pid >= 0 else ""
+    if isinstance(raw_pid, float):
+        return str(int(raw_pid)) if raw_pid >= 0 else ""
+    text = str(raw_pid).strip()
+    if not text or text in {"-", "N/A", "null", "None"}:
+        return ""
+    if text.lower().startswith("0x"):
+        try:
+            return str(int(text, 16))
+        except ValueError:
+            return text
+    if text.endswith(".0") and text[:-2].isdigit():
+        return text[:-2]
+    return text
+
+
+def normalize_guid(raw_guid: object) -> str:
+    text = clean_str(raw_guid).lower()
+    if not text:
+        return ""
+    return text.strip("{}")
+
+
+def parse_numeric_timestamp(ts_val: object) -> float | None:
+    if isinstance(ts_val, bool) or ts_val is None:
+        return None
+    val: float
+    if isinstance(ts_val, (int, float)):
+        val = float(ts_val)
+    elif isinstance(ts_val, str):
+        text = ts_val.strip()
+        if not text:
+            return None
+        try:
+            val = float(text)
+        except ValueError:
+            return parse_iso_timestamp(text)
+    else:
+        return None
+    if val > 1e17:
+        return val / 1_000_000_000.0
+    if val > 1e14:
+        return val / 1_000_000.0
+    if val > 1e11:
+        return val / 1000.0
+    return val
 
 
 def parse_rfc3164_timestamp(value: str | None, *, default_year: int = 2024) -> float | None:
@@ -50,18 +103,61 @@ def extract_dir_host(filepath: str) -> str:
     return _short_host_name(parts[0])
 
 
-_GENERIC_NON_HOST_DIRS = frozenset({"logs", "log", "data", "events", "zeek", "collect", "raw"})
+_GENERIC_NON_HOST_DIRS = frozenset(
+    {
+        "logs",
+        "log",
+        "data",
+        "events",
+        "zeek",
+        "collect",
+        "raw",
+        "windows",
+        "linux",
+        "unix",
+        "network",
+        "net",
+        "endpoints",
+        "endpoint",
+        "hosts",
+        "host",
+        "servers",
+        "workstations",
+        "sensors",
+        "sensor",
+        "suricata",
+        "wazuh",
+        "auditd",
+        "sysmon",
+        "security",
+        "syslog",
+        "web",
+        "http",
+        "proxy",
+        "firewall",
+        "ids",
+        "edr",
+        "ecar",
+        "bash_history",
+    }
+)
 
 
 def normalize_host(raw_host: str | None, fallback_filepath: str = "") -> str:
     dir_host = extract_dir_host(fallback_filepath)
+    rec_host = _short_host_name(raw_host or "")
+    valid_rec = rec_host and rec_host not in {"localhost", "-", "unknown"} and not rec_host.replace(".", "").isdigit()
     if dir_host:
         if dir_host in _GENERIC_NON_HOST_DIRS:
-            rec_host = _short_host_name(raw_host or "")
-            if rec_host and rec_host not in {"localhost", "-", "unknown"}:
+            if valid_rec:
+                return rec_host
+            return dir_host
+        if valid_rec and rec_host != dir_host and not (rec_host.startswith(dir_host) or dir_host.startswith(rec_host)):
+            fp_low = fallback_filepath.replace("\\", "/").lower()
+            if any(tok in fp_low for tok in ("/windows/", "/linux/", "/endpoints/", "/network/", "/sensors/")):
                 return rec_host
         return dir_host
-    return _short_host_name(raw_host or "")
+    return rec_host
 
 
 def extract_host_alias(raw_host: str | None, canonical_host: str) -> str:
@@ -104,10 +200,14 @@ def parse_iso_timestamp(value: str | None) -> float | None:
 def parse_clf_timestamp(value: str | None) -> float | None:
     if not value:
         return None
+    text = value.strip()
     try:
-        return datetime.strptime(value.strip(), _CLF_TIME_FMT).timestamp()
+        return datetime.strptime(text, _CLF_TIME_FMT).timestamp()
     except ValueError:
-        return None
+        try:
+            return datetime.strptime(text, _CLF_NO_TZ_FMT).replace(tzinfo=UTC).timestamp()
+        except ValueError:
+            return None
 
 
 def unescape_xml_text(value: str) -> str:

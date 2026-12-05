@@ -174,12 +174,15 @@ def run_scenarios(
         )
     except Exception as err:
         logger.error("跨场景基线构建异常，降级为空基线: %s", err)
-        prior_n, prior_df, prior_img_df = CrossScenarioBaseline.load_prior() if use_prior else (0, {}, {})
+        prior_n, prior_df, prior_img_df, prior_fam = (
+            CrossScenarioBaseline.load_prior_with_families() if use_prior else (0, {}, {}, {})
+        )
         baseline = CrossScenarioBaseline(
             num_online_scenarios=0,
             num_prior_scenarios=prior_n,
             prior_df=prior_df,
             prior_image_df=prior_img_df,
+            prior_family_scenarios=prior_fam,
         )
     logger.info(
         "Cross-scenario baseline ready: online=%d prior=%d templates=%d entities=%d elapsed=%.2fs",
@@ -341,6 +344,7 @@ def run_scenarios(
                 scenario_budget = budget.allocate_scenario_budget(
                     unstarted,
                     default_per_scenario_cny=cfg.per_scenario_budget_cny,
+                    tail_reserve_per_scenario=float(cfg.budget.get("tail_reserve_per_scenario", 0.55)),
                     available_pool_cny=uncommitted_pool,
                     scenario_workers=scenario_workers,
                     complexity_weight=comp_weight,

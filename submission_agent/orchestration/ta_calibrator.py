@@ -32,8 +32,9 @@ def _backfill_strong_anchor_tactics(
     semantic_pool: dict[str, list[str]],
     ta_evidence_limit: int,
     pid_to_cluster: dict[str, str] | None = None,
+    llm_zero_vote_tas: set[str] | None = None,
 ) -> None:
-    strong_by_ta: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    strong_by_ta: dict[str, list[tuple[float, str, bool]]] = defaultdict(list)
     for pid in confirmed_ids:
         for hit in rule_hits_by_id.get(pid, ()):
             if hit.score < 0.86 or hit.rule_id in _BACKFILL_EXCLUDED_RULES:
@@ -42,12 +43,16 @@ def _backfill_strong_anchor_tactics(
                 continue
             prim, _ = hit_primary_and_secondary(hit)
             if prim and prim in VALID_ATTACK_V19_TACTICS:
-                strong_by_ta[prim].append((hit.score, pid))
+                strong_by_ta[prim].append((hit.score, pid, len(hit.tactics) == 1))
     for ta, scored in sorted(strong_by_ta.items()):
         if ta in out:
             continue
         scored.sort(key=lambda item: (-item[0], item[1]))
-        ranked = [pid for _, pid in scored]
+        if llm_zero_vote_tas and ta in llm_zero_vote_tas:
+            has_top_single = any(sc >= 0.92 and single for sc, _, single in scored)
+            if not has_top_single:
+                continue
+        ranked = [pid for _, pid, _ in scored]
         sem_ids = semantic_pool.get(ta, [])
         picked = select_diverse_evidence(
             ranked,
@@ -107,7 +112,29 @@ def _rank_primary_rule_ids(
 
 
 _PROC_CREATE_EQUIV_TYPES = frozenset({"Sysmon:1", "WinSec:4688", "eCAR:PROCESS:CREATE"})
+_TA0002_EXEC_FALLBACK_TYPES = frozenset(
+    {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688", "WinPS:4104", "bash_history", "auditd:EXECVE"}
+)
 _STRICT_UNANCHORED_TAS = frozenset({"TA0011", "TA0005", "TA0040"})
+
+
+def _extend_ta_exec_fallback(
+    ta: str,
+    fallback: list[str],
+    *,
+    non_term_confirmed: list[str],
+    events_by_id: dict[str, NormalizedEvent],
+    include_all_non_term: bool,
+) -> None:
+    if ta == "TA0002":
+        seen = set(fallback)
+        for npid in non_term_confirmed:
+            nev = events_by_id.get(npid)
+            if nev is not None and nev.event_type in _TA0002_EXEC_FALLBACK_TYPES and npid not in seen:
+                seen.add(npid)
+                fallback.append(npid)
+    if include_all_non_term:
+        fallback.extend(non_term_confirmed)
 
 
 def _action_equiv_key(ev: NormalizedEvent) -> tuple[str, str, str, str]:
@@ -219,29 +246,30 @@ def select_diverse_evidence(
             best_gain = -1e9
             for idx, pid in enumerate(remaining):
                 ev = events_by_id[pid]
-                gain = 0.0
+                pos_div = 0.0
+                neg_pen = 0.0
                 cid = pid_to_cluster.get(pid) if pid_to_cluster else None
                 if cid and cid not in used_clusters:
-                    gain += 2.2
+                    pos_div += 0.5
                 if _step_bucket(ev) not in used_steps:
-                    gain += 2.4
+                    pos_div += 0.5
                 if ev.host and ev.host.lower() not in used_hosts:
-                    gain += 0.8
+                    pos_div += 0.25
                 if ev.source_type not in used_sources:
-                    gain += 1.5
+                    pos_div += 0.35
                 if ev.event_type not in TERM_EVENT_TYPES:
-                    gain += 1.2
+                    pos_div += 0.4
                 if _action_equiv_key(ev) in used_equivs:
-                    gain -= 3.5
+                    neg_pen -= 3.5
                 if _mechanism_key(pid, ev, rule_hits_by_id, ta=ta) in used_mechs:
-                    gain -= 2.0
+                    neg_pen -= 2.0
                 else:
-                    gain += 1.4
+                    pos_div += 0.35
                 if anchor_ids and pid in anchor_ids:
-                    gain += 3.5 if not has_anchor else 0.4
+                    pos_div += 0.8 if not has_anchor else 0.15
                 if preferred_ids and pid in preferred_ids:
-                    gain += 0.8
-                gain += max(0.0, 1.4 - 0.15 * idx)
+                    pos_div += 0.25
+                gain = min(1.5, pos_div) + neg_pen + max(0.0, 2.0 - 0.15 * idx)
                 if gain > best_gain:
                     best_gain = gain
                     best_idx = idx
@@ -450,8 +478,13 @@ def calibrate_llm_tactics(
             else:
                 continue
         fallback = list(rule_tactics.get(ta, ())) + list(sem_cands)
-        if is_exec_high_prior:
-            fallback.extend(non_term_confirmed)
+        _extend_ta_exec_fallback(
+            ta,
+            fallback,
+            non_term_confirmed=non_term_confirmed,
+            events_by_id=events_by_id,
+            include_all_non_term=is_exec_high_prior,
+        )
         pref_ids = set(rule_tactics.get(ta, ())) | set(sem_cands)
         picked = select_diverse_evidence(
             merged_cands,
@@ -629,6 +662,10 @@ def aggregate_voted_tactics(
     non_term_cluster_mentions: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     unanchored_conf = max(min_general_conf, min_unanchored_conf)
     has_exec_events = bool(semantic_pool.get("TA0002"))
+    has_confirmed_proc_exec = any(
+        pid in events_by_id and events_by_id[pid].event_type in _TA0002_EXEC_FALLBACK_TYPES
+        for pid in non_term_confirmed
+    )
     has_family_info = len({f for f in (sample_families or ()) if f and f != "other"}) >= 2
 
     for s_idx, raw in enumerate(sample_outputs):
@@ -678,7 +715,12 @@ def aggregate_voted_tactics(
     for ta, votes in sorted(ta_votes.items(), key=lambda item: (-item[1], item[0])):
         has_primary_rule = ta in primary_rule_tactics_map
         has_exec_anchor = ta in HIGH_PRIOR_TACTICS and has_exec_events
-        has_support = has_exec_anchor or ta in rule_tactics or bool(semantic_pool.get(ta))
+        has_support = (
+            has_exec_anchor
+            or (ta == "TA0002" and has_confirmed_proc_exec)
+            or ta in rule_tactics
+            or bool(semantic_pool.get(ta))
+        )
         confs_list = ta_confs.get(ta, [])
         avg_conf = sum(confs_list) / len(confs_list) if confs_list else 0.0
         max_same_non_term = max(non_term_equiv_mentions.get(ta, {}).values(), default=0)
@@ -690,7 +732,7 @@ def aggregate_voted_tactics(
         if has_primary_rule or has_exec_anchor:
             passed = votes >= rule_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.82)
         elif has_support:
-            passed = votes >= general_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.85)
+            passed = votes >= general_vote_thresh
         elif ta in _STRICT_UNANCHORED_TAS:
             passed = (
                 high_conf_votes >= unanchored_vote_thresh
@@ -725,7 +767,7 @@ def aggregate_voted_tactics(
                 1 if (pid in events_by_id and events_by_id[pid].event_type in TERM_EVENT_TYPES) else 0,
                 -(
                     mentions_map[pid]
-                    + (1.20 if pid in prim_set else (0.50 if pid in rule_set else (0.20 if pid in sem_set else 0.0)))
+                    + (0.35 if pid in prim_set else (0.15 if pid in rule_set else (0.10 if pid in sem_set else 0.0)))
                 ),
                 -scores_map[pid],
                 0 if pid in prim_set else 1,
@@ -744,8 +786,13 @@ def aggregate_voted_tactics(
                 primary_cands = list(sem_cands[: ta_evidence_limit * 2])
             else:
                 continue
-        if has_exec_anchor:
-            fallback.extend(non_term_confirmed)
+        _extend_ta_exec_fallback(
+            ta,
+            fallback,
+            non_term_confirmed=non_term_confirmed,
+            events_by_id=events_by_id,
+            include_all_non_term=has_exec_anchor,
+        )
         picked = select_diverse_evidence(
             primary_cands,
             events_by_id=events_by_id,
@@ -760,6 +807,7 @@ def aggregate_voted_tactics(
         if picked:
             out[ta] = picked
 
+    llm_zero_vote_tas = {ta for ta in rule_tactics if ta_votes.get(ta, 0) == 0} if n_samples >= 3 else None
     _backfill_strong_anchor_tactics(
         out,
         confirmed_ids=confirmed_ids,
@@ -768,6 +816,7 @@ def aggregate_voted_tactics(
         semantic_pool=semantic_pool,
         ta_evidence_limit=ta_evidence_limit,
         pid_to_cluster=pid_to_cluster,
+        llm_zero_vote_tas=llm_zero_vote_tas,
     )
 
     if not out:

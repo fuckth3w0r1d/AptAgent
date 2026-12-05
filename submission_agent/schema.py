@@ -34,6 +34,14 @@ def ip_class(ip: str) -> str:
 
 
 LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
+ROUTINE_CLOUD_CDN_SUFFIXES: tuple[str, ...] = (
+    ".amazonaws.com",
+    ".cloudfront.net",
+    ".cloudflare.com",
+    ".azure.com",
+    ".azureedge.net",
+    ".googleapis.com",
+)
 BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".local",
     ".internal",
@@ -65,7 +73,7 @@ BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".ubuntu.com",
     ".debian.org",
     ".redhat.com",
-)
+) + ROUTINE_CLOUD_CDN_SUFFIXES
 TERM_EVENT_TYPES = frozenset({"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"})
 SKELETON_EVENT_TYPES = frozenset(
     {
@@ -155,6 +163,22 @@ def is_benign_infra_domain(domain: str) -> bool:
     return any(d == sfx[1:] or d.endswith(sfx) for sfx in BENIGN_INFRA_DOMAIN_SUFFIXES)
 
 
+def is_tenant_cloud_domain(domain: str) -> bool:
+    raw = (domain or "").strip().lower()
+    if not raw or raw.startswith("["):
+        return False
+    if raw.count(":") == 1:
+        host_part, port_part = raw.rsplit(":", 1)
+        if port_part.isdigit():
+            raw = host_part
+    elif ":" in raw:
+        return False
+    d = raw.rstrip(".")
+    if not d or "." not in d or ip_class(d) != "other":
+        return False
+    return any(d == sfx[1:] or d.endswith(sfx) for sfx in ROUTINE_CLOUD_CDN_SUFFIXES)
+
+
 def normalize_logon_id(raw: str) -> str:
     text = str(raw or "").strip().lower()
     if not text or text in {"-", "n/a", "null", "none"}:
@@ -173,11 +197,11 @@ def normalize_logon_id(raw: str) -> str:
     return hex(val)
 
 _PS_ENCODED_CMD_RE = re.compile(
-    r"(?:powershell|pwsh)(?:\.exe)?\b.*?(?:^|\s)[-/]e(?:c|nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{16,})",
+    r"(?:powershell|pwsh)(?:\.exe)?\b.*?(?:^|\s)[-/](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:dcommand)?)?)?)?)?)?)\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?",
     re.IGNORECASE,
 )
 _PS_FLAG_ENCODED_RE = re.compile(
-    r"(?:^|\s)[-/](?:enc(?:odedcommand)?|ec)\s+([A-Za-z0-9+/=]{16,})",
+    r"(?:^|\s)[-/](?:enc(?:o(?:d(?:e(?:dcommand)?)?)?)?|ec|en)\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?",
     re.IGNORECASE,
 )
 

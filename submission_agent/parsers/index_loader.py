@@ -252,8 +252,11 @@ def iter_raw_records_grouped(
                                 break
                             continue
                         matched_lines += 1
-                        if suffix == ".json":
-                            if raw_line.strip():
+                        stripped_line = raw_line.strip()
+                        if suffix in {".json", ".jsonl", ".ndjson"} or (
+                            suffix == ".log" and stripped_line.startswith("{") and stripped_line.endswith("}")
+                        ):
+                            if stripped_line:
                                 try:
                                     parsed = json.loads(raw_line)
                                 except json.JSONDecodeError:

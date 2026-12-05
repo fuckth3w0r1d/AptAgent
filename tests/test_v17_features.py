@@ -119,7 +119,7 @@ def _make_state(graph: ScenarioEntityGraph, *, router: Any = None, budget_cny: f
 
 class TestV17Features(unittest.TestCase):
     def test_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v20")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
 
     def test_multiline_baseline_ledger_and_is_compact_decoupled(self) -> None:
         graph = ScenarioEntityGraph("v17-ledger")

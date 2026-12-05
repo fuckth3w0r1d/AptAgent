@@ -64,6 +64,18 @@ class InvestigationProposal:
 
 
 @dataclass(slots=True)
+class ChallengeOutcome:
+    ran: bool = False
+    verdict: str = "uphold"
+    risk_level: str = "low"
+    objections: list[str] = field(default_factory=list)
+    suspect_benign_clusters: list[str] = field(default_factory=list)
+    suspect_bystander_atoms: list[str] = field(default_factory=list)
+    confidence: float = 0.0
+    model: str = ""
+
+
+@dataclass(slots=True)
 class InvestigationState:
     ctx: ScenarioRunContext
     start_monotonic: float = field(default_factory=time.monotonic)
@@ -100,6 +112,7 @@ class InvestigationState:
     blindspot_summary: str = ""
 
     proposal: InvestigationProposal | None = None
+    challenge: ChallengeOutcome = field(default_factory=ChallengeOutcome)
 
     final_clusters: list[EntityCluster] = field(default_factory=list)
     final_confirmed_ids: list[str] = field(default_factory=list)
@@ -123,6 +136,25 @@ class InvestigationState:
         if self.scenario_deadline is None:
             return rem_global
         return max(0.0, min(rem_global, self.scenario_deadline - time.monotonic()))
+
+    def refresh_tier(self) -> int:
+        workers = max(1, int(self.ctx.config.scenario_workers))
+        global_tier = self.ctx.budget.execution_tier(
+            self.ctx.remaining_scenarios,
+            scenario_workers=workers,
+        )
+        rem_b = self.remaining_budget()
+        rem_s = self.remaining_seconds()
+        if rem_s < 20.0 or rem_b < 0.02:
+            local_tier = 4
+        elif rem_s < 40.0 or rem_b < 0.06:
+            local_tier = 3
+        elif rem_b < 0.14:
+            local_tier = 2
+        else:
+            local_tier = 1
+        self.tier = max(global_tier, local_tier)
+        return self.tier
 
     def remaining_budget(self) -> float:
         with self._lock:

@@ -4,6 +4,7 @@ import bisect
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
+from submission_agent.env.models import CONTAINER_BASENAMES
 from submission_agent.env.witness_extractor import is_security_sensitive_registry
 from submission_agent.schema import ip_class, norm_path, path_basename, short_user
 
@@ -67,19 +68,10 @@ _EXEC_PID_BRIDGE_TYPES = frozenset(
         "WinSys:7045",
     }
 )
-_CONTAINER_NAMES = frozenset(
-    {
-        "explorer.exe",
-        "services.exe",
-        "svchost.exe",
-        "wmiprvse.exe",
-        "taskeng.exe",
-        "taskhostw.exe",
-        "systemd",
-        "init",
-        "cron",
-        "crond",
-    }
+_CONTAINER_NAMES = CONTAINER_BASENAMES | frozenset({"taskeng.exe"})
+_EXEC_BRIDGE_SKIP_CONTAINER_TYPES = frozenset({"WinSys:7045", "WinWMI:5861", "WinBits:59"})
+_GENERIC_PERSIST_FILENAMES = frozenset(
+    {"config.xml", "update.exe", "setup.exe", "index.html", "default.xml", "settings.json"}
 )
 
 
@@ -98,6 +90,11 @@ def attach_exec_pid_host_bridges(graph: ScenarioEntityGraph) -> None:
         )
         if pkey is not None and pkey in graph.procs:
             node = graph.procs[pkey]
+            if (
+                ev.event_type in _EXEC_BRIDGE_SKIP_CONTAINER_TYPES
+                and path_basename(node.image) in _CONTAINER_NAMES
+            ):
+                continue
             if pid not in node.action_ids and pid not in node.aux_ids:
                 node.aux_ids.append(pid)
                 node.rule_hits.extend(graph.rule_hits_by_id.get(pid, ()))
@@ -164,8 +161,12 @@ def apply_persistence_config_bridges(
             if cand and cand in seed_proc_keys and path_basename(graph.procs[cand].image) not in _CONTAINER_NAMES:
                 linked_k = cand
         if linked_k is None:
-            for fname, fpath, _, prod_k in file_prods_by_host.get(ev.host, ()):
-                if fname and fname in haystack and (fpath in haystack or len(fname) >= 6):
+            for fname, fpath, wts, prod_k in file_prods_by_host.get(ev.host, ()):
+                if not fname or fname in _GENERIC_PERSIST_FILENAMES:
+                    continue
+                if wts is not None and ev.timestamp is not None and ev.timestamp < wts - 5.0:
+                    continue
+                if fname in haystack and (fpath in haystack or len(fname) >= 6):
                     linked_k = prod_k
                     break
         if linked_k is None:
@@ -308,7 +309,7 @@ def apply_smtp_delivery_bridges(
                 pimg_low = (node.parent_image or "").lower()
                 cmd_low = (node.command_line or "").lower()
                 hit_dom = bool(sender_dom and len(sender_dom) >= 6 and sender_dom in cmd_low)
-                hit_user = bool(su and rcpt_users and (su in rcpt_users or any(su in r or r in su for r in rcpt_users)))
+                hit_user = bool(su and rcpt_users and su in rcpt_users)
                 hit_office = any(op in pimg_low for op in ("outlook.exe", "winword.exe", "excel.exe", "powerpnt.exe", "explorer.exe"))
                 if hit_dom or hit_user or (hit_office and delta <= 1800.0):
                     prio = 0 if hit_dom else (1 if hit_user else 2)
@@ -430,19 +431,36 @@ def apply_smb_ad_and_slow_session_bridges(
                                 }
                             )
         if ev.event_type in {"WinSec:4662", "WinSec:4720", "WinSec:4728", "WinSec:4732", "WinSec:4756", "WinSec:1102"} and ev.timestamp is not None:
-            su = short_user(ev.user)
+            raw_actor_user = (
+                str(ev.extra.get("subject_user") or ev.user or "")
+                if ev.event_type in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}
+                else (ev.user or "")
+            )
+            su = short_user(raw_actor_user)
             if su and su in seed_by_user:
                 cands = [
-                    (abs(ev.timestamp - ts), h, pk)
+                    (abs(ev.timestamp - ts), ts, h, pk)
                     for ts, h, pk in seed_by_user[su]
                     if -60.0 <= (ev.timestamp - ts) <= 10800.0
                 ]
                 if cands:
                     cands.sort(key=lambda x: x[0])
-                    _, best_h, best_pk = cands[0]
-                    dsu.find(snode)
-                    dsu.union(snode, f"P:{best_pk}")
-                    claimed_event_ids.add(pid)
+                    delta, _, best_h, best_pk = cands[0]
+                    src_h_from_ip = (
+                        graph.resolve_ip_host(ev.src_ip, ev.timestamp)
+                        if ev.src_ip and ip_class(ev.src_ip) == "int"
+                        else ""
+                    )
+                    tight_exact = (
+                        delta <= 300.0
+                        and su not in {"system", "root", "local service", "network service"}
+                        and bool(src_h_from_ip)
+                        and src_h_from_ip == best_h
+                    )
+                    if tight_exact:
+                        dsu.find(snode)
+                        dsu.union(snode, f"P:{best_pk}")
+                        claimed_event_ids.add(pid)
                     if ev.host and best_h and ev.host != best_h:
                         slow_links.append(
                             {
@@ -464,7 +482,7 @@ def apply_smb_ad_and_slow_session_bridges(
             if not src_h or src_h == dst_h or graph.is_sensor_host(src_h):
                 continue
             su = short_user(lev.user)
-            if not su:
+            if not su or su in {"system", "root", "local service", "network service"}:
                 continue
             src_procs = [
                 (ts, pk)
@@ -480,11 +498,12 @@ def apply_smb_ad_and_slow_session_bridges(
                 continue
             src_procs.sort(key=lambda x: abs(lev.timestamp - x[0]))
             dst_procs.sort(key=lambda x: abs(x[0] - lev.timestamp))
-            src_pk = src_procs[0][1]
-            dst_pk = dst_procs[0][1]
-            dsu.union(f"P:{src_pk}", f"P:{dst_pk}")
-            if lpid not in graph.procs[dst_pk].aux_ids:
-                graph.procs[dst_pk].aux_ids.append(lpid)
+            src_ts, src_pk = src_procs[0]
+            dst_ts, dst_pk = dst_procs[0]
+            if abs(lev.timestamp - src_ts) <= 300.0 and abs(dst_ts - lev.timestamp) <= 300.0:
+                dsu.union(f"P:{src_pk}", f"P:{dst_pk}")
+                if lpid not in graph.procs[dst_pk].aux_ids:
+                    graph.procs[dst_pk].aux_ids.append(lpid)
             slow_links.append(
                 {
                     "src_host": src_h,

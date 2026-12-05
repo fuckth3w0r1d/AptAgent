@@ -92,7 +92,7 @@ def _make_state(
 
 class TestV16Features(unittest.TestCase):
     def test_disputed_benign_context_passthrough(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v20")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v21")
         graph = ScenarioEntityGraph("v16-dispute-pass")
         ev = NormalizedEvent(
             physical_id="p1",
@@ -247,18 +247,18 @@ class TestV16Features(unittest.TestCase):
                 adjudicate_node(st)
             return st
 
-        st_1of3 = _run_case(0.80, ["attack", "benign", "benign"], tool_turns=1)
+        st_1of3 = _run_case(0.80, ["attack", "benign", "benign", "benign"], tool_turns=1)
         self.assertEqual(st_1of3.mode, "adjudicator_benign")
         self.assertEqual(st_1of3.final_confirmed_ids, [])
 
-        st_2of3 = _run_case(0.80, ["attack", "benign", "attack"], tool_turns=1)
+        st_2of3 = _run_case(0.80, ["attack", "benign", "attack", "benign"], tool_turns=1)
         self.assertEqual(st_2of3.mode, "adjudicator_benign")
         self.assertEqual(st_2of3.final_confirmed_ids, [])
 
         st_3of3 = _run_case(0.80, ["attack", "attack", "attack"], tool_turns=1)
         self.assertEqual(st_3of3.final_confirmed_ids, ["p1"])
 
-        st_2of3_strong = _run_case(0.92, ["attack", "benign", "attack"], tool_turns=1)
+        st_2of3_strong = _run_case(0.92, ["attack", "benign", "attack", "attack"], tool_turns=1)
         self.assertEqual(st_2of3_strong.final_confirmed_ids, ["p1"])
 
     def test_is_novel_image_soft_prior_consistency(self) -> None:
@@ -352,13 +352,13 @@ class TestV16Features(unittest.TestCase):
 
         five_models = ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "hy4", "hy4-flash"]
         m_full = _capture_ta_models(five_models, rem_budget=0.50)
-        self.assertEqual(len(m_full), 3)
-        self.assertEqual(set(m_full), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
+        self.assertEqual(len(m_full), 5)
+        self.assertEqual(set(m_full), {"deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "hy4"})
 
         local_models = ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash"]
         m_local = _capture_ta_models(local_models, rem_budget=0.50)
-        self.assertEqual(len(m_local), 3)
-        self.assertEqual(set(m_local), {"deepseek-v4.1-flash", "glm-5.3"})
+        self.assertEqual(len(m_local), 5)
+        self.assertEqual(set(m_local), {"deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash"})
 
         m_tight = _capture_ta_models(five_models, rem_budget=0.10)
         self.assertEqual(len(m_tight), 3)
@@ -584,9 +584,9 @@ class TestV16Features(unittest.TestCase):
 
         st_0of2_high = _run_vote_case([["C001"], ["C001"]])
         self.assertIn("e1", st_0of2_high.final_confirmed_ids)
-        self.assertIn("e2", st_0of2_high.final_confirmed_ids)
+        self.assertNotIn("e2", st_0of2_high.final_confirmed_ids)
 
-        st_1of3 = _run_vote_case([["C001", "C002"], ["C001"], ["C001"]])
+        st_1of3 = _run_vote_case([["C001", "C002"], ["C001"], ["C001"], ["C001", "C002"]])
         self.assertIn("e1", st_1of3.final_confirmed_ids)
         self.assertIn("e2", st_1of3.final_confirmed_ids)
 

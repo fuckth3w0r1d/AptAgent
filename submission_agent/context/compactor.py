@@ -24,6 +24,36 @@ _PRIORITY_MARKERS = (
 )
 
 
+def _collapse_initial_cards(content: str, cited_aliases: set[str], max_chars: int = 6000) -> str:
+    if len(content) <= max_chars:
+        return content
+    lines = content.splitlines()
+    kept: list[str] = []
+    used = 0
+    card_count = 0
+    omitted = 0
+    for line in lines:
+        is_card = line.startswith("[C")
+        if not is_card:
+            if used + len(line) + 1 <= max_chars - 160 or line.startswith(("Scenario:", "</TELEMETRY_DATA>", "</INITIAL_LEAD_EVIDENCE>")):
+                kept.append(line)
+                used += len(line) + 1
+            else:
+                omitted += 1
+            continue
+        card_count += 1
+        has_cited = bool(cited_aliases and any(tok in cited_aliases for tok in _ALIAS_IN_LINE_RE.findall(line)))
+        is_priority = card_count <= 12 or has_cited or "NEW_BIN" in line or "rules=" in line
+        if is_priority and used + len(line) + 1 <= max_chars - 140:
+            kept.append(line)
+            used += len(line) + 1
+        else:
+            omitted += 1
+    if omitted > 0:
+        kept.append(
+            f"... [collapsed {omitted} lower-priority initial cards after Turn 1; use list_clusters/inspect_cluster if needed]"
+        )
+    return "\n".join(kept)
 def _strip_ledger_memory(text: str) -> str:
     if "<LEDGER_MEMORY>" not in text:
         return text
@@ -83,10 +113,12 @@ def compact_messages(
         return list(messages)
 
     cited = ledger.cited_aliases() if ledger is not None else set()
-    head = [
-        {"role": m.get("role", "user"), "content": _strip_ledger_memory(str(m.get("content", "")))}
-        for m in messages[:2]
-    ]
+    head: list[dict[str, str]] = []
+    for idx, m in enumerate(messages[:2]):
+        cleaned_h = _strip_ledger_memory(str(m.get("content", "")))
+        if idx == 1 and len(messages) > 4 and len(cleaned_h) > 6500:
+            cleaned_h = _collapse_initial_cards(cleaned_h, cited, max_chars=6000)
+        head.append({"role": m.get("role", "user"), "content": cleaned_h})
     tail = [
         {"role": m.get("role", "user"), "content": _strip_ledger_memory(str(m.get("content", "")))}
         for m in messages[-2:]

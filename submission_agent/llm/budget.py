@@ -110,7 +110,7 @@ class BudgetTracker:
                 max(0.0, float(alloc) - self._scenario_spent.get(aname, 0.0))
                 for aname, alloc in active_allocs.items()
             )
-            pool = max(0.0, gross_remaining - active_net_unspent * 0.70)
+            pool = max(0.0, gross_remaining - active_net_unspent)
             if unstarted <= workers:
                 tail_floor = gross_remaining * (unstarted / (unstarted + len(active_allocs)))
                 pool = max(pool, tail_floor)
@@ -181,9 +181,9 @@ class BudgetTracker:
         self,
         remaining_scenarios: int,
         *,
-        default_per_scenario_cny: float = 1.0,
-        tail_reserve_per_scenario: float = 0.18,
-        max_per_scenario_cny: float = 1.45,
+        default_per_scenario_cny: float = 0.90,
+        tail_reserve_per_scenario: float = 0.55,
+        max_per_scenario_cny: float = 1.20,
         available_pool_cny: float | None = None,
         scenario_workers: int = 1,
         complexity_weight: float = 1.0,
@@ -201,7 +201,7 @@ class BudgetTracker:
         cap_from_default = max(0.0, float(default_per_scenario_cny)) * 1.65
         workers = max(1, int(scenario_workers))
         weight = max(0.35, min(1.45, float(complexity_weight)))
-        burst_mult = 1.0 if rem <= workers else min(1.35, 1.25 * weight)
+        burst_mult = 1.0 if rem <= workers else min(1.10, 1.05 * weight)
         target_share = fair_share * burst_mult
         return max(
             0.0,

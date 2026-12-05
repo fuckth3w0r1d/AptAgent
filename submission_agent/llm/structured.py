@@ -10,6 +10,7 @@ from submission_agent.validation import TACTIC_RE, VALID_ATTACK_V19_TACTICS
 _VERDICT_ATTACK = frozenset({"attack", "malicious", "compromised", "intrusion", "true_positive"})
 _VERDICT_BENIGN = frozenset({"benign", "clean", "no_attack", "false_positive", "normal"})
 _PROC_ID_RE = re.compile(r"\bP0*(\d+)\b", re.IGNORECASE)
+_ATOM_ID_RE = re.compile(r"\bA0*(\d+)\b", re.IGNORECASE)
 _CLUSTER_FIND_RE = re.compile(r"\bC0*(\d+)\b", re.IGNORECASE)
 _ALIAS_SINGLE_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
 _TA_EXTRACT_RE = re.compile(r"\b(TA\d{4})\b", re.IGNORECASE)
@@ -127,6 +128,27 @@ def _normalize_proc_ids(raw: Any) -> list[str]:
     return out
 
 
+def _normalize_atom_ids(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for m in _ATOM_ID_RE.finditer(str(item or "")):
+            num = int(m.group(1))
+            if num <= 0:
+                continue
+            aid_tok = f"A{num}"
+            if aid_tok not in seen:
+                seen.add(aid_tok)
+                out.append(aid_tok)
+    return out
+
+
 @dataclass(slots=True)
 class SchemaValidationResult:
     ok: bool
@@ -164,6 +186,29 @@ def validate_role_output(
                     errors.append('verdict="attack" requires at least one valid visible cluster in confirmed_clusters or suspect_clusters.')
                 norm["confirmed_clusters"] = conf
                 norm["suspect_clusters"] = susp
+        return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
+
+    if role_low == "challenge":
+        v = str(data.get("verdict") or "").strip().lower()
+        if v not in {"uphold", "downgrade_benign", "prune"}:
+            errors.append('Field "verdict" must be "uphold", "downgrade_benign", or "prune".')
+        else:
+            norm["verdict"] = v
+        risk = str(data.get("risk_level") or ("low" if v == "uphold" else "medium")).strip().lower()
+        if risk not in {"low", "medium", "high"}:
+            risk = "medium" if v != "uphold" else "low"
+        norm["risk_level"] = risk
+        susp_c = _normalize_cluster_tokens(data.get("suspect_benign_clusters"))
+        if valid_clusters is not None:
+            susp_c = [c for c in susp_c if c in valid_clusters]
+        norm["suspect_benign_clusters"] = susp_c
+        norm["suspect_bystander_atoms"] = _normalize_atom_ids(data.get("suspect_bystander_atoms"))
+        raw_obj = data.get("objections")
+        norm["objections"] = (
+            [str(x).strip() for x in raw_obj if str(x).strip()]
+            if isinstance(raw_obj, list)
+            else []
+        )
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
 
     if role_low in {"investigator", "adjudicator", "blindspot_audit"}:
@@ -215,6 +260,8 @@ def validate_role_output(
                     norm["include_event_aliases"] = eids
                 if "exclude_processes" in data:
                     norm["exclude_processes"] = _normalize_proc_ids(data.get("exclude_processes"))
+                if "exclude_atom_ids" in data:
+                    norm["exclude_atom_ids"] = _normalize_atom_ids(data.get("exclude_atom_ids"))
                 if "exclude_event_aliases" in data:
                     norm["exclude_event_aliases"] = _normalize_alias_tokens(data.get("exclude_event_aliases"))
         else:
@@ -245,7 +292,12 @@ def validate_role_output(
                     else item.get("evidence_ids")
                 )
                 if raw_ev is not None:
-                    cleaned_item["evidence_aliases"] = _normalize_alias_tokens(raw_ev)
+                    ev_list = _normalize_alias_tokens(raw_ev)
+                    if valid_aliases is not None:
+                        ev_list = [a for a in ev_list if a in valid_aliases]
+                        if not ev_list:
+                            continue
+                    cleaned_item["evidence_aliases"] = ev_list
                 cleaned_list.append(cleaned_item)
             if not cleaned_list:
                 errors.append('Field "tactics" must contain at least one valid ATT&CK v19 tactic object.')
@@ -268,6 +320,8 @@ def validate_role_output(
                     if raw_ev is None:
                         raw_ev = raw_val.get("aliases")
                     ev_list = _normalize_alias_tokens(raw_ev)
+                    if valid_aliases is not None:
+                        ev_list = [a for a in ev_list if a in valid_aliases]
                     if not ev_list:
                         continue
                     entry = dict(raw_val)
@@ -278,6 +332,8 @@ def validate_role_output(
                     cleaned_from_dict.append(entry)
                 elif isinstance(raw_val, (list, str)):
                     ev_list = _normalize_alias_tokens(raw_val)
+                    if valid_aliases is not None:
+                        ev_list = [a for a in ev_list if a in valid_aliases]
                     if not ev_list:
                         continue
                     cleaned_from_dict.append(

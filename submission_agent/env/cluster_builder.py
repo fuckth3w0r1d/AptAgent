@@ -39,6 +39,9 @@ if TYPE_CHECKING:
     from submission_agent.env.graph_builder import ScenarioEntityGraph
 
 
+_GENERIC_BRIDGE_FILENAMES = frozenset({"config.xml", "update.exe", "setup.exe", "install.exe"})
+
+
 def _match_unambiguous_writer(
     entries: list[tuple[float | None, str, str]],
     consume_ts: float | None,
@@ -47,7 +50,12 @@ def _match_unambiguous_writer(
     valid = [
         (wts, pk)
         for wts, pk, _ in entries
-        if pk != consumer_pkey and (wts is None or consume_ts is None or wts <= consume_ts + 2.0)
+        if pk != consumer_pkey
+        and (
+            wts is None
+            or consume_ts is None
+            or -2.0 <= (consume_ts - wts) <= 3600.0
+        )
     ]
     if not valid:
         return None
@@ -222,9 +230,21 @@ def _merge_interactive_shell_siblings(
     high_signal_shell_groups: dict[str, list[str]] = defaultdict(list)
     for pkey in list(seed_proc_keys):
         node = graph.procs[pkey]
-        if node.parent_key and node.parent_key in graph.procs:
+        if (
+            node.parent_key
+            and node.parent_key in graph.procs
+            and (
+                node.has_novel_image
+                or bool(node.rule_hits)
+                or any(
+                    fev.dst_ip in graph.ext_ip_c2_rule_ips or fev.dst_ip in graph.ext_ip_bare_access
+                    for fev in node.flow_events
+                    if fev.dst_ip
+                )
+            )
+        ):
             pnode = graph.procs[node.parent_key]
-            if is_interactive_shell_node(pnode) and (node.has_novel_image or bool(node.rule_hits)):
+            if is_interactive_shell_node(pnode):
                 high_signal_shell_groups[node.parent_key].append(pkey)
     for children in high_signal_shell_groups.values():
         for i in range(1, len(children)):
@@ -292,24 +312,38 @@ def _bridge_file_producers_and_drops(
             path_writers: dict[str, set[str]] = defaultdict(set)
             if len(host_prods) <= 16:
                 for fname, fpath, wts, prod_k in host_prods:
-                    if (
-                        prod_k != pkey
-                        and fname in cmd_low
-                        and fpath in cmd_low
-                        and (wts is None or node.create_ts is None or wts <= node.create_ts + 2.0)
-                    ):
-                        path_writers[fpath].add(prod_k)
+                    in_win = (
+                        wts is None
+                        or node.create_ts is None
+                        or -2.0 <= (node.create_ts - wts) <= 3600.0
+                    )
+                    if not in_win or prod_k == pkey or fname not in cmd_low:
+                        continue
+                    safe_base = (
+                        len(fname) >= 6
+                        and fname not in _GENERIC_BRIDGE_FILENAMES
+                        and fname.endswith(CONTAINER_DROP_EXTS)
+                    )
+                    if fpath in cmd_low or safe_base:
+                        path_writers[fpath if fpath in cmd_low else f"base:{fname}"].add(prod_k)
             else:
                 tok_map = file_prods_by_host_tok[node.host]
                 for tok in set(CMD_TOKEN_RE.findall(cmd_low)):
                     for fname, fpath, wts, prod_k in tok_map.get(tok, ()):
-                        if (
-                            prod_k != pkey
-                            and fname in cmd_low
-                            and fpath in cmd_low
-                            and (wts is None or node.create_ts is None or wts <= node.create_ts + 2.0)
-                        ):
-                            path_writers[fpath].add(prod_k)
+                        in_win = (
+                            wts is None
+                            or node.create_ts is None
+                            or -2.0 <= (node.create_ts - wts) <= 3600.0
+                        )
+                        if not in_win or prod_k == pkey or fname not in cmd_low:
+                            continue
+                        safe_base = (
+                            len(fname) >= 6
+                            and fname not in _GENERIC_BRIDGE_FILENAMES
+                            and fname.endswith(CONTAINER_DROP_EXTS)
+                        )
+                        if fpath in cmd_low or safe_base:
+                            path_writers[fpath if fpath in cmd_low else f"base:{fname}"].add(prod_k)
             for writers in path_writers.values():
                 if len(writers) == 1:
                     matched_strong.update(writers)
@@ -630,18 +664,14 @@ def _bridge_lateral_movement(
                     in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
                     t_su = short_user(tnode.user)
                     user_compatible = (
-                        not matched_login_users
-                        or not t_su
-                        or t_su in matched_login_users
-                        or t_su in {"system", "root", "administrator"}
+                        bool(matched_login_users and t_su and t_su in matched_login_users)
+                        or (not matched_login_users and (not t_su or t_pimg_base in REMOTE_EXEC_PARENTS))
                     )
                     if (matched_logins and in_win and user_compatible) or (
-                        not matched_logins
-                        and has_lateral_rule
-                        and t_high
+                        t_high
                         and tnode.create_ts is not None
                         and -2.0 <= (tnode.create_ts - ft) <= 45.0
-                        and t_pimg_base in {"wsmprovhost.exe", "wmiprvse.exe", "sshd", "services.exe"}
+                        and t_pimg_base in REMOTE_EXEC_PARENTS
                     ):
                         seen_tkeys.add(tkey)
                         target_procs.append(tkey)
@@ -717,6 +747,7 @@ def _bridge_unclaimed_zeek(
     claimed_event_ids: set[str],
 ) -> set[str]:
     claimed_zeek_uids: set[str] = set()
+    claimed_zeek_fuids: set[str] = set()
     for pkey in seed_proc_keys:
         node = graph.procs[pkey]
         is_container = path_basename(node.image) in CONTAINER_BASENAMES
@@ -726,6 +757,9 @@ def _bridge_unclaimed_zeek(
             claimed_zeek_uids.add(uid)
             for zpid in graph._expand_zeek_uid(uid):
                 claimed_event_ids.add(zpid)
+                zev = graph.events.get(zpid)
+                if zev is not None and zev.object_id:
+                    claimed_zeek_fuids.add(zev.object_id)
 
     proc_owned_ids: set[str] = set()
     for pkey in seed_proc_keys:
@@ -741,7 +775,18 @@ def _bridge_unclaimed_zeek(
     claimed_event_ids.update(pre_anc)
     claimed_event_ids.update(pre_log)
 
-    unclaimed_zeek_uids = [u for u in sorted(seed_zeek_uids) if u not in claimed_zeek_uids]
+    unclaimed_zeek_uids = [
+        u
+        for u in sorted(seed_zeek_uids)
+        if u not in claimed_zeek_uids
+        and not any(
+            (zev := graph.events.get(zpid)) is not None
+            and zev.object_id
+            and zev.object_id in claimed_zeek_fuids
+            and not zev.uid
+            for zpid in graph.zeek_by_uid.get(u, ())
+        )
+    ]
     high_zeek_by_int_ip: dict[str, list[tuple[float, str]]] = defaultdict(list)
     high_zeek_by_pair: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
     for zuid in unclaimed_zeek_uids:
@@ -964,19 +1009,20 @@ def _bridge_shared_rare_ext_ips(
             if path_basename(node.image) in CONTAINER_BASENAMES and not any(h.score >= 0.85 for h in node.rule_hits):
                 continue
             p_high = any(h.score >= 0.85 for h in node.rule_hits)
+            p_c2 = any(h.rule_id.startswith("C2_") for h in node.rule_hits)
             for fev in node.flow_events:
-                _register_ext_ip_tag(fev.dst_ip, fev.timestamp or node.create_ts, tag, p_high)
+                _register_ext_ip_tag(fev.dst_ip, fev.timestamp or node.create_ts, tag, p_high or p_c2)
             for aux_id in node.aux_ids:
                 aev = graph.events.get(aux_id)
                 if aev is not None:
-                    a_high = p_high or any(h.score >= 0.85 for h in graph.rule_hits_by_id.get(aux_id, ()))
+                    a_high = p_high or p_c2 or any(h.score >= 0.85 for h in graph.rule_hits_by_id.get(aux_id, ()))
                     for cand_ip in (aev.src_ip, aev.dst_ip):
                         _register_ext_ip_tag(cand_ip, aev.timestamp or node.create_ts, tag, a_high)
             for zuid in node.zeek_uids:
                 for zpid in graph._expand_zeek_uid(zuid):
                     zev = graph.events.get(zpid)
                     if zev is not None:
-                        z_high = p_high or any(h.score >= 0.85 for h in graph.rule_hits_by_id.get(zpid, ()))
+                        z_high = p_high or p_c2 or any(h.score >= 0.85 for h in graph.rule_hits_by_id.get(zpid, ()))
                         for cand_ip in (zev.src_ip, zev.dst_ip):
                             _register_ext_ip_tag(cand_ip, zev.timestamp or node.create_ts, tag, z_high)
             if node.command_line and p_high:
@@ -1012,6 +1058,13 @@ def _bridge_shared_rare_ext_ips(
             ):
                 rare_ip_web_victims[ev.src_ip].append((ev.host, ev.timestamp))
 
+    local_c2_rule_ips: set[str] = set()
+    for node in graph.procs.values():
+        if any(h.rule_id.startswith("C2_") for h in node.rule_hits):
+            for fev in node.flow_events:
+                if fev.dst_ip and ip_class(fev.dst_ip) == "ext":
+                    local_c2_rule_ips.add(fev.dst_ip)
+    c2_priority_ips = graph.ext_ip_bare_access | graph.ext_ip_c2_rule_ips | local_c2_rule_ips
     for ip in rare_ip_high_rule:
         for victim_h, wts in rare_ip_web_victims.get(ip, ()):
             v_idx = seed_procs_ts_by_host.get(victim_h)
@@ -1030,11 +1083,13 @@ def _bridge_shared_rare_ext_ips(
                 if not (node.has_novel_image or any(h.score >= 0.78 for h in node.rule_hits)):
                     continue
                 rare_ip_nodes[ip].append((vts[i], f"P:{pkey}"))
+        if ip not in c2_priority_ips:
+            continue
         entries = sorted(set(rare_ip_nodes.get(ip, ())), key=lambda item: (item[0], item[1]))
-        if 2 <= len({t for _, t in entries}) <= 12:
+        if 2 <= len({t for _, t in entries}) <= 4:
             prev_ts, prev_tag = entries[0]
             for cur_ts, cur_tag in entries[1:]:
-                if abs(cur_ts - prev_ts) <= 3600.0:
+                if abs(cur_ts - prev_ts) <= 1800.0:
                     dsu.union(prev_tag, cur_tag)
                 prev_ts, prev_tag = cur_ts, cur_tag
 

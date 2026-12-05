@@ -269,7 +269,7 @@ def build_image_key(
     *,
     host_pattern: re.Pattern[str] | None = None,
 ) -> str | None:
-    if event.event_type not in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688", "auditd:SYSCALL"}:
+    if event.event_type not in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688", "auditd:SYSCALL", "auditd:EXECVE"}:
         return None
     if not event.image_path:
         return None
@@ -421,13 +421,19 @@ def build_entity_key(event: NormalizedEvent) -> str | None:
         if event.dst_ip and ip_class(event.dst_ip) == "ext":
             if event.domain:
                 dom = event.domain.strip().lower().rstrip(".")
-                if dom and not dom.endswith((".local", ".internal", ".lan")):
+                if dom.count(":") == 1:
+                    h_part, p_part = dom.rsplit(":", 1)
+                    if p_part.isdigit():
+                        dom = h_part
+                if dom and ip_class(dom) == "other" and not dom.endswith((".local", ".internal", ".lan")):
                     if is_benign_infra_domain(dom):
                         return None
                     return f"ent:dom|{dom}"
             return f"ent:ip|{event.dst_ip}"
         if src in {"zeek_http", "zeek_conn"} and event.src_ip and ip_class(event.src_ip) == "ext":
             return f"ent:src_ip|{event.src_ip}"
+        if event.dst_ip and ip_class(event.dst_ip) == "int" and event.dst_port in LATERAL_PORTS:
+            return f"ent:int_lat|{event.dst_ip}:{event.dst_port}"
     if src == "web_access" and event.src_ip and ip_class(event.src_ip) == "ext":
         return f"ent:web_src|{event.src_ip}"
     if src == "zeek_smtp" and event.src_ip and ip_class(event.src_ip) == "ext":
@@ -499,7 +505,13 @@ def build_template_key(
         if eid == "1":
             return f"sys:1|{img}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}{priv_sfx}"
         if eid == "3":
-            return f"sys:3|{img}|{ip_class(event.dst_ip)}:{_port_bucket(event.dst_port)}"
+            dcls = ip_class(event.dst_ip)
+            dp = event.dst_port
+            if dcls == "ext" and event.domain and is_benign_infra_domain(event.domain):
+                return f"sys:3|{img}|infra:{_port_bucket(dp)}"
+            if dcls == "int" and dp in LATERAL_PORTS:
+                return f"sys:3|{img}|int:{dp}:lat"
+            return f"sys:3|{img}|{dcls}:{_port_bucket(dp)}"
         if eid == "4":
             st = str(event.extra.get("State") or "").strip().lower()
             return f"sys:4|{st}"
@@ -532,7 +544,9 @@ def build_template_key(
             if eid in {"4624", "4625", "4648"}:
                 scls = ip_class(event.src_ip)
                 lt = str(event.extra.get("LogonType", ""))
-                return f"sec:{eid}|{scls}|{lt}|{_nt(event.image_path, 100)}"
+                su = short_user(event.user)
+                utag = "sys" if su in _SYSTEM_USERS else ("svc" if su.endswith("$") else "usr")
+                return f"sec:{eid}|{scls}|{lt}|{utag}|{_nt(event.image_path, 100)}"
             if eid in {"4768", "4769", "4771"}:
                 enc = str(event.extra.get("TicketEncryptionType", "")).lower()
                 pre = str(event.extra.get("PreAuthType", "")).lower()
@@ -565,6 +579,8 @@ def build_template_key(
             orig_b = safe_int(event.extra.get("orig_bytes")) or safe_int(event.extra.get("orig_ip_bytes"))
             dp = event.dst_port
             if dcls == "ext":
+                if event.domain and is_benign_infra_domain(event.domain):
+                    return f"zeek:conn|{scls}|infra:{_port_bucket(dp)}"
                 size_b = "big" if orig_b >= 500_000 else "std"
                 return f"zeek:conn|{scls}|{dcls}:{_port_bucket(dp)}|{size_b}"
             if dcls == "int" and dp in LATERAL_PORTS:

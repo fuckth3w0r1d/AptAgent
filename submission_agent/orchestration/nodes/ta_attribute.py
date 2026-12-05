@@ -18,6 +18,7 @@ logger = get_logger("aptagent.orchestration.ta_attribute")
 
 
 def ta_attribute_node(state: InvestigationState) -> InvestigationState:
+    state.refresh_tier()
     graph = state.graph
     basket = state.basket
     toolbox = state.toolbox
@@ -35,16 +36,39 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
 
     rem_s = state.remaining_seconds()
     rem_b = state.remaining_budget()
+    slot_prefs: list[list[str]] = []
+    fast_eff_override: str | None = None
     if router is None or not state.can_use_llm:
         primary_count = 0
-    elif rem_s > 45.0 and rem_b >= 0.06:
+        use_strong = False
+    elif state.tier == 1 and rem_b >= 0.22 and rem_s >= 55.0:
+        primary_count = 5
+        use_strong = True
+        slot_prefs = [
+            ["deepseek-v4.1-flash"],
+            ["deepseek-v4.1-flash"],
+            ["hy4", "hy4-flash"],
+            ["glm-5.3-flash"],
+            ["glm-5.3", "glm-5.3-flash"],
+        ]
+    elif rem_s >= 40.0 and rem_b >= 0.06:
         primary_count = 3
-    elif rem_s > 35.0 and rem_b >= 0.04:
+        use_strong = state.tier <= 2 and rem_b >= 0.12
+        slot_prefs = [["deepseek-v4.1-flash"], ["hy4", "hy4-flash"], ["glm-5.3-flash"]]
+    elif rem_s >= 18.0 and rem_b >= 0.025:
         primary_count = 2
-    elif rem_s >= 20.0 and rem_b >= 0.012:
+        use_strong = False
+        slot_prefs = [["deepseek-v4.1-flash"], ["hy4", "hy4-flash"]]
+        if rem_s < 32.0:
+            fast_eff_override = "none"
+    elif rem_s >= 10.0 and rem_b >= 0.010:
         primary_count = 1
+        use_strong = False
+        slot_prefs = [["deepseek-v4.1-flash", "hy4"]]
+        fast_eff_override = "none"
     else:
         primary_count = 0
+        use_strong = False
 
     sample_outputs: list[Any] = []
     sample_families: list[str] = []
@@ -62,13 +86,13 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             max_events=140,
         )
 
-        use_strong = state.tier == 1 and rem_b >= 0.28 and rem_s >= 50.0
         primary_panel = router.pick_diverse_panel(
             "ta_specialist",
             count=primary_count,
             strong_tier=use_strong,
-            family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
+            slot_preferences=slot_prefs or None,
         )
+        valid_aliases = set(basket.alias_to_pid.keys())
         stage_deadline = min(
             state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
             time.monotonic() + 100.0,
@@ -104,6 +128,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                     max_wait_seconds=65.0,
                     deadline=call_deadline,
                     scenario_name=graph.scenario_name,
+                    valid_aliases=valid_aliases,
                     allow_fallback=True,
                     allow_repair=True,
                     exclude_families=exclude_families,
@@ -125,14 +150,18 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
         def _primary_slot(idx: int) -> tuple[Any, str]:
             mdl = primary_panel[idx] if idx < len(primary_panel) else None
             my_fam = model_family(mdl or "") if mdl else ""
-            other_fams = {
-                model_family(m)
-                for i, m in enumerate(primary_panel)
-                if i != idx and m and model_family(m) != "other" and model_family(m) != my_fam
-            }
+            other_fams = (
+                {
+                    model_family(m)
+                    for i, m in enumerate(primary_panel)
+                    if i != idx and m and model_family(m) != "other" and model_family(m) != my_fam
+                }
+                if primary_count <= 3
+                else set()
+            )
             return _run_ta_call(
                 mdl,
-                eff_override=None,
+                eff_override=fast_eff_override,
                 log_role="ta_specialist",
                 call_deadline=stage_deadline,
                 exclude_families=other_fams or None,

@@ -9,12 +9,14 @@ from typing import Any
 
 from submission_agent.detectors.sequence_detectors import (
     AuthBruteToCompromiseDetector,
+    C2BeaconDetector,
     LotlDiscoveryBurstDetector,
     PersistenceInstallSequenceDetector,
     RansomwareFileBurstDetector,
     WebScanToExploitDetector,
     ZeekReconBurstDetector,
 )
+from submission_agent.detectors.ta_semantics import parse_access_mask
 from submission_agent.detectors.universal_rules import (
     BG_SUPPRESSIBLE_RULES,
     evaluate_universal_rules,
@@ -204,16 +206,6 @@ _PROCESS_OPEN_BG_SOURCES = frozenset(
 )
 
 
-def _parse_access_mask(raw: str) -> int | None:
-    text = (raw or "").strip().lower()
-    if not text:
-        return None
-    try:
-        return int(text, 16) if text.startswith("0x") else int(text, 0)
-    except ValueError:
-        return None
-
-
 def _clean_domain_candidate(raw: str) -> str:
     d = (raw or "").strip().lower()
     if not d or d.startswith("["):
@@ -287,6 +279,8 @@ class ScenarioEntityGraph:
         self.ext_dom_procs: dict[str, set[str]] = defaultdict(set)
         self.ext_ip_domains: dict[str, set[str]] = defaultdict(set)
         self.ext_ip_bare_access: set[str] = set()
+        self.ext_ip_c2_rule_ips: set[str] = set()
+        self.ext_dom_c2_rule_domains: set[str] = set()
         self.known_infra_ext_ips: set[str] = set()
         self.proc_injection_edges: list[tuple[str, str, str]] = []
         self.file_write_events_by_path: dict[tuple[str, str], list[tuple[float | None, str]]] = defaultdict(list)
@@ -357,17 +351,24 @@ class ScenarioEntityGraph:
                 or self.baseline.entity_other_df(self.scenario_name, src_h) >= df_thresh
             ):
                 return False
+        total_hits = self.ext_ip_total_hits.get(ip, 0)
+        is_c2_priority = ip in self.ext_ip_bare_access or ip in self.ext_ip_c2_rule_ips
+        if total_hits > 120 and not is_c2_priority:
+            return False
         hosts = self.ext_ip_hosts.get(ip)
         procs = self.ext_ip_procs.get(ip)
         if hosts or procs:
             h_cnt = len(hosts) if hosts else 0
             p_cnt = len(procs) if procs else 0
             return h_cnt <= 2 and p_cnt <= 2
-        return self.ext_ip_total_hits.get(ip, 0) <= RARE_EXT_IP_MAX_HITS
+        return total_hits <= RARE_EXT_IP_MAX_HITS or is_c2_priority
 
     def is_rare_ext_domain(self, domain: str) -> str:
         d = norm_ext_domain(domain)
         if not d:
+            return ""
+        total_hits = self.ext_dom_total_hits.get(d, 0)
+        if total_hits > 120 and d not in self.ext_dom_c2_rule_domains:
             return ""
         hosts = self.ext_dom_hosts.get(d)
         procs = self.ext_dom_procs.get(d)
@@ -377,7 +378,7 @@ class ScenarioEntityGraph:
             if h_cnt > 2 or p_cnt > 2:
                 return ""
             return d
-        if self.ext_dom_total_hits.get(d, 0) <= RARE_EXT_IP_MAX_HITS:
+        if total_hits <= RARE_EXT_IP_MAX_HITS or d in self.ext_dom_c2_rule_domains:
             return d
         return ""
 
@@ -439,17 +440,27 @@ class ScenarioEntityGraph:
         self.ext_ip_procs.clear()
         self.ext_dom_hosts.clear()
         self.ext_dom_procs.clear()
+        self.ext_ip_c2_rule_ips.clear()
+        self.ext_dom_c2_rule_domains.clear()
         self.known_infra_ext_ips.clear()
         bare_ips = set(self.ext_ip_bare_access)
         for ev in self.events.values():
             self._observe_ext_ip_bare_access(ev, bare_ips, expand_zeek=True)
-            if any(
-                h.rule_id == "C2_SELF_SIGNED_IP_CERT"
-                for h in self.rule_hits_by_id.get(ev.physical_id, ())
-            ):
+            ev_hits = self.rule_hits_by_id.get(ev.physical_id, ())
+            has_c2_rule = any(
+                (h.rule_id.startswith("C2_") and h.score >= 0.80) or h.rule_id == "C2_SELF_SIGNED_IP_CERT"
+                for h in ev_hits
+            )
+            if has_c2_rule:
                 for cand_ip in (ev.dst_ip, ev.src_ip):
                     if cand_ip and ip_class(cand_ip) == "ext":
-                        bare_ips.add(cand_ip)
+                        self.ext_ip_c2_rule_ips.add(cand_ip)
+                        if any(h.rule_id == "C2_SELF_SIGNED_IP_CERT" for h in ev_hits):
+                            bare_ips.add(cand_ip)
+                if ev.domain:
+                    c2_dom = norm_ext_domain(ev.domain)
+                    if c2_dom:
+                        self.ext_dom_c2_rule_domains.add(c2_dom)
             ep_hosts: set[str] = set()
             if ev.host and not self.is_sensor_host(ev.host):
                 ep_hosts.add(ev.host.lower())
@@ -635,6 +646,7 @@ class ScenarioEntityGraph:
         zeek_recon_det = ZeekReconBurstDetector()
         lotl_disc_det = LotlDiscoveryBurstDetector()
         ransom_det = RansomwareFileBurstDetector()
+        beacon_det = C2BeaconDetector()
         local_tpl_counts = baseline.per_scenario_counts.get(scenario_name)
         kerb_spn_ips: dict[str, set[str]] = defaultdict(set)
         kerb_user_spn_counts: dict[tuple[str, str], int] = defaultdict(int)
@@ -713,10 +725,15 @@ class ScenarioEntityGraph:
             if local_img_counts is None:
                 local_img_counts = dict(computed_img_counts)
 
+        fast_tail = False
         for ev in iter_normalized_events(index_path, data_dir):
             graph.total_events += 1
-            if deadline is not None and (graph.total_events & 8191) == 0 and time.monotonic() >= deadline:
-                break
+            if deadline is not None and (graph.total_events & 8191) == 0:
+                now_mono = time.monotonic()
+                if now_mono >= deadline + 8.0:
+                    break
+                if now_mono >= deadline:
+                    fast_tail = True
             try:
                 graph.store.add_event(ev)
                 graph.source_counts[ev.source_type] += 1
@@ -774,6 +791,7 @@ class ScenarioEntityGraph:
                 zeek_recon_det.observe(ev)
                 lotl_disc_det.observe(ev)
                 ransom_det.observe(ev)
+                beacon_det.observe(ev)
 
                 if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
                     _count_ext_ip_hit(ev.dst_ip, ev.src_ip, ev.host, ev.timestamp)
@@ -811,6 +829,9 @@ class ScenarioEntityGraph:
                     ]
                 if rule_hits:
                     graph.rule_hits_by_id[ev.physical_id].extend(rule_hits)
+
+                if fast_tail and ev.event_type in DROP_BACKGROUND_EVENT_TYPES and not rule_hits:
+                    continue
 
                 if tpl_hash or ent_hash:
                     nscore = baseline.novelty_score(
@@ -972,11 +993,19 @@ class ScenarioEntityGraph:
             kerb_spn_total=kerb_spn_total,
         )
         valid_pids = set(graph.events)
-        for det in (auth_det, web_det, persist_det, ransom_det):
+        for det in (auth_det, web_det, persist_det, ransom_det, beacon_det):
             for hit in det.finalize(valid_pids):
                 existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
                 if hit.rule_id not in existing_rids:
                     graph.rule_hits_by_id[hit.physical_id].append(hit)
+                if hit.rule_id.startswith("C2_") and hit.score >= 0.80:
+                    hev = graph.events.get(hit.physical_id)
+                    if hev is not None:
+                        for cand_ip in (hev.dst_ip, hev.src_ip):
+                            if cand_ip and ip_class(cand_ip) == "ext":
+                                graph.ext_ip_c2_rule_ips.add(cand_ip)
+                        if hev.domain and (cdom := norm_ext_domain(hev.domain)):
+                            graph.ext_dom_c2_rule_domains.add(cdom)
 
         anchor_ips_ts: dict[str, list[float]] = defaultdict(list)
         unmapped_anchor_ts: list[float] = []
@@ -1472,12 +1501,12 @@ class ScenarioEntityGraph:
             or ev.extra.get("access_mask")
             or ""
         ).strip().lower()
-        mask = _parse_access_mask(acc)
+        mask = parse_access_mask(acc)
         if mask is None:
             return any(tok in acc for tok in ("vm_write", "create_thread", "all_access"))
         if (mask & 0x0022) != 0:
             return True
-        return (mask & 0x0010) != 0 and ev.target_path.lower().endswith("lsass.exe")
+        return (mask & 0x0050) != 0 and ev.target_path.lower().endswith("lsass.exe")
 
     def _attach_ecar_events(
         self,
@@ -1499,7 +1528,32 @@ class ScenarioEntityGraph:
             if pkey is None and ev.pid:
                 pkey = self._match_proc_by_pid_time(ev.host, ev.pid, ev.timestamp, is_term=False)
             if pkey is None:
-                continue
+                is_anon_seed = bool(ev.actor_id or ev.pid) and (
+                    ev.physical_id in self.rule_hits_by_id
+                    or ev.event_type == "eCAR:THREAD:REMOTE_CREATE"
+                    or (ev.physical_id in self.novelty_scores and ev.event_type != "eCAR:MODULE:LOAD")
+                )
+                if not is_anon_seed:
+                    continue
+                anon_id = ev.actor_id or ev.pid or str(ev.linenumber)
+                pkey = f"{ev.host}:ecar_anon:{anon_id}"
+                if pkey not in self.procs:
+                    self.procs[pkey] = ProcessNode(
+                        key=pkey,
+                        host=ev.host,
+                        ecar_oid=ev.actor_id,
+                        pid=ev.pid,
+                        user=ev.user,
+                        logon_id=ev.logon_id,
+                        session_id=ev.session_id,
+                        image=ev.image_path,
+                        command_line=ev.command_line,
+                        create_ts=ev.timestamp,
+                    )
+                    if ev.actor_id:
+                        self.proc_by_ecar_oid[(ev.host, ev.actor_id)] = pkey
+                    if ev.pid:
+                        self.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
             node = self.procs[pkey]
             if ev.event_type == "eCAR:MODULE:LOAD":
                 node.module_events.append(ev)

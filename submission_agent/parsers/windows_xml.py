@@ -7,8 +7,10 @@ from urllib.parse import urlsplit
 from submission_agent.parsers.common import (
     clean_str,
     extract_host_alias,
+    normalize_guid,
     normalize_host,
     normalize_ip,
+    normalize_pid,
     parse_iso_timestamp,
     unescape_xml_text,
 )
@@ -20,7 +22,7 @@ _COMPUTER_RE = re.compile(r"<Computer>([^<]+)</Computer>")
 _CHANNEL_RE = re.compile(r"<Channel>([^<]+)</Channel>")
 _PROVIDER_RE = re.compile(r"""<Provider\b[^>]*Name=['"]([^'"]+)['"]""")
 _EXEC_PID_RE = re.compile(r"""<Execution\b[^>]*ProcessID=['"](\d+)['"]""")
-_DATA_RE = re.compile(r"""<Data\s+Name=['"]([^'"]+)['"](?:\s*/>|>(.*?)</Data>)""", re.DOTALL)
+_DATA_RE = re.compile(r"""<Data\b[^>]*?\bName=['"]([^'"]+)['"][^>]*?(?:/>|>(.*?)</Data>)""", re.DOTALL)
 _UNNAMED_DATA_RE = re.compile(r"<Data>([^<]+)</Data>")
 _USER_DATA_BLOCK_RE = re.compile(r"<UserData\b[^>]*>(.*?)</UserData>", re.DOTALL)
 _XML_LEAF_RE = re.compile(r"<(?:[\w.-]+:)?([A-Za-z_][\w.-]*)\b[^>]*>([^<]+)</(?:[\w.-]+:)?\1>")
@@ -121,33 +123,31 @@ def parse_windows_xml_record(
 
     exec_pid_m = _EXEC_PID_RE.search(xml_text)
     exec_pid = exec_pid_m.group(1) if exec_pid_m and exec_pid_m.group(1) != "0" else ""
-    fallback_exec_pid = (
-        exec_pid
-        if resolved_source not in {"sysmon", "win_security"} and prefix not in {"Sysmon", "WinSec"}
-        else ""
-    )
 
     if resolved_source == "win_security" and event_id == "4688":
-        pid = _normalize_pid(data.get("NewProcessId", ""))
-        ppid = _normalize_pid(data.get("ProcessId", ""))
+        pid = normalize_pid(data.get("NewProcessId", ""))
+        ppid = normalize_pid(data.get("ProcessId", ""))
     else:
-        pid = _normalize_pid(
+        pid = normalize_pid(
             data.get("ProcessId")
             or data.get("ProcessID")
             or data.get("SourceProcessId")
             or data.get("ClientProcessId")
             or data.get("processId")
-            or fallback_exec_pid
+            or (exec_pid if event_id == "4104" else "")
             or ""
         )
-        ppid = _normalize_pid(data.get("ParentProcessId") or "")
+        ppid = normalize_pid(data.get("ParentProcessId") or "")
 
     is_rdp_auth = prefix == "WinTS" and event_id == "1149"
+    subj_user = clean_str(data.get("SubjectUserName"))
+    targ_user = clean_str(data.get("TargetUserName"))
+    is_acct_mgmt = prefix == "WinSec" and event_id in {"4720", "4722", "4724", "4728", "4732", "4738", "4740", "4756"}
+    actor_subj = subj_user if (subj_user and not subj_user.endswith("$") and subj_user.upper() != "SYSTEM") else ""
     user = clean_str(
         data.get("User")
         or data.get("SourceUser")
-        or data.get("TargetUserName")
-        or data.get("SubjectUserName")
+        or (actor_subj or targ_user or subj_user if is_acct_mgmt else (targ_user or subj_user))
         or data.get("AccountName")
         or data.get("TargetUser")
         or data.get("Detection User")
@@ -276,10 +276,10 @@ def parse_windows_xml_record(
                     if not dst_port and uport:
                         dst_port = uport
 
-    object_id = clean_str(
+    object_id = normalize_guid(
         data.get("ProcessGuid") or data.get("SourceProcessGuid") or data.get("SourceProcessGUID")
-    ).lower()
-    actor_id = clean_str(data.get("ParentProcessGuid")).lower()
+    )
+    actor_id = normalize_guid(data.get("ParentProcessGuid"))
     if resolved_source == "win_security" and event_id == "4624":
         logon_id = normalize_logon_id(data.get("TargetLogonId") or data.get("SubjectLogonId") or "")
     else:
@@ -299,6 +299,10 @@ def parse_windows_xml_record(
         extra["Provider"] = provider
     if exec_pid:
         extra["exec_pid"] = exec_pid
+    if subj_user:
+        extra["subject_user"] = subj_user
+    if targ_user:
+        extra["target_user"] = targ_user
     if unnamed_vals:
         extra["unnamed_data"] = unnamed_vals[:6]
     for key in (
@@ -403,7 +407,7 @@ def parse_windows_xml_record(
     if "Contents" in data:
         extra["Contents"] = data["Contents"][:500]
 
-    target_pid = _normalize_pid(data.get("TargetProcessId", ""))
+    target_pid = normalize_pid(data.get("TargetProcessId", ""))
     if target_pid:
         extra["target_pid"] = target_pid
 
@@ -476,12 +480,4 @@ def parse_windows_xml_record(
 
 
 def _normalize_pid(raw_pid: str) -> str:
-    text = raw_pid.strip()
-    if not text:
-        return ""
-    if text.lower().startswith("0x"):
-        try:
-            return str(int(text, 16))
-        except ValueError:
-            return text
-    return text
+    return normalize_pid(raw_pid)
