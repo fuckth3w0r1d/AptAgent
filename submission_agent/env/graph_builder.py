@@ -185,6 +185,33 @@ _INFRA_PRUNABLE_EXFIL_RULES = frozenset(
         "EXFIL_HTTP_POST_UPLOAD",
     }
 )
+_PROCESS_OPEN_BG_SOURCES = frozenset(
+    {
+        "svchost.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "smss.exe",
+        "msmpeng.exe",
+        "sysmon.exe",
+        "sysmon64.exe",
+        "taskmgr.exe",
+        "werfault.exe",
+        "lsm.exe",
+        "wmiprvse.exe",
+    }
+)
+
+
+def _parse_access_mask(raw: str) -> int | None:
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    try:
+        return int(text, 16) if text.startswith("0x") else int(text, 0)
+    except ValueError:
+        return None
 
 
 def _clean_domain_candidate(raw: str) -> str:
@@ -259,6 +286,7 @@ class ScenarioEntityGraph:
         self.ext_dom_hosts: dict[str, set[str]] = defaultdict(set)
         self.ext_dom_procs: dict[str, set[str]] = defaultdict(set)
         self.ext_ip_domains: dict[str, set[str]] = defaultdict(set)
+        self.ext_ip_bare_access: set[str] = set()
         self.known_infra_ext_ips: set[str] = set()
         self.proc_injection_edges: list[tuple[str, str, str]] = []
         self.file_write_events_by_path: dict[tuple[str, str], list[tuple[float | None, str]]] = defaultdict(list)
@@ -319,15 +347,14 @@ class ScenarioEntityGraph:
             return False
         if ip in self.known_infra_ext_ips:
             return False
-        total_hits = self.ext_ip_total_hits.get(ip, 0)
-        if total_hits > RARE_EXT_IP_MAX_HITS:
-            if self.baseline is None or total_hits > 120:
-                return False
+        if self.baseline is not None:
+            online_other = max(0, self.baseline.num_online_scenarios - 1)
+            df_thresh = max(3, int(0.25 * online_other))
             ent_h = hash_template(f"ent:ip|{ip}")
             src_h = hash_template(f"ent:src_ip|{ip}")
             if (
-                self.baseline.entity_other_df(self.scenario_name, ent_h) > 0
-                or self.baseline.entity_other_df(self.scenario_name, src_h) > 0
+                self.baseline.entity_other_df(self.scenario_name, ent_h) >= df_thresh
+                or self.baseline.entity_other_df(self.scenario_name, src_h) >= df_thresh
             ):
                 return False
         hosts = self.ext_ip_hosts.get(ip)
@@ -336,7 +363,7 @@ class ScenarioEntityGraph:
             h_cnt = len(hosts) if hosts else 0
             p_cnt = len(procs) if procs else 0
             return h_cnt <= 2 and p_cnt <= 2
-        return True
+        return self.ext_ip_total_hits.get(ip, 0) <= RARE_EXT_IP_MAX_HITS
 
     def is_rare_ext_domain(self, domain: str) -> str:
         d = norm_ext_domain(domain)
@@ -364,16 +391,65 @@ class ScenarioEntityGraph:
             self.events[pid] = ev
         return ev
 
+    def _observe_ext_ip_bare_access(
+        self,
+        ev: NormalizedEvent,
+        bare_ips: set[str],
+        *,
+        expand_zeek: bool = False,
+    ) -> None:
+        if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
+            cand_dom = _clean_domain_candidate(ev.domain) if ev.domain else ""
+            if ev.source_type in {"zeek_ssl", "zeek_http"}:
+                if cand_dom:
+                    self.ext_ip_domains[ev.dst_ip].add(cand_dom)
+                else:
+                    bare_ips.add(ev.dst_ip)
+            elif ev.domain and not cand_dom:
+                bare_ips.add(ev.dst_ip)
+        if ev.source_type == "zeek_x509":
+            subj = str(ev.extra.get("certificate.subject") or "").strip()
+            iss = str(ev.extra.get("certificate.issuer") or "").strip()
+            is_self_or_ip_cert = bool((subj and iss and subj == iss) or (subj and IPV4_RE.search(subj)))
+            if is_self_or_ip_cert:
+                for cand_ip in (ev.dst_ip, ev.src_ip):
+                    if cand_ip and ip_class(cand_ip) == "ext":
+                        bare_ips.add(cand_ip)
+                for m_ip in IPV4_RE.finditer(subj):
+                    ip_val = m_ip.group(0)
+                    if ip_class(ip_val) == "ext":
+                        bare_ips.add(ip_val)
+                if expand_zeek:
+                    uids: set[str] = set()
+                    if ev.uid:
+                        uids.add(ev.uid)
+                    if ev.object_id:
+                        uids.update(self.zeek_fuid_to_uids.get(ev.object_id, ()))
+                    for uid in uids:
+                        for zpid in self.zeek_by_uid.get(uid, ()):
+                            zev = self.events.get(zpid)
+                            if zev is None:
+                                continue
+                            for cand_ip in (zev.dst_ip, zev.src_ip):
+                                if cand_ip and ip_class(cand_ip) == "ext":
+                                    bare_ips.add(cand_ip)
+
     def _build_ext_entity_stats(self) -> None:
         self.ext_ip_hosts.clear()
         self.ext_ip_procs.clear()
         self.ext_dom_hosts.clear()
         self.ext_dom_procs.clear()
         self.known_infra_ext_ips.clear()
-        for ip, doms in self.ext_ip_domains.items():
-            if doms and all(is_benign_infra_domain(d) for d in doms):
-                self.known_infra_ext_ips.add(ip)
+        bare_ips = set(self.ext_ip_bare_access)
         for ev in self.events.values():
+            self._observe_ext_ip_bare_access(ev, bare_ips, expand_zeek=True)
+            if any(
+                h.rule_id == "C2_SELF_SIGNED_IP_CERT"
+                for h in self.rule_hits_by_id.get(ev.physical_id, ())
+            ):
+                for cand_ip in (ev.dst_ip, ev.src_ip):
+                    if cand_ip and ip_class(cand_ip) == "ext":
+                        bare_ips.add(cand_ip)
             ep_hosts: set[str] = set()
             if ev.host and not self.is_sensor_host(ev.host):
                 ep_hosts.add(ev.host.lower())
@@ -397,6 +473,12 @@ class ScenarioEntityGraph:
                         self.ext_dom_hosts[dom].update(ep_hosts)
                     if pbase:
                         self.ext_dom_procs[dom].add(pbase)
+        self.ext_ip_bare_access.update(bare_ips)
+        for ip, doms in self.ext_ip_domains.items():
+            if ip in self.ext_ip_bare_access:
+                continue
+            if doms and all(is_benign_infra_domain(d) for d in doms):
+                self.known_infra_ext_ips.add(ip)
         self._prune_known_infra_exfil_hits()
 
     def _prune_known_infra_exfil_hits(self) -> None:
@@ -416,20 +498,6 @@ class ScenarioEntityGraph:
                 to_pop.append(pid)
         for pid in to_pop:
             self.rule_hits_by_id.pop(pid, None)
-        for node in self.procs.values():
-            if not node.rule_hits:
-                continue
-            if not any(h.rule_id in _INFRA_PRUNABLE_EXFIL_RULES for h in node.rule_hits):
-                continue
-            node.rule_hits = [
-                h
-                for h in node.rule_hits
-                if not (
-                    h.rule_id in _INFRA_PRUNABLE_EXFIL_RULES
-                    and (hev := self.events.get(h.physical_id)) is not None
-                    and hev.dst_ip in self.known_infra_ext_ips
-                )
-            ]
 
     def _event_lateral_pair(self, ev: NormalizedEvent) -> tuple[str, str] | None:
         ev_host = self.resolve_host_name(ev.host)
@@ -709,12 +777,9 @@ class ScenarioEntityGraph:
 
                 if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
                     _count_ext_ip_hit(ev.dst_ip, ev.src_ip, ev.host, ev.timestamp)
-                    if ev.domain and ev.source_type in {"zeek_ssl", "zeek_http"}:
-                        cand_dom = _clean_domain_candidate(ev.domain)
-                        if cand_dom:
-                            graph.ext_ip_domains[ev.dst_ip].add(cand_dom)
                 if ev.src_ip and ip_class(ev.src_ip) == "ext":
                     _count_ext_ip_hit(ev.src_ip, ev.dst_ip, ev.host, ev.timestamp)
+                graph._observe_ext_ip_bare_access(ev, graph.ext_ip_bare_access)
                 if ev.domain:
                     dom_clean = _clean_domain_candidate(ev.domain)
                     if dom_clean:
@@ -742,7 +807,7 @@ class ScenarioEntityGraph:
                     rule_hits = [
                         h
                         for h in rule_hits
-                        if h.rule_id not in BG_SUPPRESSIBLE_RULES
+                        if h.score >= 0.86 or h.rule_id not in BG_SUPPRESSIBLE_RULES
                     ]
                 if rule_hits:
                     graph.rule_hits_by_id[ev.physical_id].extend(rule_hits)
@@ -767,6 +832,7 @@ class ScenarioEntityGraph:
                         img_h,
                         source_family=fam,
                         local_count=img_lcnt,
+                        image_path=ev.image_path,
                     ):
                         graph.novel_image_ids.add(ev.physical_id)
 
@@ -1004,7 +1070,7 @@ class ScenarioEntityGraph:
                     ev.pid,
                     ev.timestamp,
                     is_create=is_exec,
-                    max_delta=2.0 if is_exec else 30.0,
+                    max_delta=2.0 if is_exec else None,
                     image_hint=ev.image_path,
                     strict_window=not is_exec,
                     next_exec_ts_map=execve_ts_by_host_pid if not is_exec else None,
@@ -1060,7 +1126,6 @@ class ScenarioEntityGraph:
                     ev.pid,
                     ev.timestamp,
                     is_create=False,
-                    max_delta=30.0,
                     image_hint=ev.image_path,
                     strict_window=True,
                     next_exec_ts_map=execve_ts_by_host_pid,
@@ -1391,6 +1456,29 @@ class ScenarioEntityGraph:
         if prog == "sudo":
             self.syslog_sudo_by_host[ev.host].append(ev.physical_id)
 
+    def _is_high_risk_process_open(self, ev: NormalizedEvent) -> bool:
+        hits = self.rule_hits_by_id.get(ev.physical_id, ())
+        if any(
+            h.rule_id.startswith(("CRED_", "EVASION_REMOTE_THREAD", "EVASION_PROCESS_"))
+            or h.score >= 0.85
+            for h in hits
+        ):
+            return True
+        if path_basename(ev.image_path) in _PROCESS_OPEN_BG_SOURCES:
+            return False
+        acc = str(
+            ev.extra.get("GrantedAccess")
+            or ev.extra.get("granted_access")
+            or ev.extra.get("access_mask")
+            or ""
+        ).strip().lower()
+        mask = _parse_access_mask(acc)
+        if mask is None:
+            return any(tok in acc for tok in ("vm_write", "create_thread", "all_access"))
+        if (mask & 0x0022) != 0:
+            return True
+        return (mask & 0x0010) != 0 and ev.target_path.lower().endswith("lsass.exe")
+
     def _attach_ecar_events(
         self,
         terms: list[NormalizedEvent],
@@ -1421,7 +1509,7 @@ class ScenarioEntityGraph:
                 node.action_ids.append(ev.physical_id)
                 if ev.event_type == "eCAR:THREAD:REMOTE_CREATE" or (
                     ev.event_type == "eCAR:PROCESS:OPEN"
-                    and (ev.physical_id in self.rule_hits_by_id or ev.physical_id in self.novelty_scores)
+                    and self._is_high_risk_process_open(ev)
                 ):
                     tgt_oid = str(ev.extra.get("target_process_uuid") or ev.object_id or "").strip()
                     tgt_key = self.proc_by_ecar_oid.get((ev.host, tgt_oid)) if tgt_oid else None
@@ -1446,7 +1534,7 @@ class ScenarioEntityGraph:
         *,
         is_create: bool = False,
         is_term: bool = False,
-        max_delta: float = 5.0,
+        max_delta: float | None = None,
         image_hint: str = "",
         strict_window: bool = False,
         next_exec_ts_map: dict[tuple[str, str], list[float]] | None = None,
@@ -1457,13 +1545,14 @@ class ScenarioEntityGraph:
         if not cands:
             return None
         hint_base = path_basename(image_hint)
+        eff_delta = 5.0 if max_delta is None else max_delta
         if len(cands) == 1 and ts is None:
             cand_node = self.procs[cands[0]]
-            if hint_base and cand_node.image and path_basename(cand_node.image) != hint_base:
+            if is_create and hint_base and cand_node.image and path_basename(cand_node.image) != hint_base:
                 return None
             return cands[0]
         best_key: str | None = None
-        best_dist = float("inf")
+        best_rank: tuple[int, float] = (3, float("inf"))
         for pkey in cands:
             node = self.procs[pkey]
             if is_create:
@@ -1473,16 +1562,17 @@ class ScenarioEntityGraph:
                     dist = 0.0
                 else:
                     dist = abs(ts - node.create_ts)
-                    if dist > max_delta:
+                    if dist > eff_delta:
                         continue
-                if dist < best_dist:
-                    best_dist = dist
+                rank = (0, dist)
+                if rank < best_rank:
+                    best_rank = rank
                     best_key = pkey
             elif is_term:
                 if node.term_ts is not None and ts is not None:
                     dist = abs(ts - node.term_ts)
-                    if dist <= max_delta and dist < best_dist:
-                        best_dist = dist
+                    if dist <= eff_delta and (0, dist) < best_rank:
+                        best_rank = (0, dist)
                         best_key = pkey
                 elif (
                     node.create_ts is not None
@@ -1490,12 +1580,10 @@ class ScenarioEntityGraph:
                     and node.create_ts - 2.0 <= ts <= node.create_ts + 86400.0
                 ):
                     dist = abs(ts - node.create_ts) + 100.0
-                    if dist < best_dist:
-                        best_dist = dist
+                    if (0, dist) < best_rank:
+                        best_rank = (0, dist)
                         best_key = pkey
             else:
-                if hint_base and node.image and path_basename(node.image) != hint_base:
-                    continue
                 if node.create_ts is not None and ts is not None:
                     if strict_window:
                         if node.term_ts is not None:
@@ -1516,15 +1604,29 @@ class ScenarioEntityGraph:
                                     idx = bisect.bisect_right(e_list, node.create_ts + 0.001)
                                     if idx < len(e_list) and (next_ts is None or e_list[idx] < next_ts):
                                         next_ts = e_list[idx]
-                            end = (next_ts - 1e-6) if next_ts is not None else node.create_ts + 86400.0
-                        lo = node.create_ts - min(5.0, max_delta)
+                            if next_ts is not None:
+                                end = next_ts - 1e-6
+                            elif max_delta is not None:
+                                end = node.create_ts + max_delta
+                            else:
+                                end = node.create_ts + 86400.0
+                        lo = node.create_ts - min(5.0, eff_delta)
                     else:
                         end = node.term_ts + 5.0 if node.term_ts is not None else node.create_ts + 86400.0
                         lo = node.create_ts - 5.0
                     if lo <= ts <= end:
                         dist = abs(ts - node.create_ts)
-                        if dist < best_dist:
-                            best_dist = dist
+                        if not hint_base:
+                            hint_rank = 0
+                        elif not node.image:
+                            hint_rank = 1
+                        elif path_basename(node.image) == hint_base:
+                            hint_rank = 0
+                        else:
+                            hint_rank = 2
+                        rank = (hint_rank, dist)
+                        if rank < best_rank:
+                            best_rank = rank
                             best_key = pkey
         return best_key
 
@@ -1629,7 +1731,7 @@ class ScenarioEntityGraph:
                 node.action_ids.append(ev.physical_id)
                 if ev.action == "8" or (
                     ev.action == "10"
-                    and (ev.physical_id in self.rule_hits_by_id or ev.physical_id in self.novelty_scores)
+                    and self._is_high_risk_process_open(ev)
                 ):
                     tguid = str(ev.extra.get("TargetProcessGuid") or ev.extra.get("TargetProcessGUID") or "").strip().lower()
                     tgt_key = self.proc_by_sysmon_guid.get((ev.host, tguid)) if tguid else None
@@ -1720,7 +1822,6 @@ class ScenarioEntityGraph:
                     ev.pid,
                     ev.timestamp,
                     is_create=False,
-                    image_hint="powershell.exe",
                 )
                 if pkey is not None:
                     self.procs[pkey].action_ids.append(ev.physical_id)

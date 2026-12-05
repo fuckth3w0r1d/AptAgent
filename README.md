@@ -1,6 +1,6 @@
 # DataCon 2026 AptAgent
 
-AptAgent 是面向多源异构企业安全日志的多步攻击链发现智能体，完全基于 Python 3.12 标准库实现（运行时零第三方依赖）。系统采用清晰的五层单向无环架构：底层由异构流式解析器、通用与有状态检测器、面向 21 场景尺度的跨场景基线差分、全量无损遥测存储与实体图构成确定性环境底座，能够将单个场景数十万条原始日志压缩为高信噪比候选簇并区分核心证据（Core Witness）与背景活动（Ambient）；上层由显式状态机编排引擎驱动 7 个原子节点，通过明确锚点快速通道、轻量工具取证调查、无损进程树（`P#`）`2+1` 跨家族级联终审裁决与 `2+1` 证据锚定战术归因，在 60 分钟与 A 榜 3.0 元 / B 榜 20.0 元预算封顶约束内完成高精度归因与合规交付。
+AptAgent 是面向多源异构企业安全日志的多步攻击链发现智能体，完全基于 Python 3.12 标准库实现（运行时零第三方依赖）。系统采用清晰的五层单向无环架构：底层由异构流式解析器、通用与有状态检测器、面向 21 场景尺度的抗自抑制软先验跨场景基线、全量无损遥测存储与实体图构成确定性环境底座，能够将单个场景数十万条原始日志压缩为高信噪比候选簇并区分核心证据（Core Witness）与背景活动（Ambient）；上层由显式状态机编排引擎驱动 7 个原子节点，通过 75 簇分层视野四票跨家族初筛、4 轮只读取证调查、常驻三家族三票并行无损进程树（`P#`）终审裁决与常驻三家族三票并行证据锚定战术归因，在 60 分钟与 A 榜 3.0 元 / B 榜 20.0 元预算封顶约束内完成高精度归因与合规交付。
 
 ## 目录结构
 
@@ -66,11 +66,10 @@ uv run python scripts/oracle_ablation.py \
   --data-dir data/bench_blind --pred-dir .local-output/bench_blind_rule_only
 
 # 构建并导出线上提交镜像（{IMAGE_NAME}_{TAG}.tar）
-make package IMAGE_NAME=apt-agent TAG=v19 TARGET_PLATFORM=linux/amd64
+make package IMAGE_NAME=apt-agent TAG=v20 TARGET_PLATFORM=linux/amd64
 ```
 
 详细文档：
-- [v19 架构演进与实施方案](v19.md)
 - [赛题规则与计分说明](docs/RULES_SUMMARY.md)
 - [系统架构说明](docs/ARCHITECTURE.md)
 - [实验与分数记录](docs/EXPERIMENT_LOG.md)

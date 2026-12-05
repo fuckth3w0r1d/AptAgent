@@ -32,21 +32,21 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> str:
     r = _strip_repair_suffix(role)
     low_m = local_model.strip().lower()
     if r == "triage":
-        return ("deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash")[slot_idx % 3]
+        return ("deepseek-v4.1-flash", "deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash")[slot_idx % 4]
     if r in {"blindspot_audit", "investigator"}:
         return "deepseek-v4.1-flash"
-    if r in {"adjudicator_tiebreak", "ta_tiebreak"}:
+    if r in {"adjudicator_tiebreak", "ta_tiebreak", "adjudicator_rescue", "ta_rescue"}:
+        if "hy4-flash" in low_m:
+            return "hy4-flash"
+        if "glm-5.3-flash" in low_m:
+            return "glm-5.3-flash"
         return "hy4"
     if r in {"adjudicator", "ta_specialist"}:
         if "glm-5.3-flash" in low_m:
             return "glm-5.3-flash"
-        if "glm-5.3" in low_m:
-            return "glm-5.3"
         if "hy4-flash" in low_m:
             return "hy4-flash"
-        if "hy4" in low_m:
-            return "hy4"
-        return "deepseek-v4.1-flash"
+        return ("deepseek-v4.1-flash", "glm-5.3", "hy4")[slot_idx % 3]
     if "glm-5.3-flash" in low_m:
         return "glm-5.3-flash"
     if "glm-5.3" in low_m:
@@ -72,6 +72,7 @@ def simulate_log_to_five_model_platform(log_paths: list[Path], *, num_scenarios:
     raw_calls = 0
     raw_in = 0
     raw_out = 0
+    sim_out = 0
     raw_cost = 0.0
     sim_cost = 0.0
     timeout_calls = 0
@@ -103,9 +104,14 @@ def simulate_log_to_five_model_platform(log_paths: list[Path], *, num_scenarios:
                 base_role = _strip_repair_suffix(role)
                 sim_ct = (
                     max(ct, 1200)
-                    if (base_role == "triage" and target_model == "hy4-flash" and effort == "none")
+                    if (
+                        base_role == "triage"
+                        and target_model in {"hy4-flash", "glm-5.3-flash"}
+                        and effort == "none"
+                    )
                     else ct
                 )
+                sim_out += sim_ct
                 mapped_cost = estimate_cost_cny(target_model, pt, sim_ct)
                 sim_cost += mapped_cost
                 role_sim_cost[role] += mapped_cost
@@ -138,7 +144,7 @@ def simulate_log_to_five_model_platform(log_paths: list[Path], *, num_scenarios:
         "prompt_tokens": raw_in,
         "completion_tokens": raw_out,
         "projected_21_prompt_tokens": int(round(raw_in * scale_21)),
-        "projected_21_completion_tokens": int(round(raw_out * scale_21)),
+        "projected_21_completion_tokens": int(round(sim_out * scale_21)),
         "local_cost_cny": round(raw_cost, 4),
         "simulated_5model_cost_cny": round(sim_cost, 4),
         "timeout_cost_cny": round(timeout_cost, 4),

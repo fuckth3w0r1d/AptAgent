@@ -19,6 +19,8 @@ _AUDIT_ALLOWED_TOOLS = frozenset(
         "read_event_detail",
         "list_clusters",
         "inspect_cluster",
+        "expand_event_context",
+        "trace_lateral_links",
     }
 )
 
@@ -95,7 +97,7 @@ def blindspot_audit_node(state: InvestigationState) -> InvestigationState:
                     calls,
                     allowed_tools=_AUDIT_ALLOWED_TOOLS,
                     max_calls=4,
-                    max_total_chars=10000,
+                    max_total_chars=12000,
                 )
                 tool_turns += 1
                 messages.append({"role": "assistant", "content": json.dumps(data, ensure_ascii=False)[:2400]})

@@ -92,7 +92,7 @@ def _make_state(
 
 class TestV16Features(unittest.TestCase):
     def test_disputed_benign_context_passthrough(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v19")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v20")
         graph = ScenarioEntityGraph("v16-dispute-pass")
         ev = NormalizedEvent(
             physical_id="p1",
@@ -213,6 +213,8 @@ class TestV16Features(unittest.TestCase):
                 clusters=[c1],
                 models=["deepseek-v4.1-flash", "glm-5.3", "hy4"],
             )
+            if max_rule >= 0.90:
+                st.strong_signal_clusters = [c1]
             st.triage = TriageOutcome(
                 status="attack",
                 attack_votes=2,
@@ -250,10 +252,14 @@ class TestV16Features(unittest.TestCase):
         self.assertEqual(st_1of3.final_confirmed_ids, [])
 
         st_2of3 = _run_case(0.80, ["attack", "benign", "attack"], tool_turns=1)
-        self.assertEqual(st_2of3.final_confirmed_ids, ["p1"])
+        self.assertEqual(st_2of3.mode, "adjudicator_benign")
+        self.assertEqual(st_2of3.final_confirmed_ids, [])
 
-        st_2of2 = _run_case(0.92, ["attack", "attack"], tool_turns=1)
-        self.assertEqual(st_2of2.final_confirmed_ids, ["p1"])
+        st_3of3 = _run_case(0.80, ["attack", "attack", "attack"], tool_turns=1)
+        self.assertEqual(st_3of3.final_confirmed_ids, ["p1"])
+
+        st_2of3_strong = _run_case(0.92, ["attack", "benign", "attack"], tool_turns=1)
+        self.assertEqual(st_2of3_strong.final_confirmed_ids, ["p1"])
 
     def test_is_novel_image_soft_prior_consistency(self) -> None:
         img_h = "rare_tool_hash"
@@ -346,16 +352,16 @@ class TestV16Features(unittest.TestCase):
 
         five_models = ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "hy4", "hy4-flash"]
         m_full = _capture_ta_models(five_models, rem_budget=0.50)
-        self.assertEqual(len(m_full), 2)
-        self.assertEqual(set(m_full), {"deepseek-v4.1-flash", "glm-5.3"})
+        self.assertEqual(len(m_full), 3)
+        self.assertEqual(set(m_full), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
 
         local_models = ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash"]
         m_local = _capture_ta_models(local_models, rem_budget=0.50)
-        self.assertEqual(len(m_local), 2)
+        self.assertEqual(len(m_local), 3)
         self.assertEqual(set(m_local), {"deepseek-v4.1-flash", "glm-5.3"})
 
         m_tight = _capture_ta_models(five_models, rem_budget=0.10)
-        self.assertEqual(len(m_tight), 2)
+        self.assertEqual(len(m_tight), 3)
         self.assertNotIn("glm-5.3", m_tight)
         self.assertNotIn("hy4", m_tight)
 
@@ -653,14 +659,14 @@ class TestV16Features(unittest.TestCase):
             preexpand_clusters=[c1, c2],
             max_preexpand_events=14,
         )
-        self.assertEqual(len(init_msgs), 4)
-        lead_body = init_msgs[3]["content"]
+        self.assertEqual(len(init_msgs), 2)
+        lead_body = init_msgs[1]["content"]
         self.assertIn("<INITIAL_LEAD_EVIDENCE>", lead_body)
         self.assertIn("[GRAPH_LINK] C001<->C002", lead_body)
         self.assertIn("C001", basket.inspected_cluster_ids)
         self.assertNotIn("C002", basket.inspected_cluster_ids)
-        self.assertIn("shown 10/25 core events", lead_body)
-        self.assertIn("offset=10", lead_body)
+        self.assertIn("priority sample 10/25 core events", lead_body)
+        self.assertIn("offset=0", lead_body)
 
         local_models = ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash"]
         st_complex = _make_state(graph=graph, clusters=[c1, c2], models=local_models, rem_budget=1.5, rem_seconds=250.0)

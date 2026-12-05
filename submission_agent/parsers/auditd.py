@@ -11,7 +11,7 @@ from submission_agent.schema import IndexedRef, NormalizedEvent
 _AUDIT_HEADER_RE = re.compile(
     r"^type=([A-Z0-9_]+)\s+msg=audit\((\d+(?:\.\d+)?):(\d+)\):\s*(.*)$"
 )
-_AUDIT_KV_RE = re.compile(r'([A-Za-z0-9_]+)=("([^"]*)"|([^\s\x1d]+))')
+_AUDIT_KV_RE = re.compile(r"""([A-Za-z0-9_]+)=(?:"([^"]*)"|'([^']*)'|([^\s\x1d]+))""")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{4,}$")
 _AUDIT_EXEC_TYPES = frozenset({"SYSCALL", "EXECVE", "PROCTITLE", "PATH", "CWD", "SOCKADDR", "USER_CMD"})
 
@@ -48,14 +48,28 @@ def decode_audit_hex(raw: str) -> str:
 def _extract_audit_kv(body: str) -> tuple[dict[str, str], set[str]]:
     kv: dict[str, str] = {}
     quoted_keys: set[str] = set()
-    for match in _AUDIT_KV_RE.finditer(body):
-        key = match.group(1)
-        if match.group(3) is not None:
-            kv[key] = match.group(3)
-            quoted_keys.add(key)
-        else:
-            kv[key] = match.group(4) or ""
-            quoted_keys.discard(key)
+
+    def _scan(text: str, *, allow_nested_msg: bool, preserve_existing: bool) -> None:
+        for match in _AUDIT_KV_RE.finditer(text):
+            key = match.group(1)
+            if match.group(2) is not None:
+                if not (preserve_existing and kv.get(key)):
+                    kv[key] = match.group(2)
+                    quoted_keys.add(key)
+            elif match.group(3) is not None:
+                inner = match.group(3)
+                if not (preserve_existing and kv.get(key)):
+                    kv[key] = inner
+                    quoted_keys.add(key)
+                if allow_nested_msg and key == "msg" and "=" in inner:
+                    _scan(inner, allow_nested_msg=False, preserve_existing=True)
+            else:
+                val = (match.group(4) or "").strip("'")
+                if not (preserve_existing and kv.get(key)):
+                    kv[key] = val
+                    quoted_keys.discard(key)
+
+    _scan(body, allow_nested_msg=True, preserve_existing=False)
     return kv, quoted_keys
 
 

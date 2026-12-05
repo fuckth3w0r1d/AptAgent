@@ -356,7 +356,7 @@ def classify_process_events(
     anchor_timestamps = [
         graph.events[sid].timestamp
         for sid in node.seed_ids
-        if sid in graph.rule_hits_by_id
+        if (sid in graph.rule_hits_by_id or graph.novelty_scores.get(sid, 0.0) >= 0.75)
         and sid in graph.events
         and graph.events[sid].timestamp is not None
     ]
@@ -366,6 +366,17 @@ def classify_process_events(
     is_strong_non_container = not is_container and (
         node.has_novel_image or any(h.score >= 0.80 for h in node.rule_hits)
     )
+
+    def _is_high_signal_pipe(ev: object, pid: str) -> bool:
+        extra = getattr(ev, "extra", None) or {}
+        pipe_low = str(extra.get("PipeName") or getattr(ev, "target_path", "") or "").strip().lower().replace("/", "\\")
+        return (
+            is_strong_non_container
+            and bool(pipe_low)
+            and not any(pipe_low.startswith(pfx) for pfx in _ROUTINE_PIPE_PREFIXES)
+            and pid in graph.novelty_scores
+        )
+
     container_drops: list[tuple[float, float, str]] = []
     novel_ordinary_drops: list[tuple[float, float, str]] = []
     ordinary_actions: list[tuple[float, str]] = []
@@ -380,13 +391,7 @@ def classify_process_events(
             _add_ambient(aid)
             continue
         if aev.event_type in {"Sysmon:17", "Sysmon:18"}:
-            pipe_low = str(aev.extra.get("PipeName") or aev.target_path or "").strip().lower().replace("/", "\\")
-            if (
-                is_strong_non_container
-                and pipe_low
-                and not any(pipe_low.startswith(pfx) for pfx in _ROUTINE_PIPE_PREFIXES)
-                and aid in graph.novelty_scores
-            ):
+            if _is_high_signal_pipe(aev, aid):
                 _add_core(aid)
             else:
                 _add_ambient(aid)
@@ -504,10 +509,11 @@ def classify_process_events(
             else:
                 _add_ambient(aid)
 
-    if len(novel_ordinary_drops) > 25:
+    is_attack_proc = node.has_novel_image or bool(node.rule_hits)
+    if not is_attack_proc and len(novel_ordinary_drops) > 40:
         novel_ordinary_drops.sort(key=lambda item: (item[0], item[1], item[2]))
         for idx, (_, _, aid) in enumerate(novel_ordinary_drops):
-            if idx < 25:
+            if idx < 40:
                 _add_core(aid)
             else:
                 _add_ambient(aid)
@@ -516,7 +522,7 @@ def classify_process_events(
             _add_core(aid)
 
     ordinary_actions.sort(key=lambda item: (item[0], item[1]))
-    max_ord = 6 if len(node.action_ids) > 12 else 10
+    max_ord = 8 if len(node.action_ids) > 16 else 12
     for idx, (_, aid) in enumerate(ordinary_actions):
         if idx < max_ord:
             _add_core(aid)
@@ -528,7 +534,13 @@ def classify_process_events(
         if xev is None:
             continue
         if xid not in graph.rule_hits_by_id:
-            if xev.event_type in {"Sysmon:9", "Sysmon:10", "Sysmon:17", "Sysmon:18", "Sysmon:23", "eCAR:PROCESS:OPEN"}:
+            if xev.event_type in {"Sysmon:17", "Sysmon:18"}:
+                if _is_high_signal_pipe(xev, xid):
+                    _add_core(xid)
+                else:
+                    _add_ambient(xid)
+                continue
+            if xev.event_type in {"Sysmon:9", "Sysmon:10", "Sysmon:23", "eCAR:PROCESS:OPEN"}:
                 _add_ambient(xid)
                 continue
             if (
@@ -540,13 +552,6 @@ def classify_process_events(
         _add_core(xid)
 
     folded_sysmon7_targets = {_fold_path(t) for t in node.sysmon7_targets}
-    has_non_sys_mod = any(
-        (mtgt := _fold_path(mev.target_path))
-        and mtgt != img_norm
-        and not mtgt.startswith(_SYS_LIB_PREFIXES)
-        and not _is_same_vendor_bundle_path(node.image, mtgt)
-        for mev in node.module_events
-    )
     sysmon7_sys_count = sum(
         1
         for mev in node.module_events
@@ -571,11 +576,7 @@ def classify_process_events(
         h.rule_id.startswith(("CRED_", "EVASION_REMOTE_THREAD", "EVASION_PROCESS_"))
         for h in node.rule_hits
     )
-    selective_sysmon7 = (
-        has_non_sys_mod
-        and 0 < sysmon7_sys_count <= 8
-        and total_sys_mods <= 12
-    )
+    selective_sysmon7 = 0 < sysmon7_sys_count <= 8 and total_sys_mods <= 12
     startup_sys_mods: list[tuple[int, float, str]] = []
     for mev in node.module_events:
         if mev.physical_id in graph.rule_hits_by_id:
@@ -583,7 +584,10 @@ def classify_process_events(
             continue
         tgt_norm = _fold_path(mev.target_path)
         if tgt_norm and tgt_norm == img_norm:
-            _add_ambient(mev.physical_id)
+            if node.has_novel_image:
+                _add_core(mev.physical_id)
+            else:
+                _add_ambient(mev.physical_id)
             continue
         is_sys_lib = bool(
             tgt_norm
@@ -609,9 +613,6 @@ def classify_process_events(
             continue
         if selective_sysmon7 and (mev.source_type == "sysmon" or tgt_norm in folded_sysmon7_targets):
             _add_core(mev.physical_id)
-            continue
-        if not has_non_sys_mod:
-            _add_ambient(mev.physical_id)
             continue
         if total_sys_mods >= 10:
             _add_ambient(mev.physical_id)
@@ -798,37 +799,14 @@ def cap_physical_ids(
                 if any(tok in text_low for tok in _SENSITIVE_5145_MARKERS) and not _take(pid):
                     break
 
-    if len(selected) < max_physical_ids:
-        for c, c_ids in zip(clusters, per_cluster_ids, strict=False):
-            core_set = set(c.login_ids) | set(c.ancestor_ids)
-            for pid in c_ids:
-                ev = graph.events.get(pid)
-                if (
-                    pid in core_set
-                    or pid in graph.novel_image_ids
-                    or (ev is not None and (ev.event_type in _NON_TERM_SKELETON_TYPES or ev.event_type in _CORE_DIRECT_TYPES))
-                ) and not _take(pid):
-                    break
-            if len(selected) >= max_physical_ids:
-                break
-
-    if len(selected) < max_physical_ids:
-        for c_ids in per_cluster_ids:
-            for pid in c_ids:
-                ev = graph.events.get(pid)
-                if ev is not None and ev.event_type in TERM_EVENT_TYPES and not _take(pid):
-                    break
-            if len(selected) >= max_physical_ids:
-                break
-
-    if len(selected) < max_physical_ids:
-        cursors = [0] * len(per_cluster_ids)
+    def _take_round_robin(buckets: list[list[str]]) -> None:
+        cursors = [0] * len(buckets)
         progressed = True
         while len(selected) < max_physical_ids and progressed:
             progressed = False
-            for idx, c_ids in enumerate(per_cluster_ids):
-                while cursors[idx] < len(c_ids):
-                    pid = c_ids[cursors[idx]]
+            for idx, b_ids in enumerate(buckets):
+                while cursors[idx] < len(b_ids):
+                    pid = b_ids[cursors[idx]]
                     cursors[idx] += 1
                     if pid not in chosen_set:
                         _take(pid)
@@ -836,5 +814,42 @@ def cap_physical_ids(
                         break
                 if len(selected) >= max_physical_ids:
                     break
+
+    if len(selected) < max_physical_ids:
+        skel_per_cluster: list[list[str]] = []
+        for c, c_ids in zip(clusters, per_cluster_ids, strict=False):
+            core_set = set(c.login_ids) | set(c.ancestor_ids)
+            skel_per_cluster.append(
+                [
+                    pid
+                    for pid in c_ids
+                    if pid not in chosen_set
+                    and (
+                        pid in core_set
+                        or pid in graph.novel_image_ids
+                        or (
+                            (ev := graph.events.get(pid)) is not None
+                            and (ev.event_type in _NON_TERM_SKELETON_TYPES or ev.event_type in _CORE_DIRECT_TYPES)
+                        )
+                    )
+                ]
+            )
+        _take_round_robin(skel_per_cluster)
+
+    if len(selected) < max_physical_ids:
+        term_per_cluster = [
+            [
+                pid
+                for pid in c_ids
+                if pid not in chosen_set
+                and (ev := graph.events.get(pid)) is not None
+                and ev.event_type in TERM_EVENT_TYPES
+            ]
+            for c_ids in per_cluster_ids
+        ]
+        _take_round_robin(term_per_cluster)
+
+    if len(selected) < max_physical_ids:
+        _take_round_robin(per_cluster_ids)
 
     return [pid for pid in ordered_all if pid in chosen_set]

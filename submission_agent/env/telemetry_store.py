@@ -21,6 +21,8 @@ from submission_agent.schema import NormalizedEvent, decode_ps_encoded_command, 
 
 _TOKEN_RE = re.compile(r"[a-z0-9_.:/@-]{3,}")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_TASK_EXEC_RE = re.compile(r"<(?:Command|Arguments)>([^<]+)</(?:Command|Arguments)>", re.IGNORECASE)
+_XML_TAG_RE = re.compile(r"<[^>]+>")
 _STOP_TOKENS = frozenset(
     {
         "the",
@@ -152,6 +154,7 @@ def _extract_index_tokens(ev: NormalizedEvent) -> set[str]:
             str(ev.extra.get("ServiceName") or ""),
             str(ev.extra.get("mailfrom") or ""),
             str(ev.extra.get("OriginalFileName") or ev.extra.get("original_file_name") or ""),
+            str(ev.extra.get("Details") or ev.extra.get("registry_value") or "")[:160],
         )
         if p
     ).lower()
@@ -213,8 +216,35 @@ def _compact_search_text(ev: NormalizedEvent) -> str:
     task_name = str(ev.extra.get("TaskName") or "").strip()
     if task_name and task_name.lower() not in (ev.target_path or "").lower():
         parts.append(f"task={task_name[:80]}")
-    if not parts and ev.summary:
-        parts.append(ev.summary[:180])
+    reg_val = str(ev.extra.get("Details") or ev.extra.get("registry_value") or "").strip()
+    if reg_val:
+        parts.append(f"val={reg_val[:120]}")
+    task_content = str(ev.extra.get("TaskContent") or "").strip()
+    if task_content:
+        tc_cmds = _TASK_EXEC_RE.findall(task_content)
+        tc_brief = (
+            " ".join(" ".join(c.split()) for c in tc_cmds if c.strip())
+            if tc_cmds
+            else " ".join(_XML_TAG_RE.sub(" ", task_content).split())
+        )
+        if tc_brief:
+            parts.append(f"tcmd={tc_brief[:120]}")
+    if ev.summary:
+        if not parts:
+            parts.append(ev.summary[:360])
+        else:
+            cur_text = " | ".join(parts)
+            rem = 360 - len(cur_text) - 7
+            if rem >= 24:
+                sum_clean = " ".join(ev.summary.split())
+                if sum_clean:
+                    cur_low = cur_text.lower()
+                    if sum_clean[:40].lower() not in cur_low:
+                        parts.append(f"msg={sum_clean[:rem]}")
+                    elif len(sum_clean) > 40:
+                        tail_part = sum_clean[-rem:].strip()
+                        if tail_part and tail_part.lower() not in cur_low:
+                            parts.append(f"msg={tail_part}")
     return " | ".join(parts)[:360]
 
 
@@ -413,23 +443,35 @@ class ScenarioTelemetryStore:
         if host and not allowed_hids:
             return [], 0
 
-        cand_slots: Iterable[int] | None = None
-        if q in self.inverted:
-            cand_slots = self.inverted[q]
+        cand_cap = max(limit * 10, 500)
+        matched: list[int] = []
+        seen_slots: set[int] = set()
+
+        inv_toks = [tok for tok in self.inverted if q in tok]
+        if inv_toks:
+            inv_toks.sort(key=lambda t: len(self.inverted[t]))
         else:
             sub_toks = [t for t in _TOKEN_RE.findall(q) if t in self.inverted]
             if sub_toks:
                 sub_toks.sort(key=lambda t: len(self.inverted[t]))
-                cand_slots = self.inverted[sub_toks[0]]
+                inv_toks = [sub_toks[0]]
 
-        matched: list[int] = []
-        if cand_slots is not None:
-            for slot in cand_slots:
+        for tok in inv_toks:
+            for slot in self.inverted[tok]:
+                if slot in seen_slots:
+                    continue
                 if allowed_hids is not None and self.host_ids[slot] not in allowed_hids:
                     continue
                 if q in self.compact_lines[slot].lower() or q in self.etypes[self.etype_ids[slot]].lower():
+                    seen_slots.add(slot)
                     matched.append(slot)
-        if not matched:
+                    if len(matched) >= cand_cap:
+                        break
+            if len(matched) >= cand_cap:
+                break
+
+        need_supplement = (not matched) or (len(matched) < max(limit * 3, 105)) or (len(q) >= 3 and len(matched) < cand_cap)
+        if need_supplement:
             scan_iter: Iterable[int]
             if allowed_hids is not None:
                 scan_iter = (
@@ -440,8 +482,13 @@ class ScenarioTelemetryStore:
             else:
                 scan_iter = range(len(self.pids))
             for slot in scan_iter:
+                if slot in seen_slots:
+                    continue
                 if q in self.compact_lines[slot].lower() or q in self.etypes[self.etype_ids[slot]].lower():
+                    seen_slots.add(slot)
                     matched.append(slot)
+                    if len(matched) >= cand_cap:
+                        break
 
         total = len(matched)
         matched.sort(key=lambda s: (self.timestamps[s] <= 0.0, self.timestamps[s], s))

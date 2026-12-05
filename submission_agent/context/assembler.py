@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import random
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -16,7 +15,7 @@ from submission_agent.context.prompts import (
 from submission_agent.context.skills import render_skills_block, select_skills_for_scenario
 from submission_agent.detectors.ta_semantics import build_semantic_ta_pool
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
-from submission_agent.env.models import CONTAINER_BASENAMES, cluster_core_ids
+from submission_agent.env.models import CONTAINER_BASENAMES, REMOTE_EXEC_PARENTS, cluster_core_ids
 from submission_agent.env.templates import ip_class, normalize_text
 
 if TYPE_CHECKING:
@@ -173,7 +172,7 @@ def build_investigator_initial_messages(
     vote_guidance: str = "",
     ledger: InvestigationLedger | None = None,
     preexpand_clusters: list[EntityCluster] | None = None,
-    max_preexpand_events: int = 36,
+    max_preexpand_events: int = 56,
     preexpand_pids: list[str] | None = None,
 ) -> list[dict[str, str]]:
     overview = graph.render_scenario_overview()
@@ -188,7 +187,6 @@ def build_investigator_initial_messages(
 
     lead_evidence_block = ""
     lead_clusters: list[EntityCluster] = []
-    lead_quotas: list[int] = []
     shown_lead_pids: set[str] = set()
     if is_compact:
         sections.append(
@@ -198,7 +196,6 @@ def build_investigator_initial_messages(
         lines: list[str] = []
         emitted = 0
         for c in initial_clusters:
-            basket.mark_inspected(c.cluster_id)
             rule_tags = sorted({h.rule_id for h in c.rule_hits})
             bin_flag = ", NEW_BIN" if c.has_novel_image else ""
             cad_flag = f", {c.cadence_tag}" if c.cadence_tag else ""
@@ -208,6 +205,7 @@ def build_investigator_initial_messages(
             )
             if rule_tags:
                 lines.append(f"  Triggered rules: {', '.join(rule_tags)}")
+            shown_in_c = 0
             for pid in src_ids:
                 if emitted >= max_compact_events:
                     break
@@ -216,6 +214,9 @@ def build_investigator_initial_messages(
                     lines.append("  " + line)
                     shown_lead_pids.add(pid)
                     emitted += 1
+                    shown_in_c += 1
+            if shown_in_c >= len(src_ids):
+                basket.mark_inspected(c.cluster_id)
         sections.append("<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>")
     else:
         cards = graph.render_cluster_cards(clusters=initial_clusters)
@@ -226,7 +227,7 @@ def build_investigator_initial_messages(
         sections.append("<TELEMETRY_DATA>\n" + cards + "\n</TELEMETRY_DATA>")
         if preexpand_clusters and max_preexpand_events > 0:
             seen_lead: set[str] = set()
-            for c in preexpand_clusters:
+            for c in preexpand_clusters[:4]:
                 if c.cluster_id not in seen_lead and cluster_core_ids(c):
                     seen_lead.add(c.cluster_id)
                     lead_clusters.append(c)
@@ -253,7 +254,6 @@ def build_investigator_initial_messages(
                         if rem <= 0:
                             break
                     active_idx = next_active
-                lead_quotas = quotas
                 lead_lines: list[str] = []
                 for idx, c in enumerate(lead_clusters):
                     core_ids = lead_cores[idx]
@@ -277,8 +277,8 @@ def build_investigator_initial_messages(
                         hdr_tail = f"shown {shown}/{len(core_ids)} core events, complete"
                     else:
                         hdr_tail = (
-                            f"shown {shown}/{len(core_ids)} core events; "
-                            f'use inspect_cluster(cluster_id="{c.cluster_id}", offset={shown}) for remaining'
+                            f"priority sample {shown}/{len(core_ids)} core events; "
+                            f'use inspect_cluster(cluster_id="{c.cluster_id}", offset=0) or expand_event_context for full sequence'
                         )
                     rule_tags = sorted({h.rule_id for h in c.rule_hits})
                     bin_flag = ", NEW_BIN" if c.has_novel_image else ""
@@ -327,7 +327,7 @@ def build_investigator_initial_messages(
                 f"{lead_evidence_block}\n=== BLINDSPOT LEAD RAW EVENTS ({len(raw_lead_lines)}) ===\n"
                 + "\n".join(raw_lead_lines)
             )
-        lead_evidence_block = f"<INITIAL_LEAD_EVIDENCE>\n{lead_evidence_block}\n</INITIAL_LEAD_EVIDENCE>"
+        sections.extend(["", f"<INITIAL_LEAD_EVIDENCE>\n{lead_evidence_block}\n</INITIAL_LEAD_EVIDENCE>"])
     elif raw_lead_lines:
         sections.extend(
             [
@@ -345,40 +345,6 @@ def build_investigator_initial_messages(
             sections.extend(["", "<PRIOR_FINDINGS>\n" + lsum + "\n</PRIOR_FINDINGS>"])
     if vote_guidance:
         sections.extend(["", vote_guidance])
-
-    if lead_evidence_block:
-        preexpand_calls = [
-            {
-                "tool": "inspect_cluster",
-                "args": {"cluster_id": c.cluster_id, "offset": 0, "limit": max(1, lead_quotas[idx])},
-            }
-            for idx, c in enumerate(lead_clusters)
-            if idx < len(lead_quotas) and lead_quotas[idx] > 0
-        ]
-        lead_cids_str = ", ".join(c.cluster_id for c in lead_clusters)
-        preexpand_asst = json.dumps(
-            {
-                "action": "query",
-                "thought_summary": f"Pre-expanding initial lead clusters {lead_cids_str} to inspect core witness telemetry.",
-                "calls": preexpand_calls,
-            },
-            ensure_ascii=False,
-        )
-        return [
-            {"role": "system", "content": SYSTEM_INVESTIGATOR_PROMPT},
-            {"role": "user", "content": "\n".join(sections)},
-            {
-                "role": "assistant",
-                "content": preexpand_asst,
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"{lead_evidence_block}\n"
-                    'Decide whether to issue parallel forensic tool queries (action="query") or submit your final verdict (action="finalize").'
-                ),
-            },
-        ]
 
     sections.append(
         'Decide whether to issue parallel forensic tool queries (action="query") or submit your final verdict (action="finalize").'
@@ -522,7 +488,7 @@ def build_adjudicator_process_tree_bundle(
     proposal_cids: set[str] | None = None,
     ledger_summary: str = "",
     baseline_stats: str = "",
-    max_events: int = 120,
+    max_events: int = 180,
 ) -> tuple[list[dict[str, str]], dict[str, list[str]], set[str], bool]:
     for pid in extra_pids:
         if pid not in excluded_pids and pid not in graph.events and graph.store.has_pid(pid):
@@ -543,7 +509,7 @@ def build_adjudicator_process_tree_bundle(
         for pid in extra_pids
         if pid not in excluded_pids
     )
-    zero_anchor_blind = not has_strong_rule
+    has_weak_anchor_only = not has_strong_rule
 
     active_clusters: list[tuple[EntityCluster, list[str]]] = []
     for c in confirmed_clusters:
@@ -638,24 +604,70 @@ def build_adjudicator_process_tree_bundle(
             cluster_proc_entries.append((pk, p_tag, proc_all))
 
         anchor_pkeys: set[str] = set()
-        for pk, _, _ in cluster_proc_entries:
+        rare_ext_pkeys: set[str] = set()
+        proc_risk_keys: dict[str, tuple[float, int, int, int, float]] = {}
+        for pk, _, proc_all in cluster_proc_entries:
             node = graph.procs[pk]
             proc_max_rule = max((h.score for h in node.rule_hits), default=0.0)
             if node.has_novel_image or proc_max_rule >= 0.85:
                 anchor_pkeys.add(pk)
+            has_rare_ext = any(
+                (fev.dst_ip and graph.is_rare_ext_ip(fev.dst_ip))
+                or (fev.src_ip and graph.is_rare_ext_ip(fev.src_ip))
+                or (fev.domain and bool(graph.is_rare_ext_domain(fev.domain)))
+                for fev in node.flow_events
+            ) or any(
+                (xev := graph.events.get(xpid)) is not None
+                and (
+                    (xev.dst_ip and graph.is_rare_ext_ip(xev.dst_ip))
+                    or (xev.src_ip and graph.is_rare_ext_ip(xev.src_ip))
+                    or (xev.domain and bool(graph.is_rare_ext_domain(xev.domain)))
+                )
+                for xpid in proc_all
+            )
+            if has_rare_ext:
+                rare_ext_pkeys.add(pk)
+            max_nov = max((graph.novelty_scores.get(xpid, 0.0) for xpid in proc_all), default=0.0)
+            proc_risk_keys[pk] = (
+                proc_max_rule,
+                1 if node.has_novel_image else 0,
+                1 if has_rare_ext else 0,
+                1 if node.aux_ids else 0,
+                max_nov,
+            )
 
         context_locked_pkeys: set[str] = set()
         for pk, _, _ in cluster_proc_entries:
             if pk in anchor_pkeys:
                 continue
             node = graph.procs[pk]
-            proc_max_rule = max((h.score for h in node.rule_hits), default=0.0)
-            if proc_max_rule >= 0.72 or bool(node.aux_ids):
+            proc_max_rule = proc_risk_keys[pk][0]
+            has_remote_exec_anc = False
+            if not _is_container_pk(pk):
+                if path_basename(node.parent_image) in REMOTE_EXEC_PARENTS:
+                    has_remote_exec_anc = True
+                else:
+                    cur_anc = node.parent_key
+                    seen_anc: set[str] = {pk}
+                    hops = 0
+                    while cur_anc and cur_anc not in seen_anc and cur_anc in graph.procs and hops < 3:
+                        seen_anc.add(cur_anc)
+                        anc_node = graph.procs[cur_anc]
+                        anc_base = path_basename(anc_node.image)
+                        if anc_base in REMOTE_EXEC_PARENTS:
+                            has_remote_exec_anc = True
+                            break
+                        if anc_base in CONTAINER_BASENAMES:
+                            break
+                        cur_anc = anc_node.parent_key
+                        hops += 1
+            if proc_max_rule >= 0.72 or bool(node.aux_ids) or pk in rare_ext_pkeys or has_remote_exec_anc:
                 context_locked_pkeys.add(pk)
 
-        for apk in anchor_pkeys:
-            stack = list(graph.procs[apk].child_keys)
-            visited_down: set[str] = {apk}
+        lineage_roots = anchor_pkeys | {pk for pk in context_locked_pkeys if not _is_container_pk(pk)}
+        for rpk in lineage_roots:
+            stack = list(graph.procs[rpk].child_keys)
+            visited_down: set[str] = {rpk}
             while stack:
                 ck = stack.pop()
                 if not ck or ck in visited_down or ck not in graph.procs:
@@ -667,8 +679,8 @@ def build_adjudicator_process_tree_bundle(
                     context_locked_pkeys.add(ck)
                 stack.extend(graph.procs[ck].child_keys)
 
-            cur_parent = graph.procs[apk].parent_key
-            visited_up: set[str] = {apk}
+            cur_parent = graph.procs[rpk].parent_key
+            visited_up: set[str] = {rpk}
             while cur_parent and cur_parent not in visited_up and cur_parent in graph.procs:
                 visited_up.add(cur_parent)
                 if _is_container_pk(cur_parent):
@@ -752,28 +764,140 @@ def build_adjudicator_process_tree_bundle(
                 causal_tags[pk] = matched_tag
 
         standalone_pids = [pid for pid in core_pids if pid not in claimed_by_proc]
-        standalone_reserve = (
-            min(len(standalone_pids), max(4, min(14, cluster_budget // 3)))
-            if standalone_pids
-            else 0
-        )
+        if not standalone_pids:
+            standalone_reserve = 0
+        elif not cluster_proc_entries:
+            standalone_reserve = min(len(standalone_pids), cluster_budget)
+        else:
+            standalone_reserve = min(len(standalone_pids), max(4, cluster_budget // 3))
         proc_budget_left = max(0, cluster_budget - standalone_reserve)
         n_procs = len(cluster_proc_entries)
 
-        for p_idx, (pk, p_tag, proc_all) in enumerate(cluster_proc_entries):
+        proc_quotas: dict[str, int] = {pk: 0 for pk, _, _ in cluster_proc_entries}
+        if cluster_proc_entries and proc_budget_left > 0:
+            risk_order = sorted(
+                range(n_procs),
+                key=lambda i: (
+                    -proc_risk_keys[cluster_proc_entries[i][0]][0],
+                    -proc_risk_keys[cluster_proc_entries[i][0]][1],
+                    -proc_risk_keys[cluster_proc_entries[i][0]][2],
+                    -proc_risk_keys[cluster_proc_entries[i][0]][3],
+                    -proc_risk_keys[cluster_proc_entries[i][0]][4],
+                    i,
+                ),
+            )
+            rem_pb = proc_budget_left
+            for rank_pos, idx_p in enumerate(risk_order):
+                if rem_pb <= 0:
+                    break
+                pk_i, _, proc_all_i = cluster_proc_entries[idx_p]
+                rem_procs_i = max(1, n_procs - rank_pos)
+                per_share = rem_pb // rem_procs_i
+                is_prot_i = pk_i in anchor_pkeys or pk_i in context_locked_pkeys or not anchor_pkeys
+                if rem_pb >= rem_procs_i * 2:
+                    cap_i = (
+                        max(4, min(12, per_share))
+                        if (is_prot_i or n_procs <= 6)
+                        else max(2, min(8, per_share))
+                    )
+                else:
+                    cap_i = max(2, min(4, rem_pb)) if is_prot_i else 1
+                alloc_i = min(len(proc_all_i), cap_i, rem_pb)
+                proc_quotas[pk_i] = alloc_i
+                rem_pb -= alloc_i
+            if rem_pb > 0:
+                for idx_p in risk_order:
+                    if rem_pb <= 0:
+                        break
+                    pk_i, _, proc_all_i = cluster_proc_entries[idx_p]
+                    room = len(proc_all_i) - proc_quotas[pk_i]
+                    if room > 0:
+                        add_i = min(room, rem_pb)
+                        proc_quotas[pk_i] += add_i
+                        rem_pb -= add_i
+
+        _net_file_signal_types = frozenset(
+            {
+                "Sysmon:3",
+                "Sysmon:11",
+                "Sysmon:15",
+                "Sysmon:23",
+                "Sysmon:26",
+                "eCAR:FLOW:CONNECT",
+                "eCAR:FLOW:MESSAGE",
+                "eCAR:FLOW:START",
+                "eCAR:FILE:CREATE",
+                "eCAR:FILE:WRITE",
+                "eCAR:FILE:MODIFY",
+                "eCAR:FILE:DELETE",
+                "eCAR:FILE:RENAME",
+            }
+        )
+
+        for pk, p_tag, proc_all in cluster_proc_entries:
             node = graph.procs[pk]
             seen_p = set(proc_all)
+            max_samples = min(proc_quotas.get(pk, 0), proc_budget_left)
+
+            sample_pids: list[str] = []
+            if max_samples > 0:
+                for cid_ev in node.create_ids:
+                    if cid_ev in seen_p:
+                        sample_pids.append(cid_ev)
+                        break
+                non_lifecycle = [
+                    xpid
+                    for xpid in proc_all
+                    if xpid not in node.create_ids and xpid not in node.term_ids
+                ]
+                non_lifecycle.sort(
+                    key=lambda p: (
+                        -max((h.score for h in graph.rule_hits_by_id.get(p, ())), default=0.0),
+                        -graph.novelty_scores.get(p, 0.0),
+                        graph.events[p].timestamp or 0.0,
+                        p,
+                    )
+                )
+                for xpid in non_lifecycle:
+                    if len(sample_pids) >= max_samples:
+                        break
+                    if xpid not in sample_pids:
+                        sample_pids.append(xpid)
+                for tid_ev in node.term_ids:
+                    if tid_ev in seen_p and tid_ev not in sample_pids and len(sample_pids) < max_samples:
+                        sample_pids.append(tid_ev)
+                        break
+
+            sampled_set = set(sample_pids)
+            has_unrendered_signal = len(sample_pids) == 0 or any(
+                xpid not in sampled_set
+                and (
+                    bool(graph.rule_hits_by_id.get(xpid))
+                    or (
+                        (xev := graph.events.get(xpid)) is not None
+                        and (
+                            xev.event_type in _net_file_signal_types
+                            or xev.source_type.startswith("zeek_")
+                            or ip_class(xev.dst_ip) == "ext"
+                            or ip_class(xev.src_ip) == "ext"
+                            or bool(xev.domain)
+                        )
+                    )
+                )
+                for xpid in proc_all
+            )
+
             if pk in anchor_pkeys:
                 lock_label = "[LOCKED_ANCHOR]"
                 locked_proc_ids.add(p_tag)
-                is_protected = True
             elif pk in context_locked_pkeys:
                 lock_label = "[ATTACK_CONTEXT_LOCKED]"
                 locked_proc_ids.add(p_tag)
-                is_protected = True
+            elif not anchor_pkeys or has_unrendered_signal:
+                lock_label = "[CLUSTER_PROCESS]"
+                locked_proc_ids.add(p_tag)
             else:
                 lock_label = "[PRUNABLE_BYSTANDER_CANDIDATE]"
-                is_protected = False
 
             p_rules = sorted({h.rule_id for h in node.rule_hits})
             p_parent = path_basename(node.parent_image) or "-"
@@ -789,45 +913,6 @@ def build_adjudicator_process_tree_bundle(
                 f"{p_parent}->{p_img} (events={len(proc_all)}{nb_part}{rule_part}) cmd={p_cmd}"
             )
 
-            remaining_procs = max(1, n_procs - p_idx)
-            per_proc_share = proc_budget_left // remaining_procs
-            if proc_budget_left >= remaining_procs * 2:
-                max_samples = (
-                    max(4, min(12, per_proc_share))
-                    if (is_protected or n_procs <= 6)
-                    else max(2, min(8, per_proc_share))
-                )
-            else:
-                max_samples = max(2, min(4, proc_budget_left)) if is_protected else 1
-
-            sample_pids: list[str] = []
-            for cid_ev in node.create_ids:
-                if cid_ev in seen_p:
-                    sample_pids.append(cid_ev)
-                    break
-            non_lifecycle = [
-                xpid
-                for xpid in proc_all
-                if xpid not in node.create_ids and xpid not in node.term_ids
-            ]
-            non_lifecycle.sort(
-                key=lambda p: (
-                    -max((h.score for h in graph.rule_hits_by_id.get(p, ())), default=0.0),
-                    -graph.novelty_scores.get(p, 0.0),
-                    graph.events[p].timestamp or 0.0,
-                    p,
-                )
-            )
-            for xpid in non_lifecycle:
-                if len(sample_pids) >= max_samples:
-                    break
-                if xpid not in sample_pids:
-                    sample_pids.append(xpid)
-            for tid_ev in node.term_ids:
-                if tid_ev in seen_p and tid_ev not in sample_pids and len(sample_pids) < max_samples + 1:
-                    sample_pids.append(tid_ev)
-                    break
-
             rendered_here_pids: set[str] = set()
             for spid in sample_pids:
                 if proc_budget_left <= 0:
@@ -839,6 +924,8 @@ def build_adjudicator_process_tree_bundle(
                     rendered_here_pids.add(spid)
                     proc_budget_left -= 1
                     used_in_cluster += 1
+            if not rendered_here_pids:
+                locked_proc_ids.add(p_tag)
             omitted_p = len(proc_all) - len(rendered_here_pids)
             if omitted_p > 0:
                 et_counts: dict[str, int] = defaultdict(int)
@@ -851,7 +938,7 @@ def build_adjudicator_process_tree_bundle(
         if standalone_pids:
             ranked_st = _rank_cluster_bundle_events(graph, c, standalone_pids)
             st_budget = max(0, cluster_budget - used_in_cluster)
-            take_st = min(len(ranked_st), min(14, st_budget))
+            take_st = min(len(ranked_st), st_budget)
             pos_map = {pid: idx for idx, pid in enumerate(standalone_pids)}
             chosen_st = sorted(ranked_st[:take_st], key=lambda p: pos_map[p])
             lines.append(f"  Standalone / Network / Auth events ({len(chosen_st)}/{len(standalone_pids)}):")
@@ -875,29 +962,39 @@ def build_adjudicator_process_tree_bundle(
                 lines.append("  " + ev_line)
 
     det_anchor_list = sorted(c.cluster_id for c in confirmed_clusters if c.cluster_id in det_set)
+    comp_only_list = sorted(
+        c.cluster_id
+        for c in confirmed_clusters
+        if c.cluster_id in comp_set and c.cluster_id not in det_set
+    )
     anchor_note = (
         f"\nAuto-attached deterministic high-confidence stages [AUTO_DET_ANCHOR]: {det_anchor_list} "
         "(keep these in confirmed_clusters if they belong to the intrusion on compromised/linked hosts; drop only if benign)."
         if det_anchor_list
         else ""
     )
+    comp_note = (
+        f"\nSame-host companion candidates [COMPANION_CANDIDATE]: {comp_only_list} "
+        "(review objectively: keep in confirmed_clusters if they represent co-occurring intrusion activity or novel attacker binaries on the compromised host; drop if routine background)."
+        if comp_only_list
+        else ""
+    )
     baseline_block = f"\n<BASELINE_STATS>\n{baseline_stats[:1800]}\n</BASELINE_STATS>\n" if baseline_stats else ""
-
-    if zero_anchor_blind:
-        header_block = (
-            "ZERO-ANCHOR BLIND AUDIT: No cluster triggered a high-confidence (>=0.85) behavioral rule. "
-            "Prior investigator hypotheses are intentionally omitted to eliminate confirmation bias. "
-            "Judge strictly from <BASELINE_STATS> and <TELEMETRY_DATA>: confirm attack ONLY if multi-event concrete malicious intent is unmistakable; otherwise return verdict=\"benign\".\n"
-            f"Candidate clusters: {[c.cluster_id for c in confirmed_clusters]} | Extra events: {len(extra_pids)}"
-        )
-    else:
-        ledger_block = f"\n<INVESTIGATION_LEDGER>\n{ledger_summary[:800]}\n</INVESTIGATION_LEDGER>\n" if ledger_summary else ""
-        header_block = (
-            f"Proposed attack summary: {attack_summary or '-'}\n"
-            f"Proposed clusters: {[c.cluster_id for c in confirmed_clusters]} | Extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
-            f"{anchor_note}"
-            f"{ledger_block}"
-        )
+    ledger_block = f"\n<INVESTIGATION_LEDGER>\n{ledger_summary[:800]}\n</INVESTIGATION_LEDGER>\n" if ledger_summary else ""
+    weak_anchor_note = (
+        "NOTE: No cluster triggered a high-confidence (>=0.85) behavioral rule. "
+        "Verify objectively using <BASELINE_STATS>, <INVESTIGATION_LEDGER>, and cross-source telemetry whether this represents stealth/LOTL intrusion activity or routine enterprise operations.\n"
+        if has_weak_anchor_only
+        else ""
+    )
+    header_block = (
+        f"{weak_anchor_note}"
+        f"Proposed attack summary: {attack_summary or '-'}\n"
+        f"Proposed clusters: {[c.cluster_id for c in confirmed_clusters]} | Extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
+        f"{anchor_note}"
+        f"{comp_note}"
+        f"{ledger_block}"
+    )
 
     user_text = (
         f"{overview}\n\n"
@@ -913,7 +1010,7 @@ def build_adjudicator_process_tree_bundle(
         ],
         proc_id_to_pids,
         locked_proc_ids,
-        zero_anchor_blind,
+        has_weak_anchor_only,
     )
 
 
@@ -944,7 +1041,7 @@ def build_ta_specialist_messages(
     attack_summary: str,
     pid_to_clusters: dict[str, list[str]],
     ledger_summary: str = "",
-    max_events: int = 64,
+    max_events: int = 140,
 ) -> list[dict[str, str]]:
     for pid in confirmed_ids:
         if pid not in graph.events and graph.store.has_pid(pid):

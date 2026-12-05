@@ -250,10 +250,19 @@ class ModelRouter:
         *,
         exclude: set[str] | None = None,
         exclude_families: set[str] | None = None,
+        strong_tier: bool | None = None,
     ) -> str | None:
         excl = {m.strip().lower() for m in (exclude or set())}
         excl.add(failed_model.strip().lower())
-        only_flash = is_flash_model(failed_model) or (role.strip().lower() in _FLASH_ONLY_ROLES)
+        role_low = role.strip().lower()
+        if role_low in _FLASH_ONLY_ROLES:
+            only_flash = True
+        elif strong_tier is True:
+            only_flash = False
+        elif strong_tier is False:
+            only_flash = True
+        else:
+            only_flash = is_flash_model(failed_model)
         pool = self._active_models(exclude=excl, flash_only=only_flash)
         if not pool:
             return None
@@ -283,7 +292,7 @@ class ModelRouter:
         max_tokens: int = 2400,
     ) -> float:
         utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
-        approx_in = max(100, math.ceil(utf8_bytes / 2.4) + 64)
+        approx_in = max(100, math.ceil(utf8_bytes / 3.2) + 64)
         eff = safe_reasoning_effort(model, effort)
         if eff in {"high", "max"}:
             exp_out = max_tokens
@@ -352,6 +361,7 @@ class ModelRouter:
         allow_repair: bool = True,
         log_role: str | None = None,
         exclude_families: set[str] | None = None,
+        strong_tier: bool | None = None,
     ) -> StructuredCallResult:
         role_cfg = self.config.resolve_llm_role(role)
         chosen_model = model or self.pick_model(role)
@@ -366,7 +376,15 @@ class ModelRouter:
         last_outcome: CallOutcome | None = None
         last_resp: LLMResponse | None = None
 
-        for attempt in range(2 if allow_fallback else 1):
+        max_attempts = 3 if allow_fallback else 1
+        same_model_downgrades = 0
+        cross_model_switches = 0
+
+        for attempt in range(max_attempts):
+            if self.client.budget.is_hard_fused():
+                if last_outcome is None:
+                    last_outcome = CallOutcome(response=None, timed_out=False, error="global_budget_exhausted")
+                break
             tried_models.add(current_model.strip().lower())
             eff, max_toks = self.resolve_effort_and_tokens(
                 role,
@@ -406,39 +424,58 @@ class ModelRouter:
                     eff,
                     resp.reasoning_chars,
                 )
-            if not allow_fallback or attempt >= 1:
+            if not allow_fallback or attempt + 1 >= max_attempts:
+                break
+            err_low = (outcome.error or "").lower()
+            if self.client.budget.is_hard_fused() or err_low in {
+                "global_budget_exhausted",
+                "scenario_budget_exhausted",
+                "insufficient_time",
+            }:
                 break
             if deadline is not None and (deadline - time.monotonic()) <= 15.0:
                 break
-            if rem_budget is not None and rem_budget <= 0.02:
+            if (
+                scenario_budget_remaining_cny is not None
+                and max(0.0, scenario_budget_remaining_cny - total_cost) <= 0.02
+            ):
                 break
             spec = get_model_spec(current_model)
-            err_low = (outcome.error or "").lower()
             is_empty_trunc = (resp is not None and not resp.content.strip()) or (
                 "empty-content" in err_low or "empty reasoning" in err_low
             )
-            if is_empty_trunc and eff in {"medium", "high", "max"}:
-                current_effort_override = "low"
-                continue
-            if is_empty_trunc and eff != "none" and spec.supports_none_off:
-                current_effort_override = "none"
-                continue
-            alt_model = self.pick_fallback_model(
-                role,
-                current_model,
-                exclude=tried_models,
-                exclude_families=exclude_families,
-            )
-            if alt_model:
-                current_model = alt_model
-                current_effort_override = None
-            else:
+            if is_empty_trunc and same_model_downgrades == 0:
                 if eff in {"medium", "high", "max"}:
                     current_effort_override = "low"
-                elif eff != "none" and spec.supports_none_off:
+                    same_model_downgrades += 1
+                    continue
+                if eff != "none" and spec.supports_none_off:
                     current_effort_override = "none"
-                else:
-                    break
+                    same_model_downgrades += 1
+                    continue
+            if cross_model_switches == 0:
+                alt_model = self.pick_fallback_model(
+                    role,
+                    current_model,
+                    exclude=tried_models,
+                    exclude_families=exclude_families,
+                    strong_tier=strong_tier,
+                )
+                if alt_model:
+                    current_model = alt_model
+                    current_effort_override = None
+                    cross_model_switches += 1
+                    continue
+            if same_model_downgrades == 0 and (is_empty_trunc or outcome.timed_out):
+                if eff in {"medium", "high", "max"}:
+                    current_effort_override = "low"
+                    same_model_downgrades += 1
+                    continue
+                if eff != "none" and spec.supports_none_off:
+                    current_effort_override = "none"
+                    same_model_downgrades += 1
+                    continue
+            break
 
         if last_resp is None:
             empty_flag = bool(last_outcome and last_outcome.response is not None and not last_outcome.response.content.strip())
@@ -486,7 +523,7 @@ class ModelRouter:
             if scenario_budget_remaining_cny is not None
             else self.client.budget.remaining_cny
         )
-        if rem_time <= 18.0 or rem_budget <= 0.015:
+        if self.client.budget.is_hard_fused() or rem_time <= 18.0 or rem_budget <= 0.015:
             return StructuredCallResult(
                 ok=False,
                 data=val.normalized,

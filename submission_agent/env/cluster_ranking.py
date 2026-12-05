@@ -13,7 +13,7 @@ from submission_agent.env.models import (
     norm_ext_domain,
     normalize_pattern_cmd,
 )
-from submission_agent.env.templates import hash_template, normalize_text
+from submission_agent.env.templates import normalize_text
 from submission_agent.env.witness_extractor import classify_process_events
 from submission_agent.schema import (
     LATERAL_PORTS,
@@ -513,6 +513,14 @@ def dedupe_and_rank_clusters(
             cad, _, _ = classify_cadence(group_ts)
             if cad == "PERIODIC_BG":
                 cadence_tag = "PERIODIC_BG"
+        is_c2_beacon_like = any(
+            m.has_self_signed_ip_cert
+            or m.has_bare_ip_tls
+            or any(graph.is_rare_ext_ip(ip) for ip in m.ext_ips)
+            for m in group
+        )
+        if cadence_tag == "PERIODIC_BG" and is_c2_beacon_like:
+            cadence_tag = ""
         was_merged = False
         if 1 < group_size <= 5 and (rep.has_novel_image or rep.max_rule_score >= 0.85) and not cadence_tag:
             combined_ids: list[str] = []
@@ -572,35 +580,6 @@ def dedupe_and_rank_clusters(
                     rep.has_bare_ip_tls,
                     rep.search_text,
                 ) = build_cluster_member_index(core_evs)
-        all_container_procs = bool(rep.process_keys) and all(
-            path_basename(graph.procs[pk].image) in CONTAINER_BASENAMES
-            for pk in rep.process_keys
-            if pk in graph.procs
-        )
-        has_unique_rare_ext = (
-            graph.baseline is not None
-            and any(
-                graph.is_rare_ext_ip(ip)
-                and ip not in graph.known_infra_ext_ips
-                and len(graph.ext_ip_hosts.get(ip, ())) <= 2
-                and len(graph.ext_ip_procs.get(ip, ())) <= 2
-                and graph.baseline.entity_other_df(graph.scenario_name, hash_template(f"ent:ip|{ip}")) == 0
-                and graph.baseline.entity_other_df(graph.scenario_name, hash_template(f"ent:src_ip|{ip}")) == 0
-                for ip in rep.ext_ips
-            )
-        )
-        is_c2_beacon_like = (
-            rep.has_self_signed_ip_cert
-            or rep.has_bare_ip_tls
-            or (
-                any(graph.is_rare_ext_ip(ip) for ip in rep.ext_ips)
-                and not all_container_procs
-                and (rep.max_rule_score >= 0.78 or rep.has_novel_image)
-            )
-            or has_unique_rare_ext
-        )
-        if cadence_tag == "PERIODIC_BG" and is_c2_beacon_like:
-            cadence_tag = ""
         if cadence_tag:
             rep.cadence_tag = cadence_tag
             if rep.max_rule_score < 0.85 and not rep.has_novel_image:
@@ -884,6 +863,32 @@ def build_pattern_dedup_pool(graph: ScenarioEntityGraph) -> list[EntityCluster]:
     return [c for c in graph.clusters if c.cluster_id in eligible_ids]
 
 
+_STRATIFIED_BUCKET_WEIGHTS = (30, 6, 15, 10, 4, 10)
+_STRATIFIED_WEIGHT_TOTAL = sum(_STRATIFIED_BUCKET_WEIGHTS)
+
+
+def _compute_stratified_quotas(limit: int) -> tuple[int, int, int, int, int, int]:
+    if limit <= 0:
+        return (0, 0, 0, 0, 0, 0)
+    quotas = [(limit * w) // _STRATIFIED_WEIGHT_TOTAL for w in _STRATIFIED_BUCKET_WEIGHTS]
+    rem = limit - sum(quotas)
+    if rem > 0:
+        remainders = sorted(
+            range(len(_STRATIFIED_BUCKET_WEIGHTS)),
+            key=lambda idx: (-((limit * _STRATIFIED_BUCKET_WEIGHTS[idx]) % _STRATIFIED_WEIGHT_TOTAL), idx),
+        )
+        for idx in remainders[:rem]:
+            quotas[idx] += 1
+    if limit >= len(_STRATIFIED_BUCKET_WEIGHTS):
+        for idx in range(len(quotas)):
+            if quotas[idx] == 0:
+                donor = max(range(len(quotas)), key=lambda i: (quotas[i], -i))
+                if quotas[donor] > 1:
+                    quotas[donor] -= 1
+                    quotas[idx] += 1
+    return (quotas[0], quotas[1], quotas[2], quotas[3], quotas[4], quotas[5])
+
+
 def select_stratified_clusters(
     graph: ScenarioEntityGraph,
     max_clusters: int = 75,
@@ -903,10 +908,12 @@ def select_stratified_clusters(
         selected.append(c)
         return True
 
-    for c in pool[: min(30, limit)]:
+    top_cap, cross_link_cap, host_cap, entity_cap, rare_ext_cap, low_rule_cap = _compute_stratified_quotas(limit)
+
+    for c in pool[: min(top_cap, limit)]:
         _take(c)
 
-    cross_link_quota = min(6, max(0, limit - len(selected)))
+    cross_link_quota = min(cross_link_cap, max(0, limit - len(selected)))
     if cross_link_quota > 0 and graph.cross_cluster_links:
         added_links = 0
         for lk in graph.cross_cluster_links[:16]:
@@ -917,7 +924,7 @@ def select_stratified_clusters(
                 if c_obj is not None and _take(c_obj):
                     added_links += 1
 
-    host_quota = min(15, max(0, limit - len(selected)))
+    host_quota = min(host_cap, max(0, limit - len(selected)))
     if host_quota > 0:
         by_host: dict[str, list[EntityCluster]] = defaultdict(list)
         for c in pool:
@@ -935,7 +942,7 @@ def select_stratified_clusters(
                 if cands and (pass_idx == 0 or len(by_host) <= 8) and _take(cands[0]):
                     added_host += 1
 
-    entity_quota = min(10, max(0, limit - len(selected)))
+    entity_quota = min(entity_cap, max(0, limit - len(selected)))
     if entity_quota > 0:
         added_ent = 0
         for c in pool:
@@ -946,7 +953,7 @@ def select_stratified_clusters(
             if (c.has_novel_image or len(c.hosts) >= 2 or len(c.modalities) >= 2) and _take(c):
                 added_ent += 1
 
-    rare_ext_quota = min(4, max(0, limit - len(selected)))
+    rare_ext_quota = min(rare_ext_cap, max(0, limit - len(selected)))
     if rare_ext_quota > 0:
         rare_cands: list[tuple[tuple[float, int, int, int, int, int, int, float], EntityCluster]] = []
         for c in pool:
@@ -963,7 +970,7 @@ def select_stratified_clusters(
             if _take(c):
                 added_rare += 1
 
-    low_rule_quota = min(10, max(0, limit - len(selected)))
+    low_rule_quota = min(low_rule_cap, max(0, limit - len(selected)))
     if low_rule_quota > 0:
         mod_order = (
             "web_access",

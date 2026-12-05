@@ -941,37 +941,19 @@ def _bridge_shared_rare_ext_ips(
 ) -> None:
     rare_ip_nodes: dict[str, list[tuple[float, str]]] = defaultdict(list)
     rare_ip_high_rule: set[str] = set()
-    rare_ip_c2_strong: set[str] = set()
     rare_ip_web_victims: dict[str, list[tuple[str, float]]] = defaultdict(list)
-    c2_strong_rules = frozenset(
-        {
-            "C2_SELF_SIGNED_IP_CERT",
-            "C2_REVERSE_SHELL_OR_STAGER",
-            "C2_SUSPICIOUS_PORT",
-            "EXEC_LINUX_SUDO_REMOTE_FETCH",
-            "C2_SUSPICIOUS_NAMED_PIPE",
-            "INIT_WEB_EXPLOIT_OR_SHELL",
-            "CRED_BRUTE_TO_COMPROMISE",
-            "INIT_REMOTE_MSI_INSTALL",
-            "EXEC_PS_CRADLE",
-            "EXFIL_CMD_UPLOAD",
-        }
-    )
 
     def _register_ext_ip_tag(
         ip: str,
         ts: float | None,
         tag: str,
         has_high: bool,
-        is_c2_strong: bool = False,
     ) -> None:
         if not ip or not graph.is_rare_ext_ip(ip):
             return
         rare_ip_nodes[ip].append((ts if ts is not None else 0.0, tag))
         if has_high:
             rare_ip_high_rule.add(ip)
-        if is_c2_strong:
-            rare_ip_c2_strong.add(ip)
 
     for tag in list(dsu.parent):
         if tag.startswith("P:"):
@@ -982,44 +964,33 @@ def _bridge_shared_rare_ext_ips(
             if path_basename(node.image) in CONTAINER_BASENAMES and not any(h.score >= 0.85 for h in node.rule_hits):
                 continue
             p_high = any(h.score >= 0.85 for h in node.rule_hits)
-            p_c2 = any(h.rule_id in c2_strong_rules for h in node.rule_hits)
             for fev in node.flow_events:
-                _register_ext_ip_tag(fev.dst_ip, fev.timestamp or node.create_ts, tag, p_high, p_c2)
+                _register_ext_ip_tag(fev.dst_ip, fev.timestamp or node.create_ts, tag, p_high)
             for aux_id in node.aux_ids:
                 aev = graph.events.get(aux_id)
                 if aev is not None:
-                    a_hits = graph.rule_hits_by_id.get(aux_id, ())
-                    a_high = p_high or any(h.score >= 0.85 for h in a_hits)
-                    a_c2 = p_c2 or any(h.rule_id in c2_strong_rules for h in a_hits)
+                    a_high = p_high or any(h.score >= 0.85 for h in graph.rule_hits_by_id.get(aux_id, ()))
                     for cand_ip in (aev.src_ip, aev.dst_ip):
-                        _register_ext_ip_tag(cand_ip, aev.timestamp or node.create_ts, tag, a_high, a_c2)
+                        _register_ext_ip_tag(cand_ip, aev.timestamp or node.create_ts, tag, a_high)
             for zuid in node.zeek_uids:
                 for zpid in graph._expand_zeek_uid(zuid):
                     zev = graph.events.get(zpid)
                     if zev is not None:
-                        z_hits = graph.rule_hits_by_id.get(zpid, ())
-                        z_high = p_high or any(h.score >= 0.85 for h in z_hits)
-                        z_c2 = p_c2 or any(h.rule_id in c2_strong_rules for h in z_hits) or (
-                            zev.source_type == "zeek_ssl" and ip_class(zev.dst_ip) == "ext" and not zev.domain
-                        )
+                        z_high = p_high or any(h.score >= 0.85 for h in graph.rule_hits_by_id.get(zpid, ()))
                         for cand_ip in (zev.src_ip, zev.dst_ip):
-                            _register_ext_ip_tag(cand_ip, zev.timestamp or node.create_ts, tag, z_high, z_c2)
+                            _register_ext_ip_tag(cand_ip, zev.timestamp or node.create_ts, tag, z_high)
             if node.command_line and p_high:
                 for m in IPV4_RE.finditer(node.command_line):
-                    _register_ext_ip_tag(m.group(0), node.create_ts, tag, True, p_c2)
+                    _register_ext_ip_tag(m.group(0), node.create_ts, tag, True)
         elif tag.startswith("Z:"):
             zuid = tag[2:]
             for zpid in graph._expand_zeek_uid(zuid):
                 zev = graph.events.get(zpid)
                 if zev is None:
                     continue
-                z_hits = graph.rule_hits_by_id.get(zpid, ())
-                z_high = any(h.score >= 0.85 for h in z_hits)
-                z_c2 = any(h.rule_id in c2_strong_rules for h in z_hits) or (
-                    zev.source_type == "zeek_ssl" and ip_class(zev.dst_ip) == "ext" and not zev.domain
-                )
+                z_high = any(h.score >= 0.85 for h in graph.rule_hits_by_id.get(zpid, ()))
                 for cand_ip in (zev.src_ip, zev.dst_ip):
-                    _register_ext_ip_tag(cand_ip, zev.timestamp, tag, z_high, z_c2)
+                    _register_ext_ip_tag(cand_ip, zev.timestamp, tag, z_high)
                 if z_high and zev.source_type == "zeek_http" and ip_class(zev.src_ip) == "ext":
                     victim_h = graph.resolve_ip_host(zev.dst_ip, zev.timestamp)
                     if victim_h and zev.timestamp is not None:
@@ -1029,11 +1000,9 @@ def _bridge_shared_rare_ext_ips(
             ev = graph.events.get(pid)
             if ev is None:
                 continue
-            e_hits = graph.rule_hits_by_id.get(pid, ())
-            e_high = any(h.score >= 0.85 for h in e_hits)
-            e_c2 = any(h.rule_id in c2_strong_rules for h in e_hits)
+            e_high = any(h.score >= 0.85 for h in graph.rule_hits_by_id.get(pid, ()))
             for cand_ip in (ev.src_ip, ev.dst_ip):
-                _register_ext_ip_tag(cand_ip, ev.timestamp, tag, e_high, e_c2)
+                _register_ext_ip_tag(cand_ip, ev.timestamp, tag, e_high)
             if (
                 e_high
                 and ev.source_type == "web_access"
@@ -1062,11 +1031,10 @@ def _bridge_shared_rare_ext_ips(
                     continue
                 rare_ip_nodes[ip].append((vts[i], f"P:{pkey}"))
         entries = sorted(set(rare_ip_nodes.get(ip, ())), key=lambda item: (item[0], item[1]))
-        merge_win = 1800.0 if ip in rare_ip_c2_strong else 900.0
-        if 2 <= len(entries) <= 12:
+        if 2 <= len({t for _, t in entries}) <= 12:
             prev_ts, prev_tag = entries[0]
             for cur_ts, cur_tag in entries[1:]:
-                if abs(cur_ts - prev_ts) <= merge_win:
+                if abs(cur_ts - prev_ts) <= 3600.0:
                     dsu.union(prev_tag, cur_tag)
                 prev_ts, prev_tag = cur_ts, cur_tag
 
@@ -1082,14 +1050,11 @@ def _add_login_for_node(
         return
     if node.create_ts is None:
         return
-    interactive_win = 7200.0 if (node.has_novel_image or bool(node.rule_hits)) else 1800.0
     matched_login_ts: float | None = None
     if node.session_id:
         for lpid in graph.ecar_logins_by_session.get((node.host, node.session_id), ()):
             lev = graph.events[lpid]
-            lt = str(lev.extra.get("logon_type") or "").strip()
-            win = 3600.0 if lt in {"3", "10"} else interactive_win
-            if lev.timestamp is not None and -10.0 <= (node.create_ts - lev.timestamp) <= win:
+            if lev.timestamp is not None and -10.0 <= (node.create_ts - lev.timestamp) <= 14400.0:
                 if lpid not in seen_log:
                     seen_log.add(lpid)
                     login_ids.append(lpid)
@@ -1109,18 +1074,14 @@ def _add_login_for_node(
         for lid in cand_lids:
             for lpid in graph.ecar_logins_by_logon.get((node.host, lid), ()):
                 lev = graph.events[lpid]
-                lt = str(lev.extra.get("logon_type") or "").strip()
-                win = 3600.0 if lt in {"3", "10"} else interactive_win
-                if lev.timestamp is not None and -5.0 <= (node.create_ts - lev.timestamp) <= win:
+                if lev.timestamp is not None and -5.0 <= (node.create_ts - lev.timestamp) <= 14400.0:
                     if lpid not in seen_log:
                         seen_log.add(lpid)
                         login_ids.append(lpid)
                     matched_login_ts = lev.timestamp
             for wpid in graph.winsec_4624_by_logon.get((node.host, lid), ()):
                 wev = graph.events[wpid]
-                lt = str(wev.extra.get("LogonType") or "").strip()
-                win = 3600.0 if lt in {"3", "10"} else interactive_win
-                if wev.timestamp is not None and -5.0 <= (node.create_ts - wev.timestamp) <= win:
+                if wev.timestamp is not None and -5.0 <= (node.create_ts - wev.timestamp) <= 14400.0:
                     if wpid not in seen_log:
                         seen_log.add(wpid)
                         login_ids.append(wpid)
@@ -1230,6 +1191,7 @@ def _find_injection_ts(
 
 def _register_container_post_injection_seeds(
     graph: ScenarioEntityGraph,
+    src_pk: str,
     snode: ProcessNode,
     tnode: ProcessNode,
     tgt_pk: str,
@@ -1240,7 +1202,7 @@ def _register_container_post_injection_seeds(
     inj_ts = _find_injection_ts(graph, snode, tnode, ev_type)
     cand_children: list[tuple[float, str]] = []
     for ckey in tnode.child_keys:
-        if ckey in seed_proc_keys or ckey not in graph.procs:
+        if ckey not in graph.procs:
             continue
         cnode = graph.procs[ckey]
         if path_basename(cnode.image) in CONTAINER_BASENAMES:
@@ -1262,36 +1224,71 @@ def _register_container_post_injection_seeds(
         if is_anom_child:
             cand_children.append((cnode.create_ts if cnode.create_ts is not None else 0.0, ckey))
     cand_children.sort(key=lambda item: (item[0], item[1]))
-    for _, ckey in cand_children[:6]:
-        seed_proc_keys.add(ckey)
-        dsu.find(f"P:{ckey}")
+    chosen_children = [ckey for _, ckey in cand_children[:6]]
 
-    if tgt_pk in seed_proc_keys:
-        return
-    flows_by_ep: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
-    for fev in tnode.flow_events:
-        if inj_ts is not None and (fev.timestamp is None or not (-2.0 <= (fev.timestamp - inj_ts) <= 1800.0)):
-            continue
-        is_anom_flow = (
-            fev.physical_id in graph.rule_hits_by_id
-            or graph.is_rare_ext_ip(fev.dst_ip)
-            or bool(graph.is_rare_ext_domain(fev.domain))
-            or (ip_class(fev.dst_ip) == "int" and fev.dst_port in LATERAL_PORTS)
-        )
-        if is_anom_flow:
-            flows_by_ep[(fev.dst_ip, fev.dst_port)].append(
-                (fev.timestamp if fev.timestamp is not None else 0.0, fev.physical_id)
+    ep_groups: list[list[tuple[float, str]]] = []
+    if tgt_pk not in seed_proc_keys:
+        flows_by_ep: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
+        for fev in tnode.flow_events:
+            if inj_ts is not None and (fev.timestamp is None or not (-2.0 <= (fev.timestamp - inj_ts) <= 1800.0)):
+                continue
+            is_anom_flow = (
+                fev.physical_id in graph.rule_hits_by_id
+                or graph.is_rare_ext_ip(fev.dst_ip)
+                or bool(graph.is_rare_ext_domain(fev.domain))
+                or (ip_class(fev.dst_ip) == "int" and fev.dst_port in LATERAL_PORTS)
             )
-    ep_groups = sorted(flows_by_ep.values(), key=lambda rows: (min(r[0] for r in rows), rows[0][1]))
-    for rows in ep_groups[:6]:
+            if is_anom_flow:
+                flows_by_ep[(fev.dst_ip, fev.dst_port)].append(
+                    (fev.timestamp if fev.timestamp is not None else 0.0, fev.physical_id)
+                )
+        ep_groups = sorted(flows_by_ep.values(), key=lambda rows: (min(r[0] for r in rows), rows[0][1]))[:6]
+
+    if not chosen_children and not ep_groups:
+        return
+
+    src_tag = f"P:{src_pk}"
+    seed_proc_keys.add(src_pk)
+    dsu.find(src_tag)
+
+    newly_added: list[str] = []
+    for ckey in chosen_children:
+        if ckey not in seed_proc_keys:
+            seed_proc_keys.add(ckey)
+            newly_added.append(ckey)
+        dsu.find(f"P:{ckey}")
+        dsu.union(src_tag, f"P:{ckey}")
+
+    if newly_added:
+        queue = list(newly_added)
+        visited = set(newly_added)
+        while queue:
+            cur_pk = queue.pop()
+            cur_node = graph.procs.get(cur_pk)
+            if cur_node is None:
+                continue
+            cur_base = path_basename(cur_node.image)
+            if cur_base in CONTAINER_BASENAMES or is_interactive_shell_node(cur_node):
+                continue
+            for gkey in cur_node.child_keys:
+                if gkey not in graph.procs:
+                    continue
+                gnode = graph.procs[gkey]
+                if path_basename(gnode.image) in CONTAINER_BASENAMES:
+                    continue
+                if gkey not in visited:
+                    visited.add(gkey)
+                    seed_proc_keys.add(gkey)
+                    queue.append(gkey)
+                dsu.find(f"P:{gkey}")
+                dsu.union(f"P:{cur_pk}", f"P:{gkey}")
+
+    for rows in ep_groups:
         rows.sort(key=lambda item: (item[0], item[1]))
-        chosen_ids = [fid for _, fid in rows[:6]]
-        first_tag = f"E:{chosen_ids[0]}"
-        dsu.find(first_tag)
-        for fid in chosen_ids[1:]:
+        for _, fid in rows[:6]:
             tag = f"E:{fid}"
             dsu.find(tag)
-            dsu.union(first_tag, tag)
+            dsu.union(src_tag, tag)
 
 
 def _bridge_process_injections(
@@ -1307,17 +1304,16 @@ def _bridge_process_injections(
         snode = graph.procs[src_pk]
         tnode = graph.procs[tgt_pk]
         src_strong = snode.has_novel_image or any(h.score >= 0.80 for h in snode.rule_hits)
-        src_strong_rule = any(h.score >= 0.85 for h in snode.rule_hits)
         tgt_strong = tnode.has_novel_image or any(h.score >= 0.80 for h in tnode.rule_hits)
         if not src_strong and path_basename(snode.image) in _INJECT_BG_SOURCES:
             continue
-        if path_basename(tnode.image) in CONTAINER_BASENAMES and len(tnode.child_keys) >= 4:
-            if src_strong_rule:
+        if path_basename(tnode.image) in CONTAINER_BASENAMES and not tgt_strong:
+            if src_strong:
                 _register_container_post_injection_seeds(
-                    graph, snode, tnode, tgt_pk, ev_type, seed_proc_keys, dsu
+                    graph, src_pk, snode, tnode, tgt_pk, ev_type, seed_proc_keys, dsu
                 )
             continue
-        if not tgt_strong and path_basename(tnode.image) in (CONTAINER_BASENAMES | _INJECT_BG_SOURCES):
+        if not tgt_strong and path_basename(tnode.image) in _INJECT_BG_SOURCES:
             continue
         if src_pk not in seed_proc_keys and tgt_pk not in seed_proc_keys:
             continue
@@ -1325,6 +1321,10 @@ def _bridge_process_injections(
             seed_proc_keys.add(src_pk)
             seed_proc_keys.add(tgt_pk)
             dsu.union(f"P:{src_pk}", f"P:{tgt_pk}")
+            if path_basename(tnode.image) in CONTAINER_BASENAMES and src_strong:
+                _register_container_post_injection_seeds(
+                    graph, src_pk, snode, tnode, tgt_pk, ev_type, seed_proc_keys, dsu
+                )
 
 
 def build_clusters(graph: ScenarioEntityGraph) -> None:

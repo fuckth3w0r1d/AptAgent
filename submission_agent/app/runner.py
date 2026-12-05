@@ -26,6 +26,7 @@ from submission_agent.llm import BudgetTracker, OpenAICompatClient
 from submission_agent.orchestration import ScenarioRunContext, run_scenario_workflow
 from submission_agent.orchestration.nodes.build_env import emit_deterministic_prediction
 from submission_agent.parsers import load_valid_id_set
+from submission_agent.schema import ScenarioPrediction
 from submission_agent.utils.logging_utils import get_logger
 from submission_agent.validation import sanitize_prediction, validate_prediction
 
@@ -200,6 +201,7 @@ def run_scenarios(
     )
     graph_pool: ProcessPoolExecutor | None = None
     graph_pool_broken = False
+    graph_pool_had_timeout = False
     if use_process_graphs:
         with contextlib.suppress(Exception):
             graph_pool = ProcessPoolExecutor(
@@ -242,7 +244,7 @@ def run_scenarios(
         return 1.0
 
     def _run_one(idx: int, name: str, index_path: Path, data_dir: Path) -> tuple[str, bool, dict[str, Any]]:
-        nonlocal remaining_counter, unstarted_counter, graph_pool_broken
+        nonlocal remaining_counter, unstarted_counter, graph_pool_broken, graph_pool_had_timeout
         target_dir = answer_root / name
         scenario_spent_reported = 0.0
         ctx: ScenarioRunContext | None = None
@@ -286,14 +288,28 @@ def run_scenarios(
                         graph_pool_broken = True
                     prebuilt_graph = None
                     prebuilt_graph_s = 0.0
+                except TimeoutError as err:
+                    if fut is not None:
+                        with contextlib.suppress(Exception):
+                            fut.cancel()
+                    with state_lock:
+                        graph_pool_had_timeout = True
+                    logger.warning("[%s] 进程池构图超时，回退至线程内构图: %s", name, err)
+                    prebuilt_graph = None
+                    prebuilt_graph_s = 0.0
                 except Exception as err:
                     if fut is not None:
                         with contextlib.suppress(Exception):
                             fut.cancel()
+                        with contextlib.suppress(Exception):
+                            if not fut.done():
+                                with state_lock:
+                                    graph_pool_had_timeout = True
                     logger.warning("[%s] 进程池构图失败，回退至线程内构图: %s", name, err)
                     prebuilt_graph = None
                     prebuilt_graph_s = 0.0
 
+            pre_checkpoint_pred: ScenarioPrediction | None = None
             if llm_client is not None and prebuilt_graph is not None:
                 with contextlib.suppress(Exception):
                     pre_pred = emit_deterministic_prediction(
@@ -309,6 +325,7 @@ def run_scenarios(
                     )
                     validate_prediction(pre_cleaned, valid_ids=pre_valid_ids, ta_evidence_limit=ta_limit)
                     write_prediction_atomic(target_dir / "predict.json", pre_cleaned)
+                    pre_checkpoint_pred = pre_pred
                     with state_lock:
                         checkpoints[name] = pre_cleaned
 
@@ -359,6 +376,7 @@ def run_scenarios(
                 remaining_scenarios=remaining,
                 prebuilt_graph=prebuilt_graph,
                 prebuilt_graph_seconds=prebuilt_graph_s,
+                checkpoint_prediction=pre_checkpoint_pred,
             )
             result, _ = run_scenario_workflow(ctx)
             try:
@@ -395,6 +413,7 @@ def run_scenarios(
         except Exception as err:
             logger.error("场景 %s 运行失败:\n%s", name, traceback.format_exc())
             fallback_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
+            has_checkpoint = False
             if ctx is not None and ctx.checkpoint_prediction is not None:
                 with contextlib.suppress(Exception):
                     valid_ids = pre_valid_ids if pre_valid_ids is not None else load_valid_id_set(index_path)
@@ -405,7 +424,32 @@ def run_scenarios(
                     )
                     validate_prediction(cand, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
                     fallback_pred = cand
-            else:
+                    has_checkpoint = True
+            if not has_checkpoint:
+                with state_lock:
+                    existing_ckpt = checkpoints.get(name)
+                if isinstance(existing_ckpt, dict):
+                    try:
+                        valid_ids = pre_valid_ids if pre_valid_ids is not None else load_valid_id_set(index_path)
+                        cand = sanitize_prediction(
+                            existing_ckpt,
+                            valid_ids=valid_ids,
+                            ta_evidence_limit=ta_limit,
+                        )
+                        validate_prediction(cand, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
+                        fallback_pred = cand
+                        has_checkpoint = True
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            cand = sanitize_prediction(
+                                existing_ckpt,
+                                valid_ids=None,
+                                ta_evidence_limit=ta_limit,
+                            )
+                            validate_prediction(cand, valid_ids=None, ta_evidence_limit=ta_limit)
+                            fallback_pred = cand
+                            has_checkpoint = True
+            if not has_checkpoint:
                 can_retry = not isinstance(err, (ValueError, json.JSONDecodeError, OSError))
                 if can_retry and budget.remaining_seconds >= max(20.0, 4.0 * remaining):
                     with contextlib.suppress(Exception):
@@ -462,7 +506,7 @@ def run_scenarios(
                 run_meta[s_name] = meta
     finally:
         if graph_pool is not None:
-            if budget.remaining_seconds < 15.0 or graph_pool_broken:
+            if budget.remaining_seconds < 15.0 or graph_pool_broken or graph_pool_had_timeout:
                 graph_pool.shutdown(wait=False, cancel_futures=True)
             else:
                 graph_pool.shutdown(wait=True, cancel_futures=False)

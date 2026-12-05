@@ -40,6 +40,38 @@ _DOC_RND_RE = re.compile(
 _OFFICE_DOC_TAIL_RE = re.compile(r"/[^/]+\.(pdf|docx?|xlsx?|pptx?|txt|csv)$")
 _NUM_RE = re.compile(r"\d+")
 _SPACE_RE = re.compile(r"\s+")
+_PRIV_USER_NAMES = frozenset({"root", "0", "system", "nt authority\\system"})
+_SENSITIVE_CRED_MARKERS = (
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/.ssh/id_rsa",
+    "/.aws/credentials",
+    "/.kube/config",
+    "ntds.dit",
+    "hklm/sam",
+    "hklm/security",
+)
+_REG_VAL_LOLBIN_RE = re.compile(
+    r"\b(?:powershell|pwsh|cmd(?:\.exe)?|mshta|rundll32|regsvr32|wscript|cscript|certutil|bitsadmin|wmic|msiexec|regasm|regsvcs|installutil|bash|sh)\b",
+    re.IGNORECASE,
+)
+_REG_VAL_SCRIPT_RE = re.compile(
+    r"(?:\.(?:ps1|vbs|vbe|js|jse|wsf|hta|bat|cmd|py)\b|-enc(?:odedcommand)?\b|frombase64string|downloadstring|https?://)",
+    re.IGNORECASE,
+)
+_REG_VAL_EXEC_RE = re.compile(r"\.(?:exe|dll|scr|com|cpl|sys)\b", re.IGNORECASE)
+_REG_VAL_TEMP_PATH_RE = re.compile(
+    r"(?:\\temp\\|\\tmp\\|\\users\\public\\|\\appdata\\|\\programdata\\|\\downloads\\|/tmp/|/dev/shm/)",
+    re.IGNORECASE,
+)
+_REG_VAL_STD_EXEC_RE = re.compile(
+    r"^\s*\"?(?:c:\\windows\\(?:system32|syswow64)\\|c:\\program files(?: \(x86\))?\\)",
+    re.IGNORECASE,
+)
+_REG_VAL_DWORD_RE = re.compile(
+    r"(?:dword\s*\(\s*0x0*([0-9a-f]+)\s*\)|^\s*(?:0x0*([0-9a-f]+)|(\d+))\s*$)",
+    re.IGNORECASE,
+)
 
 _SYSTEM_USERS = frozenset(
     {
@@ -267,7 +299,63 @@ def _port_bucket(port: str) -> str:
         return str(num)
     if num >= 49152:
         return "eph"
-    return "hi"
+    return f"hi:{num}"
+
+
+def _is_privileged_user(event: NormalizedEvent) -> bool:
+    raw_u = (event.user or "").strip().lower()
+    su = short_user(raw_u)
+    if raw_u in _PRIV_USER_NAMES or su in _PRIV_USER_NAMES:
+        return True
+    if event.source_type == "syslog" and event.action.lower() == "sudo":
+        return True
+    cmd_low = (event.command_line or "").lower()
+    return bool(cmd_low and ("sudo " in cmd_low or cmd_low.startswith("sudo\t")))
+
+
+def _cred_priv_suffix(event: NormalizedEvent) -> str:
+    blob = f"{event.command_line} {event.target_path} {event.summary}".replace("\\", "/").lower()
+    if any(tok in blob for tok in _SENSITIVE_CRED_MARKERS):
+        return "|priv" if _is_privileged_user(event) else ""
+    return ""
+
+
+def _reg_value_feature_tag(
+    raw_val: str,
+    target_path: str,
+    *,
+    host: str = "",
+    user: str = "",
+    host_pattern: re.Pattern[str] | None = None,
+) -> str:
+    val = (raw_val or "").strip()
+    is_excl = "exclusions" in (target_path or "").replace("/", "\\").lower()
+    if not val:
+        return "excl:empty" if is_excl else "empty"
+    m_dw = _REG_VAL_DWORD_RE.search(val)
+    if m_dw:
+        hex_a, hex_b, dec_c = m_dw.groups()
+        try:
+            num = int(hex_a or hex_b, 16) if (hex_a or hex_b) else int(dec_c, 10)
+        except ValueError:
+            num = -1
+        tag = f"num:{num}" if num in {0, 1, 2, 3, 4} else "num:other"
+        return f"excl+{tag}" if is_excl else tag
+    tags: list[str] = []
+    if _REG_VAL_LOLBIN_RE.search(val):
+        tags.append("lolbin")
+    if _REG_VAL_SCRIPT_RE.search(val):
+        tags.append("script")
+    if _REG_VAL_EXEC_RE.search(val):
+        tags.append("exec_std" if _REG_VAL_STD_EXEC_RE.search(val) else "exec_other")
+    if _REG_VAL_TEMP_PATH_RE.search(val):
+        tags.append("temp")
+    if is_excl:
+        norm_v = normalize_text(val, host=host, user=user, max_len=60, host_pattern=host_pattern)
+        tags.append(f"excl:{norm_v}" if norm_v else "excl")
+    if tags:
+        return "+".join(tags)
+    return "str"
 
 
 def _norm_domain(domain: str) -> str:
@@ -369,9 +457,11 @@ def build_template_key(
     def _nt(val: str, max_len: int, *, use_hp: bool = False) -> str:
         return normalize_text(val, host=h, user=u, max_len=max_len, host_pattern=hp if use_hp else None)
 
+    priv_sfx = _cred_priv_suffix(event)
+
     if src == "ecar":
         if et == "eCAR:PROCESS:CREATE":
-            return f"ecar:pc|{_nt(event.image_path, 120)}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
+            return f"ecar:pc|{_nt(event.image_path, 120)}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}{priv_sfx}"
         if et == "eCAR:MODULE:LOAD":
             img_low = event.image_path.replace("\\", "/").lower()
             tgt_low = event.target_path.replace("\\", "/").lower()
@@ -382,32 +472,42 @@ def build_template_key(
                 return None
             return f"ecar:ml|{_nt(event.image_path, 120)}|{_nt(event.target_path, 140)}"
         if et.startswith("eCAR:FILE:"):
-            return f"ecar:f:{event.action.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 150)}"
+            return f"ecar:f:{event.action.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 150)}{priv_sfx}"
         if et == "eCAR:FLOW:CONNECT":
             dcls = ip_class(event.dst_ip)
             dp = _port_bucket(event.dst_port)
             return f"ecar:fl|{_nt(event.image_path, 100)}|{_nt(event.command_line, 120, use_hp=True)}|{dcls}:{dp}"
         if et.startswith("eCAR:REGISTRY:"):
-            return f"ecar:rg:{event.action.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 150)}"
+            raw_rv = str(event.extra.get("Details") or event.extra.get("registry_value") or event.extra.get("value") or "").strip()
+            rv_sfx = (
+                f"|{_reg_value_feature_tag(raw_rv, event.target_path, host=h, user=u, host_pattern=hp)}"
+                if raw_rv
+                else ""
+            )
+            return f"ecar:rg:{event.action.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 150)}{rv_sfx}"
         if et == "eCAR:USER_SESSION:LOGIN":
             scls = ip_class(event.src_ip)
             lt = str(event.extra.get("logon_type", ""))
             out = str(event.extra.get("outcome", "")).lower()
             return f"ecar:login|{scls}|{lt}|{out}"
         acc = str(event.extra.get("granted_access") or event.extra.get("access_mask") or "").lower()
-        return f"ecar:{et.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 120)}|{acc}"
+        return f"ecar:{et.lower()}|{_nt(event.image_path, 100)}|{_nt(event.target_path, 120)}|{acc}{priv_sfx}"
 
     if src == "sysmon":
         eid = event.action
         img = _nt(event.image_path, 120)
         if eid == "1":
-            return f"sys:1|{img}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
+            return f"sys:1|{img}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}{priv_sfx}"
         if eid == "3":
             return f"sys:3|{img}|{ip_class(event.dst_ip)}:{_port_bucket(event.dst_port)}"
         if eid == "4":
             st = str(event.extra.get("State") or "").strip().lower()
             return f"sys:4|{st}"
-        if eid in {"7", "8", "11", "12", "13", "14"}:
+        if eid == "13":
+            raw_det = str(event.extra.get("Details") or event.extra.get("registry_value") or event.extra.get("value") or "")
+            val_tag = _reg_value_feature_tag(raw_det, event.target_path, host=h, user=u, host_pattern=hp)
+            return f"sys:13|{img}|{_nt(event.target_path, 150)}|{val_tag}"
+        if eid in {"7", "8", "11", "12", "14"}:
             return f"sys:{eid}|{img}|{_nt(event.target_path, 150)}"
         if eid == "10":
             acc = str(event.extra.get("GrantedAccess", "")).lower()
@@ -428,7 +528,7 @@ def build_template_key(
         chan_pfx = "sec" if et_prefix == "WinSec" else (et_prefix.lower() or "win")
         if chan_pfx == "sec":
             if eid == "4688":
-                return f"sec:4688|{_nt(event.image_path, 120)}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
+                return f"sec:4688|{_nt(event.image_path, 120)}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}{priv_sfx}"
             if eid in {"4624", "4625", "4648"}:
                 scls = ip_class(event.src_ip)
                 lt = str(event.extra.get("LogonType", ""))
@@ -514,15 +614,15 @@ def build_template_key(
 
     if src == "syslog":
         prog = event.action.lower()
-        return f"syslog|{prog}|{_nt(event.summary, 160, use_hp=True)}"
+        return f"syslog|{prog}|{_nt(event.summary, 160, use_hp=True)}{priv_sfx}"
 
     if src == "auditd":
-        return f"auditd|{event.action.lower()}|{_nt(event.image_path, 100)}|{_nt(event.command_line or event.target_path, 140, use_hp=True)}"
+        return f"auditd|{event.action.lower()}|{_nt(event.image_path, 100)}|{_nt(event.command_line or event.target_path, 140, use_hp=True)}{priv_sfx}"
 
     if src == "bash_history":
-        return f"bash|{_nt(event.command_line, 180, use_hp=True)}"
+        return f"bash|{_nt(event.command_line, 180, use_hp=True)}{priv_sfx}"
 
-    return f"other|{src}|{_nt(event.summary, 140, use_hp=True)}"
+    return f"other|{src}|{_nt(event.summary, 140, use_hp=True)}{priv_sfx}"
 
 
 def hash_template(template_key: str) -> str:

@@ -81,7 +81,9 @@ def parse_zeek_record(
     rpc_endpoint = clean_str(raw.get("endpoint"))
     rpc_op = clean_str(raw.get("operation"))
     cipher = clean_str(raw.get("cipher"))
-    user = clean_str(raw.get("username") or raw.get("client"))
+    raw_client = clean_str(raw.get("client"))
+    client_user = "" if (zeek_stream == "ssh" or raw_client.lower().startswith("ssh-")) else raw_client
+    user = clean_str(raw.get("username") or client_user)
     action = clean_str(
         raw.get("method")
         or rpc_op

@@ -226,7 +226,7 @@ def select_diverse_evidence(
                 if _step_bucket(ev) not in used_steps:
                     gain += 2.4
                 if ev.host and ev.host.lower() not in used_hosts:
-                    gain += 1.8
+                    gain += 0.8
                 if ev.source_type not in used_sources:
                     gain += 1.5
                 if ev.event_type not in TERM_EVENT_TYPES:
@@ -238,7 +238,7 @@ def select_diverse_evidence(
                 else:
                     gain += 1.4
                 if anchor_ids and pid in anchor_ids:
-                    gain += 1.6 if not has_anchor else 0.4
+                    gain += 3.5 if not has_anchor else 0.4
                 if preferred_ids and pid in preferred_ids:
                     gain += 0.8
                 gain += max(0.0, 1.4 - 0.15 * idx)
@@ -550,7 +550,7 @@ def needs_ta_tiebreak(
     for ta in f0:
         has_exec_anchor = ta in HIGH_PRIOR_TACTICS and has_exec_events
         has_support = has_exec_anchor or (ta in rule_tactics) or bool(semantic_pool.get(ta))
-        if has_support:
+        if has_support or ta not in _STRICT_UNANCHORED_TAS:
             continue
         eq_0 = {
             _action_equiv_key(events_by_id[pid])
@@ -626,6 +626,7 @@ def aggregate_voted_tactics(
     borda_scores: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     pid_mentions: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     non_term_equiv_mentions: dict[str, dict[tuple[str, str, str, str], int]] = defaultdict(lambda: defaultdict(int))
+    non_term_cluster_mentions: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     unanchored_conf = max(min_general_conf, min_unanchored_conf)
     has_exec_events = bool(semantic_pool.get("TA0002"))
     has_family_info = len({f for f in (sample_families or ()) if f and f != "other"}) >= 2
@@ -653,6 +654,7 @@ def aggregate_voted_tactics(
             if conf >= unanchored_conf:
                 ta_high_conf_votes[ta] += 1
             seen_non_term_equivs: set[tuple[str, str, str, str]] = set()
+            seen_non_term_clusters: set[str] = set()
             for rank, pid in enumerate(llm_cands):
                 weight = 3.0 if rank == 0 else (2.0 if rank == 1 else (1.0 if rank == 2 else 0.5))
                 borda_scores[ta][pid] += weight
@@ -663,9 +665,13 @@ def aggregate_voted_tactics(
                     if eq_k not in seen_non_term_equivs:
                         seen_non_term_equivs.add(eq_k)
                         non_term_equiv_mentions[ta][eq_k] += 1
+                    cid = pid_to_cluster.get(pid) if pid_to_cluster else None
+                    if cid and cid not in seen_non_term_clusters:
+                        seen_non_term_clusters.add(cid)
+                        non_term_cluster_mentions[ta][cid] += 1
 
-    rule_vote_thresh = 1 if n_samples == 2 else max(2, math.ceil(n_samples * 0.4))
-    general_vote_thresh = 2 if n_samples == 2 else math.ceil(n_samples * 0.6)
+    rule_vote_thresh = max(2, math.ceil(n_samples * 0.4))
+    general_vote_thresh = max(2, math.ceil(n_samples * 0.6))
     unanchored_vote_thresh = 2 if n_samples in {2, 3} else max(general_vote_thresh, math.ceil(n_samples * 0.8))
 
     out: dict[str, list[str]] = {}
@@ -676,24 +682,32 @@ def aggregate_voted_tactics(
         confs_list = ta_confs.get(ta, [])
         avg_conf = sum(confs_list) / len(confs_list) if confs_list else 0.0
         max_same_non_term = max(non_term_equiv_mentions.get(ta, {}).values(), default=0)
+        max_same_cluster_non_term = max(non_term_cluster_mentions.get(ta, {}).values(), default=0)
+        has_non_term_evidence = max_same_non_term >= 1
+        high_conf_votes = ta_high_conf_votes.get(ta, 0)
         distinct_fams = len(ta_families.get(ta, ()))
         cross_family_ok = (not has_family_info) or (distinct_fams >= 2)
         if has_primary_rule or has_exec_anchor:
             passed = votes >= rule_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.82)
         elif has_support:
-            passed = votes >= general_vote_thresh or (n_samples == 2 and votes >= 1 and avg_conf >= 0.85)
+            passed = votes >= general_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.85)
         elif ta in _STRICT_UNANCHORED_TAS:
             passed = (
-                ta_high_conf_votes.get(ta, 0) >= unanchored_vote_thresh
+                high_conf_votes >= unanchored_vote_thresh
                 and cross_family_ok
-                and max_same_non_term >= 2
+                and has_non_term_evidence
                 and avg_conf >= 0.84
+                and (
+                    max_same_non_term >= 2
+                    or max_same_cluster_non_term >= 2
+                    or high_conf_votes >= 3
+                )
             )
         else:
             passed = (
-                ta_high_conf_votes.get(ta, 0) >= unanchored_vote_thresh
+                high_conf_votes >= unanchored_vote_thresh
                 and cross_family_ok
-                and max_same_non_term >= 2
+                and has_non_term_evidence
             )
         if not passed:
             continue
@@ -711,7 +725,7 @@ def aggregate_voted_tactics(
                 1 if (pid in events_by_id and events_by_id[pid].event_type in TERM_EVENT_TYPES) else 0,
                 -(
                     mentions_map[pid]
-                    + (0.45 if pid in prim_set else (0.25 if pid in rule_set else (0.10 if pid in sem_set else 0.0)))
+                    + (1.20 if pid in prim_set else (0.50 if pid in rule_set else (0.20 if pid in sem_set else 0.0)))
                 ),
                 -scores_map[pid],
                 0 if pid in prim_set else 1,

@@ -260,7 +260,10 @@ def parse_wazuh_json_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
     src_ip = normalize_ip(data.get("srcip") or data.get("src_ip") or agent.get("ip"))
     dst_ip = normalize_ip(data.get("dstip") or data.get("dst_ip"))
     user = clean_str(data.get("srcuser") or data.get("dstuser") or data.get("user"))
-    cmd = clean_str(data.get("command") or data.get("audit", {}).get("execve", {}).get("a0") if isinstance(data.get("audit"), dict) else data.get("command"))
+    audit_obj = data.get("audit")
+    execve_obj = audit_obj.get("execve") if isinstance(audit_obj, dict) else None
+    execve_a0 = execve_obj.get("a0") if isinstance(execve_obj, dict) else None
+    cmd = clean_str(data.get("command") or execve_a0)
     extra: dict[str, Any] = {}
     if rule_id:
         extra["rule_id"] = rule_id

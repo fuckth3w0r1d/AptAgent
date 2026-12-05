@@ -195,10 +195,10 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
     preexpand_clusters: list[EntityCluster] | None = None
     if not state.is_compact:
         preexpand_clusters = (
-            list(state.blindspot_lead_clusters[:3])
-            or list(state.triage.consensus_clusters[:3])
-            or list(state.strong_signal_clusters[:3])
-            or [c for cid in state.triage.lead_cluster_ids[:3] if (c := graph.get_cluster(cid)) is not None]
+            list(state.blindspot_lead_clusters[:4])
+            or list(state.triage.consensus_clusters[:4])
+            or list(state.strong_signal_clusters[:4])
+            or [c for cid in state.triage.lead_cluster_ids[:4] if (c := graph.get_cluster(cid)) is not None]
         ) or None
 
     preexpand_pids = (
@@ -217,14 +217,14 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         vote_guidance=vote_guidance,
         ledger=state.ledger,
         preexpand_clusters=preexpand_clusters,
-        max_preexpand_events=36,
+        max_preexpand_events=48,
         preexpand_pids=preexpand_pids,
     )
 
     if state.tier == 1:
         max_tool_turns = 3 if (state.remaining_seconds() >= 75.0 and state.remaining_budget() >= 0.20) else 2
     elif state.tier == 2:
-        max_tool_turns = 1
+        max_tool_turns = 2
     else:
         max_tool_turns = 0
     tool_turns = 0
@@ -248,8 +248,8 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         if rem_s <= 16.0 or state.remaining_budget() < 0.01:
             break
         effort = "none" if (did_turn0_retry and tool_turns == 0) else "low"
-        max_toks = 4096 if is_finalizing_turn else 3072
-        timeout_s = 75.0 if is_finalizing_turn else 65.0
+        max_toks = 6144 if is_finalizing_turn else 4096
+        timeout_s = 80.0 if is_finalizing_turn else 65.0
 
         res = router.call_structured(
             role="investigator",
@@ -301,7 +301,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                 is_finalizing_turn = True
                 continue
 
-            batch = toolbox.execute_batch(calls, max_calls=4, max_total_chars=10000)
+            batch = toolbox.execute_batch(calls, max_calls=4, max_total_chars=12000)
             _record_baseline_outputs(state, batch.rendered_text)
             _record_ledger_claims(state, data)
             tool_turns += 1
@@ -321,7 +321,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                     "content": f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n{turn_note}",
                 }
             )
-            messages = compact_messages(messages, ledger=state.ledger, max_total_chars=32000)
+            messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
             if tool_turns >= max_tool_turns:
                 is_finalizing_turn = True
             continue
@@ -359,7 +359,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                         {"tool": "inspect_cluster", "args": {"cluster_id": cid, "offset": 0, "limit": 24}}
                         for cid in target_cids
                     ]
-                    batch = toolbox.execute_batch(auto_calls, max_calls=len(auto_calls), max_total_chars=10000)
+                    batch = toolbox.execute_batch(auto_calls, max_calls=len(auto_calls), max_total_chars=12000)
                     tool_turns += 1
                     messages.append({"role": "assistant", "content": _serialize_turn(data)})
                     messages.append(
@@ -372,7 +372,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                             ),
                         }
                     )
-                    messages = compact_messages(messages, ledger=state.ledger, max_total_chars=32000)
+                    messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
                     is_finalizing_turn = True
                     continue
             state.proposal = InvestigationProposal(
@@ -418,7 +418,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                     {"tool": "inspect_cluster", "args": {"cluster_id": c.cluster_id, "offset": 0, "limit": per_limit}}
                     for c in expand_targets
                 ]
-                batch = toolbox.execute_batch(expand_calls, max_calls=len(expand_calls), max_total_chars=10000)
+                batch = toolbox.execute_batch(expand_calls, max_calls=len(expand_calls), max_total_chars=12000)
                 shown_comp = [cc.cluster_id for cc in companions[:2] if cc.cluster_id in basket.visible_cluster_ids]
                 comp_note = (
                     f" Note: {shown_comp} are additional same-host cluster(s) (include ONLY if part of the attack)."
@@ -441,7 +441,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                         ),
                     }
                 )
-                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=32000)
+                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
                 if tool_turns >= max_tool_turns:
                     is_finalizing_turn = True
                 continue
@@ -505,7 +505,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                         ),
                     }
                 )
-                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=32000)
+                messages = compact_messages(messages, ledger=state.ledger, max_total_chars=36000)
                 continue
 
         state.proposal = best_attack

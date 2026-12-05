@@ -25,6 +25,18 @@ _UNNAMED_DATA_RE = re.compile(r"<Data>([^<]+)</Data>")
 _USER_DATA_BLOCK_RE = re.compile(r"<UserData\b[^>]*>(.*?)</UserData>", re.DOTALL)
 _XML_LEAF_RE = re.compile(r"<(?:[\w.-]+:)?([A-Za-z_][\w.-]*)\b[^>]*>([^<]+)</(?:[\w.-]+:)?\1>")
 _URL_OR_PATH_RE = re.compile(r"(?:https?://[^\s<>\"']+|(?:[a-zA-Z]:\\|\\\\)[^\s<>\"']+)")
+_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _safe_channel_prefix(channel: str, provider: str) -> str:
+    raw = (channel.split("/", 1)[0] if channel else "") or provider
+    cleaned = raw.strip()
+    if cleaned.lower().startswith("microsoft-windows-"):
+        cleaned = cleaned[len("microsoft-windows-") :]
+    short = _NON_ALNUM_RE.sub("", cleaned)[:20]
+    if not short or short.lower() in {"sec", "security", "winsec"}:
+        return "WinEvt"
+    return f"WinEvt_{short}"
 
 
 def parse_windows_xml_record(
@@ -56,7 +68,7 @@ def parse_windows_xml_record(
     if resolved_source == "win_xml":
         if "sysmon" in chan_prov:
             resolved_source = "sysmon"
-        elif chan_low == "security":
+        elif chan_low == "security" or "security-auditing" in chan_prov:
             resolved_source = "win_security"
 
     data: dict[str, str] = {}
@@ -101,8 +113,10 @@ def parse_windows_xml_record(
         prefix = "WinApp"
     elif chan_low == "system":
         prefix = "WinSys"
-    else:
+    elif resolved_source == "win_security" or chan_low == "security" or "security-auditing" in chan_prov:
         prefix = "WinSec"
+    else:
+        prefix = _safe_channel_prefix(channel, provider)
     event_type = f"{prefix}:{event_id}" if event_id else prefix
 
     exec_pid_m = _EXEC_PID_RE.search(xml_text)
@@ -128,6 +142,7 @@ def parse_windows_xml_record(
         )
         ppid = _normalize_pid(data.get("ParentProcessId") or "")
 
+    is_rdp_auth = prefix == "WinTS" and event_id == "1149"
     user = clean_str(
         data.get("User")
         or data.get("SourceUser")
@@ -137,7 +152,7 @@ def parse_windows_xml_record(
         or data.get("TargetUser")
         or data.get("Detection User")
         or data.get("DetectionUser")
-        or data.get("Param1")
+        or (data.get("Param1") if is_rdp_auth else "")
     )
     image_path = clean_str(
         data.get("Image")
@@ -228,7 +243,7 @@ def parse_windows_xml_record(
         or data.get("IpAddress")
         or data.get("NetworkAddress")
         or data.get("Address")
-        or data.get("Param3")
+        or (data.get("Param3") if is_rdp_auth else "")
     )
     src_port = clean_str(data.get("SourcePort") or data.get("IpPort") or data.get("NetworkPort"))
     dst_ip = normalize_ip(data.get("DestinationIp") or data.get("DestAddress"))

@@ -40,9 +40,9 @@ def _b64_utf16le(script: str) -> str:
 
 class TestV13Features(unittest.TestCase):
     def test_v13_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v19")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v20")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v19")
+        self.assertEqual(cfg.analyzer, "aptagent_v20")
 
     def test_v13_core_witness_recall_and_container_isolation(self) -> None:
         graph = ScenarioEntityGraph("v13-witness")
@@ -210,11 +210,10 @@ class TestV13Features(unittest.TestCase):
         graph.ext_dom_total_hits["c2.evil-example.net"] = 1
 
         core, ambient = classify_process_events(graph, node, is_container=False)
-        for pid in ("c1", "f_bat", "rt_svc", "d_rare", "fl_445", "fl_135", "fl_eph"):
+        for pid in ("c1", "f_bat", "rt_svc", "d_rare", "fl_445", "fl_135", "fl_eph", "m_ntdll", "m_mscoreei", "m_ecar_kb"):
             self.assertIn(pid, core)
-        for pid in ("m_ntdll", "m_mscoreei", "m_ecar_kb", "f_cache"):
-            self.assertIn(pid, ambient)
-            self.assertNotIn(pid, core)
+        self.assertIn("f_cache", ambient)
+        self.assertNotIn("f_cache", core)
 
         core_cont, amb_cont = classify_process_events(graph, node, is_container=True)
         self.assertIn("fl_135", core_cont)
@@ -309,7 +308,7 @@ class TestV13Features(unittest.TestCase):
 
         sem_obf = build_semantic_ta_pool(["ps1"], events_by_id={"ps1": ev_exec}, rule_hits_by_id={"ps1": hits_exec})
         self.assertIn("TA0002", sem_obf)
-        self.assertNotIn("TA0005", sem_obf)
+        self.assertIn("TA0005", sem_obf)
         sem_amsi = build_semantic_ta_pool(["ps2"], events_by_id={"ps2": ev_amsi}, rule_hits_by_id={"ps2": hits_amsi})
         self.assertIn("TA0005", sem_amsi)
 

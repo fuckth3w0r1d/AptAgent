@@ -141,7 +141,7 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
     state.ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
     state.max_physical_ids = int(out_cfg.get("max_physical_ids", 260))
     state.max_clusters = int(ctx.config.harness.get("max_clusters_in_prompt", 75))
-    state.max_events = int(ctx.config.harness.get("max_events_in_adjudicator", 160))
+    state.max_events = int(ctx.config.harness.get("max_events_in_adjudicator", 180))
     state.rem_budget = max(0.0, float(ctx.scenario_budget_cny))
     state.scenario_deadline = (
         float(ctx.scenario_deadline)
@@ -214,13 +214,16 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
     state.toolbox = ForensicToolbox(graph, state.basket)
 
     state.deterministic_clusters = select_deterministic_clusters(graph)
-    state.checkpoint_prediction = emit_deterministic_prediction(
-        graph=graph,
-        ta_limit=state.ta_limit,
-        max_physical_ids=state.max_physical_ids,
-        deterministic_clusters=state.deterministic_clusters,
-    )
-    ctx.checkpoint_prediction = state.checkpoint_prediction
+    if ctx.checkpoint_prediction is not None:
+        state.checkpoint_prediction = ctx.checkpoint_prediction
+    else:
+        state.checkpoint_prediction = emit_deterministic_prediction(
+            graph=graph,
+            ta_limit=state.ta_limit,
+            max_physical_ids=state.max_physical_ids,
+            deterministic_clusters=state.deterministic_clusters,
+        )
+        ctx.checkpoint_prediction = state.checkpoint_prediction
 
     workers = max(1, int(ctx.config.scenario_workers))
     state.tier = ctx.budget.execution_tier(ctx.remaining_scenarios, scenario_workers=workers)

@@ -95,7 +95,6 @@ def attach_exec_pid_host_bridges(graph: ScenarioEntityGraph) -> None:
             host_pid,
             ev.timestamp,
             is_create=False,
-            image_hint=ev.image_path,
         )
         if pkey is not None and pkey in graph.procs:
             node = graph.procs[pkey]
@@ -349,10 +348,15 @@ def apply_smb_ad_and_slow_session_bridges(
             seed_by_host_user[(node.host, su)].append((ts, pkey))
             seed_by_user[su].append((ts, node.host, pkey))
 
+    bridged_zeek_uids: set[str] = set()
     for pid, ev in graph.events.items():
-        if ev.event_type not in _AD_AND_SHARE_BRIDGE_TYPES and ev.source_type not in {"zeek_smb_files", "zeek_smb_mapping", "zeek_dce_rpc"}:
+        is_zeek_smb_rpc = ev.source_type in {"zeek_smb_files", "zeek_smb_mapping", "zeek_dce_rpc"}
+        if ev.event_type not in _AD_AND_SHARE_BRIDGE_TYPES and not is_zeek_smb_rpc:
             continue
         if pid not in graph.novelty_scores and pid not in graph.rule_hits_by_id:
+            continue
+        if is_zeek_smb_rpc and ev.uid and ev.uid in bridged_zeek_uids:
+            claimed_event_ids.add(pid)
             continue
         snode = f"E:{pid}"
         if ev.src_ip and ip_class(ev.src_ip) == "int":
@@ -377,16 +381,52 @@ def apply_smb_ad_and_slow_session_bridges(
                             best_d = dist
                             best_k = pk
                     if best_k is not None:
-                        dsu.find(snode)
-                        dsu.union(snode, f"P:{best_k}")
+                        if is_zeek_smb_rpc:
+                            zuids: set[str] = set()
+                            if ev.uid:
+                                zuids.add(ev.uid)
+                            conn_uids = ev.extra.get("conn_uids")
+                            if isinstance(conn_uids, list):
+                                for cu in conn_uids:
+                                    s_cu = str(cu).strip()
+                                    if s_cu:
+                                        zuids.add(s_cu)
+                            if ev.object_id and ev.object_id in graph.zeek_fuid_to_uids:
+                                zuids.update(graph.zeek_fuid_to_uids[ev.object_id])
+                            if zuids:
+                                expanded_all: set[str] = set()
+                                target_node = graph.procs[best_k]
+                                for zuid in sorted(zuids):
+                                    target_node.zeek_uids.add(zuid)
+                                    bridged_zeek_uids.add(zuid)
+                                    znode = f"Z:{zuid}"
+                                    dsu.find(znode)
+                                    dsu.union(znode, f"P:{best_k}")
+                                    for zpid in graph._expand_zeek_uid(zuid):
+                                        claimed_event_ids.add(zpid)
+                                        expanded_all.add(zpid)
+                                if pid not in expanded_all:
+                                    dsu.find(snode)
+                                    dsu.union(snode, f"P:{best_k}")
+                            else:
+                                dsu.find(snode)
+                                dsu.union(snode, f"P:{best_k}")
+                        else:
+                            dsu.find(snode)
+                            dsu.union(snode, f"P:{best_k}")
                         claimed_event_ids.add(pid)
-                        if ev.host and not graph.is_sensor_host(ev.host) and ev.host != src_h:
+                        dst_h = ""
+                        if ev.host and not graph.is_sensor_host(ev.host):
+                            dst_h = graph.resolve_host_name(ev.host)
+                        elif ev.dst_ip and ip_class(ev.dst_ip) == "int":
+                            dst_h = graph.resolve_ip_host(ev.dst_ip, ev.timestamp)
+                        if dst_h and not graph.is_sensor_host(dst_h) and dst_h != src_h:
                             slow_links.append(
                                 {
                                     "src_host": src_h,
-                                    "dst_host": ev.host,
+                                    "dst_host": dst_h,
                                     "type": "smb_ad_bridge",
-                                    "indicator": f"{src_h}->{ev.host}:{ev.event_type}",
+                                    "indicator": f"{src_h}->{dst_h}:{ev.event_type}",
                                 }
                             )
         if ev.event_type in {"WinSec:4662", "WinSec:4720", "WinSec:4728", "WinSec:4732", "WinSec:4756", "WinSec:1102"} and ev.timestamp is not None:

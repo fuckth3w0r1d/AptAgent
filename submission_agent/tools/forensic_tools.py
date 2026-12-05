@@ -110,6 +110,19 @@ def _parse_ts(value: float | int | str | None) -> float | None:
         return None
 
 
+def _cline_matches_path(field_prefix: str, need: str, cline: str) -> bool:
+    if need in cline:
+        return True
+    if len(cline) < 355:
+        return False
+    pos = cline.find(field_prefix)
+    if pos >= 0:
+        seg = cline[pos + len(field_prefix) :]
+        return " | " not in seg and len(seg) >= 6 and need.startswith(seg)
+    base = need.rsplit("/", 1)[-1]
+    return bool(base and len(base) >= 3 and base in cline)
+
+
 def _format_match_facets(graph: ScenarioEntityGraph, pids: list[str]) -> str:
     host_c: Counter[str] = Counter()
     src_c: Counter[str] = Counter()
@@ -267,23 +280,23 @@ class ForensicToolbox:
         self.registry.register(
             ToolSpec(
                 name="search_host_timeline",
-                signature='search_host_timeline(host, center_ts, window_seconds=180, keyword="", source_type="", limit=25)',
+                signature='search_host_timeline(host, center_ts, window_seconds=600, keyword="", source_type="", limit=35)',
                 description="Retrieve chronological events on a host around a timestamp from both graph and full zero-loss telemetry store.",
                 handler=lambda a: self.search_host_timeline(
                     host=str(a.get("host") or ""),
                     center_ts=a.get("center_ts", a.get("timestamp")),
-                    window_seconds=int(a.get("window_seconds", 180) or 180),
+                    window_seconds=int(a.get("window_seconds", 600) or 600),
                     keyword=str(a.get("keyword") or ""),
                     source_type=str(a.get("source_type") or ""),
-                    limit=int(a.get("limit", 25) or 25),
+                    limit=int(a.get("limit", 35) or 35),
                 ),
                 key_normalizer=lambda a: {
                     "host": self._resolve_host_key(str(a.get("host") or "")),
                     "center_ts": str(a.get("center_ts", a.get("timestamp")) or "").strip().lower(),
-                    "window_seconds": max(10, min(1800, int(a.get("window_seconds", 180) or 180))),
+                    "window_seconds": max(10, min(1800, int(a.get("window_seconds", 600) or 600))),
                     "keyword": str(a.get("keyword") or "").strip().lower(),
                     "source_type": str(a.get("source_type") or "").strip().lower(),
-                    "limit": max(1, min(30, int(a.get("limit", 25) or 25))),
+                    "limit": max(1, min(35, int(a.get("limit", 35) or 35))),
                 },
             )
         )
@@ -382,6 +395,19 @@ class ForensicToolbox:
             return ""
         if q in self.events_by_host:
             return q
+        is_ipv4 = "." in q and q.replace(".", "").isdigit()
+        if is_ipv4:
+            ip_host = self.graph.resolve_ip_host(q).strip().lower()
+            if ip_host:
+                q = self.graph.resolve_host_name(ip_host) or ip_host
+                if q in self.events_by_host:
+                    return q
+                is_ipv4 = "." in q and q.replace(".", "").isdigit()
+        if is_ipv4:
+            for h in self.graph.store.hosts:
+                if h == q:
+                    return h
+            return q
         short = q.split(".", 1)[0]
         if short in self.events_by_host:
             return short
@@ -392,6 +418,16 @@ class ForensicToolbox:
             if h == short or short in h:
                 return h
         return q
+
+    def _host_matches(self, h_q: str, cand_host: str) -> bool:
+        if not h_q:
+            return True
+        ch = (cand_host or "").strip().lower()
+        if not ch:
+            return False
+        if "." in h_q and h_q.replace(".", "").isdigit():
+            return ch == h_q or self.graph.resolve_host_name(ch) == h_q
+        return h_q in ch or self.graph.resolve_host_name(ch) == h_q
 
     def inspect_cluster(
         self,
@@ -448,14 +484,14 @@ class ForensicToolbox:
         keyword: str = "",
         limit: int = 25,
     ) -> tuple[str, int, int]:
-        h_q = (host or "").strip().lower().split(".", 1)[0]
+        h_q = self._resolve_host_key(host)
         m_q = (modality or "").strip().lower()
         k_q = (keyword or "").strip().lower()
         lim = max(1, min(25, int(limit)))
 
         matched = []
         for c in self.graph.clusters:
-            if h_q and not any(h_q in ch.lower() for ch in c.hosts):
+            if h_q and not any(self._host_matches(h_q, ch) for ch in c.hosts):
                 continue
             if m_q and not any(m_q in cm.lower() for cm in c.modalities):
                 continue
@@ -493,13 +529,13 @@ class ForensicToolbox:
         if len(ind) < 3:
             return "search_indicator error: indicator must be at least 3 characters.", 0, 0
         q = ind.lower()
-        h_q = (host or "").strip().lower().split(".", 1)[0]
+        h_q = self._resolve_host_key(host)
         lim = max(1, min(35, int(max_results)))
 
         hits: list[tuple[float, float, str]] = []
         seen_pids: set[str] = set()
         for pid, ev in self.graph.events.items():
-            if h_q and h_q not in ev.host.lower():
+            if h_q and not self._host_matches(h_q, ev.host):
                 continue
             matched_field = (
                 q in ev.src_ip.lower()
@@ -567,10 +603,10 @@ class ForensicToolbox:
         *,
         host: str,
         center_ts: float | int | str,
-        window_seconds: int = 180,
+        window_seconds: int = 600,
         keyword: str = "",
         source_type: str = "",
-        limit: int = 25,
+        limit: int = 35,
     ) -> tuple[str, int, int]:
         h_key = self._resolve_host_key(host)
         ts_val = _parse_ts(center_ts)
@@ -578,7 +614,7 @@ class ForensicToolbox:
             return f"search_host_timeline error: invalid center_ts={center_ts!r}.", 0, 0
 
         win = max(10, min(1800, int(window_seconds)))
-        lim = max(1, min(30, int(limit)))
+        lim = max(1, min(35, int(limit)))
         k_q = (keyword or "").strip().lower()
         s_q = (source_type or "").strip().lower()
 
@@ -848,7 +884,7 @@ class ForensicToolbox:
         tgt_q = (target_path or "").strip().replace("\\", "/").lower()
         ip_q = (dst_ip or "").strip().lower()
         dom_q = (domain or "").strip().lower().rstrip(".")
-        h_q = (host or "").strip().lower().split(".", 1)[0]
+        h_q = self._resolve_host_key(host)
         if not (img_q or tgt_q or ip_q or dom_q):
             return (
                 "get_entity_baseline error: provide at least one of image_path, target_path, dst_ip, or domain.",
@@ -872,7 +908,7 @@ class ForensicToolbox:
         matched_count = 0
 
         for pid, ev in self.graph.events.items():
-            if h_q and h_q not in (ev.host or "").lower():
+            if h_q and not self._host_matches(h_q, ev.host):
                 continue
             ev_img = (ev.image_path or "").replace("\\", "/").lower()
             ev_tgt = (ev.target_path or "").replace("\\", "/").lower()
@@ -931,10 +967,15 @@ class ForensicToolbox:
                 tgt_need = tgt_q[:120]
                 filtered_slots: list[int] = []
                 for slot in s_slots:
-                    cline = self.graph.store.compact_lines[slot].replace("\\", "/").lower()
-                    if img_need and img_need not in cline:
+                    spid = self.graph.store.pids[slot]
+                    if spid in self.graph.events:
+                        if spid in seen_baseline_pids:
+                            filtered_slots.append(slot)
                         continue
-                    if tgt_need and tgt_need not in cline:
+                    cline = self.graph.store.compact_lines[slot].replace("\\", "/").lower()
+                    if img_need and not _cline_matches_path("img=", img_need, cline):
+                        continue
+                    if tgt_need and not _cline_matches_path("tgt=", tgt_need, cline):
                         continue
                     if ip_q and ip_q not in cline:
                         continue
@@ -973,7 +1014,7 @@ class ForensicToolbox:
             if v
         )
         lines = [
-            f"get_entity_baseline({q_desc}) | graph_matches={matched_count}, full_store_matches={max(matched_count, store_matches)}"
+            f"get_entity_baseline({q_desc}) | graph_matches={matched_count}, full_store_matches={max(matched_count, store_matches, len(seen_baseline_pids))}"
         ]
         if host_counts:
             lines.append("  hosts: " + ", ".join(f"{h}:{n}" for h, n in host_counts.most_common(6)))
@@ -1024,7 +1065,7 @@ class ForensicToolbox:
                 b_parts.append(f"image_prior_df={baseline.prior_image_df.get(top_ih, 0)}")
                 fam_hint = next(iter(families), "")
                 b_parts.append(
-                    f"is_novel_image={baseline.is_novel_image(sc_name, top_ih, source_family=fam_hint)}"
+                    f"is_novel_image={baseline.is_novel_image(sc_name, top_ih, source_family=fam_hint, image_path=image_path)}"
                 )
             elif tpl_hashes:
                 top_th = tpl_hashes.most_common(1)[0][0]

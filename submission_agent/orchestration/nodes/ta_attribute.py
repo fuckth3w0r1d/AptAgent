@@ -37,7 +37,9 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
     rem_b = state.remaining_budget()
     if router is None or not state.can_use_llm:
         primary_count = 0
-    elif rem_s > 40.0 and rem_b >= 0.04:
+    elif rem_s > 45.0 and rem_b >= 0.06:
+        primary_count = 3
+    elif rem_s > 35.0 and rem_b >= 0.04:
         primary_count = 2
     elif rem_s >= 20.0 and rem_b >= 0.012:
         primary_count = 1
@@ -57,10 +59,10 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             attack_summary=attack_summary,
             pid_to_clusters=toolbox.pid_to_clusters,
             ledger_summary=objective_context,
-            max_events=64,
+            max_events=140,
         )
 
-        use_strong = state.tier == 1 and rem_b >= 0.24 and rem_s >= 50.0
+        use_strong = state.tier == 1 and rem_b >= 0.28 and rem_s >= 50.0
         primary_panel = router.pick_diverse_panel(
             "ta_specialist",
             count=primary_count,
@@ -105,6 +107,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                     allow_fallback=True,
                     allow_repair=True,
                     exclude_families=exclude_families,
+                    strong_tier=use_strong,
                 )
                 state.record_llm_usage(
                     res.cost_cny,
@@ -141,17 +144,21 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 sample_outputs.append(val)
                 sample_families.append(fam)
 
-        need_tiebreak = primary_count >= 2 and needs_ta_tiebreak(
-            sample_outputs,
-            sample_families=sample_families,
-            alias_to_pid=basket.alias_to_pid,
-            confirmed_ids=confirmed_ids,
-            events_by_id=graph.events,
-            rule_hits_by_id=graph.rule_hits_by_id,
-            min_high_prior_conf=min_hp,
-            min_general_conf=min_gen,
-            min_unanchored_conf=min_unanch,
-        )
+        distinct_valid_fams = len({f for f in sample_families if f and f != "other"})
+        if primary_count >= 3:
+            need_tiebreak = len(sample_outputs) < 2 or distinct_valid_fams < 2
+        else:
+            need_tiebreak = primary_count >= 2 and needs_ta_tiebreak(
+                sample_outputs,
+                sample_families=sample_families,
+                alias_to_pid=basket.alias_to_pid,
+                confirmed_ids=confirmed_ids,
+                events_by_id=graph.events,
+                rule_hits_by_id=graph.rule_hits_by_id,
+                min_high_prior_conf=min_hp,
+                min_general_conf=min_gen,
+                min_unanchored_conf=min_unanch,
+            )
 
         if need_tiebreak and state.remaining_seconds() >= 25.0 and state.remaining_budget() >= 0.02:
             used_ta_fams = {f for f in sample_families if f and f != "other"}
@@ -167,7 +174,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                 family_sequence=tb_fam_seq,
                 exclude_families=tb_excl_fams,
             )
-            if not tb_panel:
+            if not tb_panel and len(sample_outputs) < 2:
                 tb_panel = router.pick_diverse_panel(
                     "ta_specialist",
                     count=1,
@@ -212,7 +219,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             pid_to_cluster=pid_to_cluster,
             sample_families=sample_families,
         )
-        ta_source = f"cascade_{len(sample_outputs)}of{primary_count + (1 if tiebreak_ran else 0)}"
+        ta_source = f"panel_{len(sample_outputs)}of{primary_count + (1 if tiebreak_ran else 0)}"
     else:
         ta_map = build_deterministic_tactics(
             confirmed_ids,

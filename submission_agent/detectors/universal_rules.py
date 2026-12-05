@@ -186,9 +186,8 @@ BG_SUPPRESSIBLE_RULES = frozenset(
     {
         "CRED_ASREP_ROAST_4768",
         "CRED_KERBEROAST_RC4",
-        "CRED_SHADOW_ACCESS",
         "CRED_AUTH_BRUTEFORCE",
-        "DEFENDER_THREAT_ALERT",
+        "CRED_SHADOW_ACCESS",
         "EVASION_USER_PATH_DLL_LOAD",
         "EVASION_SYSTEM_BIN_WRITE",
         "EVASION_TOOL_CLEANUP",
@@ -196,7 +195,6 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "EXFIL_HTTP_POST_UPLOAD",
         "EXFIL_HIGH_RATIO_EXT_UPLOAD",
         "EXFIL_WEBDAV_OR_PS_UPLOAD",
-        "IMPAIR_AUDIT_POLICY_4719",
         "IMPAIR_DEFENDER_CONFIG_CHANGE",
         "IMPAIR_DEFENDER_REG_EXCLUSION",
         "IMPAIR_LOGGING_SERVICE_WEAK",
@@ -205,22 +203,17 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "INIT_SUSPICIOUS_EXT_SMTP",
         "DISCOVERY_RECON_TOOLS",
         "LATERAL_WINRM_SESSION",
-        "LATERAL_WMI_WINRM_CHILD",
-        "LATERAL_WMI_CHILD",
         "LATERAL_DCOM_CHILD",
-        "LATERAL_NAMED_PIPE",
         "LATERAL_DCERPC_REMOTE_EXEC",
         "PERSIST_AD_PRIV_GROUP",
         "PERSIST_NEW_USER_4720",
         "PERSIST_REGISTRY_RUN",
         "PERSIST_RARE_SCHTASK_4698",
         "PERSIST_RARE_WIN_SERVICE",
-        "PERSIST_WMI_CONSUMER_CHILD",
         "PRIV_AD_LDAP_ABUSE",
         "COLLECT_ARCHIVE_SENSITIVE",
         "C2_DNS_TUNNEL_SUSPICIOUS",
         "C2_BITS_EXTERNAL_TRANSFER",
-        "C2_SUSPICIOUS_PORT",
         "EXEC_LINUX_SUDO_REMOTE_FETCH",
         "RECON_WEB_SCAN_BURST",
         "RECON_NET_SCAN_BURST",
@@ -1095,8 +1088,8 @@ def _eval_network_and_web_rules(event: NormalizedEvent) -> list[CandidateHit] | 
         if src == "zeek_http" and event.action.upper() in {"POST", "PUT"} and ip_class(event.dst_ip) == "ext":
             req_len = safe_int(event.extra.get("request_body_len"))
             is_infra_dom = bool(event.domain and is_benign_infra_domain(event.domain))
-            if req_len >= 500_000 and not is_infra_dom:
-                out.append(_hit(event, "EXFIL_HTTP_POST_UPLOAD", 0.80, ("TA0010",), f"Large external HTTP {event.action.upper()} upload ({req_len} bytes) to {event.dst_ip}:{event.dst_port}"))
+            if req_len >= 100_000 and not is_infra_dom:
+                out.append(_hit(event, "EXFIL_HTTP_POST_UPLOAD", 0.84, ("TA0010",), f"Large external HTTP {event.action.upper()} upload ({req_len} bytes) to {event.dst_ip}:{event.dst_port}"))
         return out
 
     if src == "zeek_files":
@@ -1197,7 +1190,7 @@ def _eval_process_creation_rules(event: NormalizedEvent) -> list[CandidateHit]:
         if not is_benign_winrm_wrapper:
             hits.append(_hit(event, "LATERAL_WMI_WINRM_CHILD", 0.88, ("TA0008", "TA0002"), f"Remote WinRM host (wsmprovhost.exe) spawned shell: {event.image_path}"))
     elif pimg_base == "wmiprvse.exe" and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe"}:
-        hits.append(_hit(event, "LATERAL_WMI_CHILD", 0.85, ("TA0002", "TA0008"), f"WMI provider host (wmiprvse.exe) spawned shell: {event.image_path}"))
+        hits.append(_hit(event, "LATERAL_WMI_CHILD", 0.86, ("TA0002", "TA0008"), f"WMI provider host (wmiprvse.exe) spawned shell: {event.image_path}"))
     elif pimg_base == "mmc.exe" and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "mshta.exe"}:
         hits.append(_hit(event, "LATERAL_DCOM_CHILD", 0.84, ("TA0008", "TA0002"), f"DCOM host (mmc.exe) spawned shell/script: {event.image_path}"))
     elif pimg_base == "scrcons.exe" and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "mshta.exe"}:
@@ -1238,7 +1231,12 @@ def _eval_command_rules(event: NormalizedEvent, cmd_text: str) -> list[Candidate
             return hits
         script_text = str(event.extra.get("ScriptBlockText") or cmd_text)
         if any(pat.search(script_text) for pat in _PS4104_PATTERNS):
-            ps_tactics = ("TA0002", "TA0005") if _PS_EVASION_RE.search(script_text) else ("TA0002",)
+            ps_tactics = (
+                ("TA0002", "TA0005")
+                if _PS_EVASION_RE.search(script_text)
+                and not is_benign_ops_ps_wrapper(event, script_text.lower())
+                else ("TA0002",)
+            )
             hits.append(_hit(event, "EXEC_PS4104_MALICIOUS_SCRIPT", 0.93, ps_tactics, f"Suspicious PowerShell 4104 script block: {script_text[:100]}"))
 
     if (
@@ -1325,7 +1323,8 @@ def _eval_named_pipe_rules(event: NormalizedEvent) -> list[CandidateHit]:
     if any(sig in pipe_low for sig in ("msagent_", "msse-", "postex_", "mojo.5688.8052.183894939787088877")):
         return [_hit(event, "C2_SUSPICIOUS_NAMED_PIPE", 0.84, ("TA0011", "TA0005"), f"Suspicious C2 named pipe: {pipe_low[:100]}")]
     if img_base != "system" and any(sig in pipe_low for sig in ("psexesvc", "remcom_communicat", "csexecsvc", "paexec")):
-        return [_hit(event, "LATERAL_NAMED_PIPE", 0.82, ("TA0008",), f"Lateral remote-execution named pipe: {pipe_low[:100]}")]
+        pipe_score = 0.86 if any(sig in pipe_low for sig in ("psexesvc", "paexec", "csexecsvc")) else 0.82
+        return [_hit(event, "LATERAL_NAMED_PIPE", pipe_score, ("TA0008",), f"Lateral remote-execution named pipe: {pipe_low[:100]}")]
     return []
 
 
@@ -1401,7 +1400,11 @@ def evaluate_universal_rules(event: NormalizedEvent) -> list[CandidateHit]:
         return pipe_hits
 
     hits = pipe_hits + _eval_process_creation_rules(event)
-    cmd_text = event.command_line or event.summary
+    cmd_text = (
+        event.command_line
+        or (str(event.extra.get("ScriptBlockText") or "") if event.event_type == "WinPS:4104" else "")
+        or event.summary
+    )
     if cmd_text:
         hits.extend(_eval_command_rules(event, cmd_text))
     return hits

@@ -17,8 +17,12 @@ logger = get_logger("aptagent.orchestration.triage")
 def _select_triage_k(state: InvestigationState) -> int:
     rem_s = state.remaining_seconds()
     rem_b = state.remaining_budget()
-    if rem_s > 65.0 and rem_b >= 0.06:
+    if state.tier == 1 and rem_s > 65.0 and rem_b >= 0.08:
+        return 4
+    if state.tier <= 2 and rem_s > 50.0 and rem_b >= 0.06:
         return 3
+    if state.tier <= 3 and rem_s > 35.0 and rem_b >= 0.03:
+        return 2
     return 1
 
 
@@ -42,34 +46,62 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         pid_to_clusters=toolbox.pid_to_clusters,
         max_compact_events=min(state.max_events, 120),
         shuffle_tail_seed=None,
-        fixed_head=45,
+        fixed_head=35,
         supplemental_focus=False,
     )
+    slot_messages: list[list[dict[str, str]]] = []
+    for idx in range(k):
+        if idx < 2 or state.is_compact:
+            slot_messages.append(shared_msgs)
+        else:
+            slot_messages.append(
+                build_triage_messages(
+                    graph=graph,
+                    basket=basket,
+                    initial_clusters=state.initial_clusters,
+                    is_compact=False,
+                    pid_to_clusters=toolbox.pid_to_clusters,
+                    max_compact_events=min(state.max_events, 120),
+                    shuffle_tail_seed=100 + idx,
+                    fixed_head=35,
+                    supplemental_focus=False,
+                )
+            )
 
+    fam_seq = (
+        [FAMILY_DEEPSEEK, FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
+        if k >= 4
+        else [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
+    )
     panel = router.pick_diverse_panel(
         "triage",
         count=k,
         strong_tier=False,
-        family_sequence=[FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM],
+        family_sequence=fam_seq,
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 65.0,
+        time.monotonic() + 75.0,
     )
     valid_cids = set(basket.visible_cluster_ids)
 
     def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
         mdl = panel[slot_idx] if slot_idx < len(panel) else None
         fam = model_family(mdl or "")
-        eff = "none" if fam == FAMILY_DEEPSEEK else "low"
-        max_toks = 1536 if eff == "none" else 3072
-        wait_cap = 32.0 if "glm-5.3-flash" in (mdl or "").lower() else 55.0
-        est_c = router.estimate_call_cost(mdl, shared_msgs, effort=eff, max_tokens=max_toks) if mdl else 0.02
+        if fam == FAMILY_DEEPSEEK:
+            eff = "none"
+            max_toks = 2048
+        else:
+            eff = "low"
+            max_toks = 4096
+        slot_msgs = slot_messages[slot_idx] if slot_idx < len(slot_messages) else shared_msgs
+        wait_cap = 48.0 if "glm-5.3-flash" in (mdl or "").lower() else 58.0
+        est_c = router.estimate_call_cost(mdl, slot_msgs, effort=eff, max_tokens=max_toks) if mdl else 0.02
         slot_reserve = state.reserve_up_to(est_c)
         try:
             res = router.call_structured(
                 role="triage",
-                messages=shared_msgs,
+                messages=slot_msgs,
                 model=mdl,
                 effort_override=eff,
                 max_tokens_override=max_toks,
@@ -134,7 +166,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         state.triage = TriageOutcome(status="failed")
         return state
 
-    is_attack = attack_votes >= 2 if total_valid >= 2 else attack_votes >= 1
+    is_attack = attack_votes >= 2 if k >= 2 else attack_votes >= 1
     if not is_attack:
         all_leads = [
             cid
@@ -144,7 +176,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
             )
         ]
         avg_b = sum(benign_confs) / len(benign_confs) if benign_confs else 0.85
-        min_valid_fast = min(k, 2)
+        min_valid_fast = min(k, 3)
         if state.strong_signal_clusters or attack_votes >= 1 or total_valid < min_valid_fast:
             state.triage = TriageOutcome(
                 status="benign_strong_check",

@@ -6,7 +6,6 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from submission_agent.env.baseline import source_family
-from submission_agent.env.models import cluster_core_ids
 from submission_agent.schema import NormalizedEvent
 
 if TYPE_CHECKING:
@@ -22,6 +21,22 @@ _CMD_LATERAL_RULES = frozenset(
         "LATERAL_DCERPC_REMOTE_EXEC",
     }
 )
+
+
+_ENDPOINT_FAMILIES = frozenset({"sysmon", "win_security", "ecar", "win_xml", "auditd", "bash_history", "syslog"})
+_NETWORK_FAMILIES = frozenset({"zeek", "ids_alert", "network"})
+_WEB_FAMILIES = frozenset({"web_access", "web_error"})
+
+
+def _cohesion_signal_domain(src_type: str) -> str:
+    fam = source_family(src_type)
+    if fam in _ENDPOINT_FAMILIES:
+        return "endpoint"
+    if fam in _NETWORK_FAMILIES:
+        return "network"
+    if fam in _WEB_FAMILIES:
+        return "web"
+    return fam or "other"
 
 
 def filter_host_cohesion(
@@ -43,8 +58,11 @@ def filter_host_cohesion(
             continue
         if graph.is_sensor_host(ev.host):
             sensor_events.append(ev)
-        else:
-            host_events[ev.host].append(ev)
+            continue
+        canon_h = graph.resolve_host_name(ev.host)
+        if not canon_h or graph.is_sensor_host(canon_h):
+            continue
+        host_events[canon_h].append(ev)
     if len(host_events) < 2:
         return list(pids), set()
 
@@ -63,7 +81,11 @@ def filter_host_cohesion(
         for h, evs in host_events.items()
     }
     for sev in sensor_events:
-        peer_hosts = graph._sensor_event_endpoint_hosts(sev) & set(host_events)
+        peer_hosts = {
+            ch
+            for raw_h in graph._sensor_event_endpoint_hosts(sev)
+            if (ch := graph.resolve_host_name(raw_h))
+        } & set(host_events)
         if not peer_hosts:
             continue
         s_hits = graph.rule_hits_by_id.get(sev.physical_id)
@@ -82,11 +104,14 @@ def filter_host_cohesion(
     linked = {h for h, s in strength.items() if s >= strong_score}
     pid_set = set(pids)
     for node in graph.procs.values():
-        if not node.has_novel_image or node.host not in host_events or node.host in linked:
+        if not node.has_novel_image or not node.host:
+            continue
+        node_h = graph.resolve_host_name(node.host)
+        if not node_h or node_h not in host_events or node_h in linked:
             continue
         proc_rule_max = max((h.score for h in node.rule_hits if h.physical_id in pid_set), default=0.0)
         if proc_rule_max >= 0.78:
-            linked.add(node.host)
+            linked.add(node_h)
 
     for h, evs in host_events.items():
         if h in linked or strength.get(h, 0.0) < 0.75:
@@ -99,7 +124,7 @@ def filter_host_cohesion(
             hits = graph.rule_hits_by_id.get(ev.physical_id, ())
             ev_r = max((hit.score for hit in hits), default=0.0)
             if ev_r >= 0.72:
-                sig_families.add(source_family(ev.source_type))
+                sig_families.add(_cohesion_signal_domain(ev.source_type))
                 for hit in hits:
                     if hit.score >= 0.72:
                         rule_ids_h.add(hit.rule_id)
@@ -111,7 +136,12 @@ def filter_host_cohesion(
                 has_rare_h = True
                 sig_families.add("network")
         for sev in sensor_events:
-            if h not in graph._sensor_event_endpoint_hosts(sev):
+            sev_hosts = {
+                ch
+                for raw_h in graph._sensor_event_endpoint_hosts(sev)
+                if (ch := graph.resolve_host_name(raw_h))
+            }
+            if h not in sev_hosts:
                 continue
             s_hits = graph.rule_hits_by_id.get(sev.physical_id, ())
             s_r = max((hit.score for hit in s_hits), default=0.0)
@@ -146,34 +176,19 @@ def filter_host_cohesion(
                 link_pairs.add((cb, ca))
 
     candidates = set(host_events)
-    host_has_anchor = set(linked)
-    for h, evs in host_events.items():
-        if h in host_has_anchor:
-            continue
-        if strength.get(h, 0.0) >= 0.72 or any(ev.physical_id in graph.novel_image_ids for ev in evs):
-            host_has_anchor.add(h)
 
     for lk in graph.slow_causal_host_links:
         sh = graph.resolve_host_name(str(lk.get("src_host", "")))
         dh = graph.resolve_host_name(str(lk.get("dst_host", "")))
         if (
-            not sh
-            or not dh
-            or sh == dh
-            or graph.is_sensor_host(sh)
-            or graph.is_sensor_host(dh)
-            or sh not in candidates
-            or dh not in candidates
+            sh
+            and dh
+            and sh != dh
+            and sh in candidates
+            and dh in candidates
+            and not graph.is_sensor_host(sh)
+            and not graph.is_sensor_host(dh)
         ):
-            continue
-        both_anchored = sh in host_has_anchor and dh in host_has_anchor
-        win_overlap = (
-            sh in windows
-            and dh in windows
-            and windows[sh][0] <= windows[dh][1]
-            and windows[dh][0] <= windows[sh][1]
-        )
-        if both_anchored or win_overlap:
             link_pairs.add((sh, dh))
             link_pairs.add((dh, sh))
 
@@ -182,17 +197,19 @@ def filter_host_cohesion(
         b = graph.cluster_by_id.get(str(lk.get("dst", "")))
         if a is None or b is None:
             continue
-        if not (set(cluster_core_ids(a)) & pid_set) or not (set(cluster_core_ids(b)) & pid_set):
-            continue
         hosts_a = [
             ca
             for raw_ha in a.hosts
-            if (ca := graph.resolve_host_name(raw_ha)) and not graph.is_sensor_host(ca)
+            if (ca := graph.resolve_host_name(raw_ha))
+            and ca in candidates
+            and not graph.is_sensor_host(ca)
         ]
         hosts_b = [
             cb
             for raw_hb in b.hosts
-            if (cb := graph.resolve_host_name(raw_hb)) and not graph.is_sensor_host(cb)
+            if (cb := graph.resolve_host_name(raw_hb))
+            and cb in candidates
+            and not graph.is_sensor_host(cb)
         ]
         for ha in hosts_a:
             for hb in hosts_b:
@@ -211,9 +228,10 @@ def filter_host_cohesion(
         if pair and pair[0] in candidates and pair[1] in candidates:
             link_pairs.add(pair)
             link_pairs.add((pair[1], pair[0]))
+        ev_h = graph.resolve_host_name(ev.host) if ev is not None and ev.host else ""
         if (
             ev is not None
-            and ev.host in candidates
+            and ev_h in candidates
             and ev.command_line
             and any(
                 h.rule_id in _CMD_LATERAL_RULES
@@ -222,9 +240,9 @@ def filter_host_cohesion(
         ):
             cmd_low = ev.command_line.lower()
             for eh, hpat in cand_word_pats:
-                if eh != ev.host and hpat.search(cmd_low):
-                    link_pairs.add((ev.host, eh))
-                    link_pairs.add((eh, ev.host))
+                if eh != ev_h and hpat.search(cmd_low):
+                    link_pairs.add((ev_h, eh))
+                    link_pairs.add((eh, ev_h))
 
     pair_index = (
         graph._lateral_pair_timestamps
@@ -315,10 +333,16 @@ def filter_host_cohesion(
             kept.append(pid)
             continue
         if graph.is_sensor_host(ev.host):
-            touched = graph._sensor_event_endpoint_hosts(ev)
+            touched = {
+                ch
+                for raw_h in graph._sensor_event_endpoint_hosts(ev)
+                if (ch := graph.resolve_host_name(raw_h))
+            }
             if touched & pruned_hosts and not touched & linked:
                 continue
             kept.append(pid)
-        elif ev.host in linked:
-            kept.append(pid)
+        else:
+            ev_h = graph.resolve_host_name(ev.host)
+            if not ev_h or ev_h in linked:
+                kept.append(pid)
     return kept, pruned_hosts

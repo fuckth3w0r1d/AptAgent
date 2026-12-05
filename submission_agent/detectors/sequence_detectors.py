@@ -275,8 +275,8 @@ class ZeekReconBurstDetector:
         if s_cls == "ext" and d_cls == "int" and dp >= 1024 and dp not in _RECON_SKIP_PORTS:
             self._ext_to_int[(ev.src_ip, ev.dst_ip)].append((ev.timestamp, dp, ev.physical_id))
         if dp < 1024 and dp not in _LOW_PORT_BURST_SKIP:
-            orig_b = safe_int(ev.extra.get("orig_bytes"))
-            resp_b = safe_int(ev.extra.get("resp_bytes"))
+            orig_b = safe_int(ev.extra.get("orig_bytes")) or safe_int(ev.extra.get("orig_ip_bytes"))
+            resp_b = safe_int(ev.extra.get("resp_bytes")) or safe_int(ev.extra.get("resp_ip_bytes"))
             if orig_b <= 2048 and resp_b <= 4096:
                 self._low_port_burst[(ev.src_ip, ev.dst_ip, dp)].append((ev.timestamp, ev.physical_id))
         state = str(ev.extra.get("conn_state") or "").upper()
@@ -441,7 +441,7 @@ _LOTL_DISC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 class LotlDiscoveryBurstDetector:
     def __init__(self, *, window_seconds: float = 90.0) -> None:
         self.window_seconds = window_seconds
-        self._events_by_group: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
+        self._events_by_group: dict[tuple[str, str], list[tuple[float, str, str, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.timestamp is None or not ev.host:
@@ -458,38 +458,56 @@ class LotlDiscoveryBurstDetector:
                 break
         if not cat:
             return
+        cmd_norm = " ".join(text.strip().lower().split())[:120]
         actor_key = ev.ppid or short_user(ev.user) or "-"
-        self._events_by_group[(ev.host.lower(), actor_key)].append((ev.timestamp, cat, ev.physical_id))
+        self._events_by_group[(ev.host.lower(), actor_key)].append((ev.timestamp, cat, cmd_norm, ev.physical_id))
 
     def finalize(self, valid_pids: set[str], *, novel_pids: set[str] | None = None) -> list[CandidateHit]:
         hits: list[CandidateHit] = []
         emitted: set[str] = set()
-        for (host, actor), rows in self._events_by_group.items():
-            if len(rows) < 4 or len(rows) > 30:
+        for (host, actor), raw_rows in self._events_by_group.items():
+            deduped: list[tuple[float, str, str, bool]] = []
+            by_dkey: dict[tuple[int, str, str], int] = {}
+            for ts, cat, cmd_norm, pid in sorted(raw_rows, key=lambda x: (x[0], x[3])):
+                dkey = (int(ts // 2), cat, cmd_norm)
+                is_nov = novel_pids is None or pid in novel_pids
+                ex_idx = by_dkey.get(dkey)
+                if ex_idx is None:
+                    by_dkey[dkey] = len(deduped)
+                    deduped.append((ts, cat, pid, is_nov))
+                else:
+                    old_ts, old_cat, old_pid, old_nov = deduped[ex_idx]
+                    prefer_new = (pid in valid_pids and old_pid not in valid_pids) or (
+                        pid in valid_pids and is_nov and not old_nov
+                    )
+                    if prefer_new:
+                        deduped[ex_idx] = (old_ts, old_cat, pid, old_nov or is_nov)
+                    elif is_nov and not old_nov:
+                        deduped[ex_idx] = (old_ts, old_cat, old_pid, True)
+            if len(deduped) < 4 or len(deduped) > 30:
                 continue
-            rows.sort(key=lambda x: (x[0], x[2]))
-            best_win: list[tuple[float, str, str]] = []
+            best_win: list[tuple[float, str, str, bool]] = []
             best_cats = 0
             left = 0
             cat_counts: Counter[str] = Counter()
-            for right in range(len(rows)):
-                cat_counts[rows[right][1]] += 1
-                while rows[right][0] - rows[left][0] > self.window_seconds:
-                    old_c = rows[left][1]
+            for right in range(len(deduped)):
+                cat_counts[deduped[right][1]] += 1
+                while deduped[right][0] - deduped[left][0] > self.window_seconds:
+                    old_c = deduped[left][1]
                     cat_counts[old_c] -= 1
                     if cat_counts[old_c] <= 0:
                         del cat_counts[old_c]
                     left += 1
                 if len(cat_counts) >= 4 and len(cat_counts) > best_cats:
                     best_cats = len(cat_counts)
-                    best_win = rows[left : right + 1]
+                    best_win = deduped[left : right + 1]
             if not best_win:
                 continue
-            if novel_pids is not None and not any(pid in novel_pids for _, _, pid in best_win):
+            if novel_pids is not None and not any(is_nov for _, _, _, is_nov in best_win):
                 continue
             picked: list[str] = []
             seen_cats: set[str] = set()
-            for _, cat, pid in best_win:
+            for _, cat, pid, _ in best_win:
                 if cat not in seen_cats and pid in valid_pids and pid not in emitted:
                     seen_cats.add(cat)
                     picked.append(pid)
@@ -514,9 +532,26 @@ _RANSOM_EXTS = (".locked", ".enc", ".encrypted", ".crypt", ".crypted", ".ransom"
 _RANSOM_SKIP_PROCS = frozenset(
     {"trustedinstaller.exe", "tiworker.exe", "msiexec.exe", "msmpeng.exe", "searchindexer.exe", "dpkg", "apt", "yum", "rpm", "tar", "unzip"}
 )
-
-
-_RANSOM_SKIP_PATH_TOKENS = ("\\appdata\\", "\\temp\\", "\\tmp\\", "\\programdata\\", "\\windows\\", "/tmp/", "/var/cache/", "/proc/")
+_RANSOM_SKIP_PATH_TOKENS = (
+    "/appdata/",
+    "/temp/",
+    "/tmp/",
+    "/programdata/",
+    "/windows/",
+    "/var/cache/",
+    "/proc/",
+    "/node_modules/",
+    "/.git/",
+    "/__pycache__/",
+    "/build/",
+    "/dist/",
+    "/target/",
+    "/site-packages/",
+    "/vendor/",
+    "/installer/",
+    "/program files/",
+    "/program files (x86)/",
+)
 
 
 class RansomwareFileBurstDetector:
@@ -533,12 +568,13 @@ class RansomwareFileBurstDetector:
         if img_base in _RANSOM_SKIP_PROCS:
             return
         tgt = (str(ev.extra.get("new_file_path") or "") or ev.target_path or "").strip().lower()
-        if not tgt or any(tok in tgt for tok in _RANSOM_SKIP_PATH_TOKENS):
+        tgt_norm = tgt.replace("\\", "/")
+        if not tgt_norm or any(tok in tgt_norm for tok in _RANSOM_SKIP_PATH_TOKENS):
             return
-        if not tgt.endswith(_RANSOM_EXTS):
+        if not tgt_norm.endswith(_RANSOM_EXTS):
             return
         proc_k = ev.pid or img_base or "-"
-        self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt, ev.physical_id))
+        self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt_norm, ev.physical_id))
 
     def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
         hits: list[CandidateHit] = []
@@ -569,7 +605,7 @@ class RansomwareFileBurstDetector:
                             rule_id="IMPACT_RANSOMWARE_BURST",
                             score=0.90,
                             tactics=("TA0040",),
-                            reason=f"High-frequency ransomware file encryption burst ({len(best_win)} encrypted files in 60s) on {host} ({proc_k})",
+                            reason=f"High-frequency ransomware file encryption/destruction burst ({len(best_win)} ops in 60s) on {host} ({proc_k})",
                         )
                     )
         return hits

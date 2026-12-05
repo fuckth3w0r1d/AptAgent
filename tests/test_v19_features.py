@@ -177,12 +177,12 @@ def _make_state(
 
 class TestV19Features(unittest.TestCase):
     def test_router_flash_isolation_exclude_families_downgrade_and_repair(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v19")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v20")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v19")
+        self.assertEqual(cfg.analyzer, "aptagent_v20")
         self.assertEqual(cfg.resolve_llm_role("adjudicator").model_reasoning_effort, {})
         self.assertEqual(cfg.resolve_llm_role("ta_specialist").model_reasoning_effort, {})
-        self.assertEqual(cfg.resolve_llm_role("blindspot_audit").max_tokens, 3072)
+        self.assertEqual(cfg.resolve_llm_role("blindspot_audit").max_tokens, 4096)
 
         five_models = ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"]
         budget = BudgetTracker(max_budget_cny=10.0, total_time_limit_seconds=600.0)
@@ -490,12 +490,10 @@ class TestV19Features(unittest.TestCase):
             preexpand_clusters=[c1, c1],
             max_preexpand_events=20,
         )
-        self.assertEqual(len(init_msgs), 4)
-        asst_json = json.loads(init_msgs[2]["content"])
-        self.assertEqual(asst_json["action"], "query")
-        self.assertEqual(len(asst_json["calls"]), 1)
-        self.assertEqual(asst_json["calls"][0]["tool"], "inspect_cluster")
-        self.assertEqual(asst_json["calls"][0]["args"]["cluster_id"], "C001")
+        self.assertEqual(len(init_msgs), 2)
+        self.assertEqual([m["role"] for m in init_msgs], ["system", "user"])
+        self.assertIn("<INITIAL_LEAD_EVIDENCE>", init_msgs[1]["content"])
+        self.assertEqual(init_msgs[1]["content"].count("=== LEAD C001"), 1)
 
         basket_raw = EvidenceBasket(graph)
         raw_msgs = build_investigator_initial_messages(
@@ -623,12 +621,12 @@ class TestV19Features(unittest.TestCase):
         self.assertNotIn("PERIODIC_BG", out_pub)
 
         tl_spec = toolbox.registry._specs["search_host_timeline"]
-        self.assertIn("window_seconds=180", tl_spec.signature)
-        self.assertIn("limit=25", tl_spec.signature)
+        self.assertIn("window_seconds=600", tl_spec.signature)
+        self.assertIn("limit=35", tl_spec.signature)
         assert tl_spec.key_normalizer is not None
         norm_tl = tl_spec.key_normalizer({"host": "wks-01", "center_ts": 5500})
-        self.assertEqual(norm_tl["window_seconds"], 180)
-        self.assertEqual(norm_tl["limit"], 25)
+        self.assertEqual(norm_tl["window_seconds"], 600)
+        self.assertEqual(norm_tl["limit"], 35)
 
         def _trunc_handler(_args: dict[str, Any]) -> tuple[str, int, int]:
             basket.register_visible_clusters(["C005", "C006"], is_initial=False)
@@ -836,8 +834,8 @@ class TestV19Features(unittest.TestCase):
 
         with mock.patch.object(st_ta.router, "call_structured", side_effect=_same_fam_ta):
             ta_attribute_node(st_ta)
-        self.assertEqual([r for r, _ in ta_calls_log], ["ta_specialist", "ta_specialist", "ta_tiebreak"])
-        self.assertNotIn("deepseek", ta_calls_log[2][1])
+        self.assertEqual([r for r, _ in ta_calls_log], ["ta_specialist", "ta_specialist", "ta_specialist", "ta_tiebreak"])
+        self.assertNotIn("deepseek", ta_calls_log[3][1])
 
     def test_baseline_templates_graph_witness_rules_and_parsers(self) -> None:
         tpl_h = hash_template("mono_tpl")
@@ -1067,7 +1065,9 @@ class TestV19Features(unittest.TestCase):
             log_p.write_text(
                 "\n".join(
                     [
-                        "12:00:01 [INFO] aptagent.llm: LLM ok: role=triage model=deepseek-v4.1-flash effort=none pt=10000 ct=200 r_chars=0 c_chars=300 dt=1.0s cost=0.0206",
+                        "12:00:01 [INFO] aptagent.llm: LLM ok: role=triage model=deepseek-v4.1-flash effort=low pt=10000 ct=400 r_chars=0 c_chars=300 dt=1.0s cost=0.0206",
+                        "12:00:02 [INFO] aptagent.llm: LLM ok: role=triage model=deepseek-v4.1-flash effort=none pt=10000 ct=200 r_chars=0 c_chars=300 dt=1.0s cost=0.0206",
+                        "12:00:02 [INFO] aptagent.llm: LLM ok: role=triage model=deepseek-v4.1-flash effort=none pt=10000 ct=200 r_chars=0 c_chars=300 dt=1.0s cost=0.0206",
                         "12:00:02 [INFO] aptagent.llm: LLM ok: role=triage model=deepseek-v4.1-flash effort=none pt=10000 ct=200 r_chars=0 c_chars=300 dt=1.0s cost=0.0206",
                         "12:00:03 [INFO] aptagent.llm: LLM ok: role=blindspot_audit model=glm-5.3 effort=low pt=10000 ct=500 r_chars=0 c_chars=400 dt=2.0s cost=0.0800",
                         "12:00:04 [INFO] aptagent.llm: LLM ok: role=adjudicator_tiebreak_repair model=deepseek-v4.1-flash effort=none pt=10000 ct=300 r_chars=0 c_chars=200 dt=1.0s cost=0.0209",
@@ -1079,17 +1079,28 @@ class TestV19Features(unittest.TestCase):
             sim = simulate_log_to_five_model_platform([log_p], num_scenarios=1)
             sim_calls = sim["simulated_5model_calls"]
             assert isinstance(sim_calls, dict)
-            self.assertEqual(sim_calls.get("deepseek-v4.1-flash"), 2)
+            self.assertEqual(sim_calls.get("deepseek-v4.1-flash"), 3)
             self.assertEqual(sim_calls.get("hy4-flash"), 1)
+            self.assertEqual(sim_calls.get("glm-5.3-flash"), 1)
             self.assertEqual(sim_calls.get("hy4"), 1)
             self.assertEqual(sim_calls.get("hy4:timeout"), 1)
 
+            expected_triage_ds0 = estimate_cost_cny("deepseek-v4.1-flash", 10000, 400)
+            expected_triage_ds1 = estimate_cost_cny("deepseek-v4.1-flash", 10000, 200)
             expected_triage_hy4f = estimate_cost_cny("hy4-flash", 10000, 1200)
-            expected_triage_ds = estimate_cost_cny("deepseek-v4.1-flash", 10000, 200)
+            expected_triage_glmf = estimate_cost_cny("glm-5.3-flash", 10000, 1200)
             expected_bs_ds = estimate_cost_cny("deepseek-v4.1-flash", 10000, 500)
             expected_rep_hy4 = estimate_cost_cny("hy4", 10000, 300)
             expected_to_hy4 = _scale_timeout_cost(0.05, "deepseek-v4.1-flash", "hy4")
-            expected_total = expected_triage_ds + expected_triage_hy4f + expected_bs_ds + expected_rep_hy4 + expected_to_hy4
+            expected_total = (
+                expected_triage_ds0
+                + expected_triage_ds1
+                + expected_triage_hy4f
+                + expected_triage_glmf
+                + expected_bs_ds
+                + expected_rep_hy4
+                + expected_to_hy4
+            )
             self.assertAlmostEqual(float(sim["simulated_5model_cost_cny"]), round(expected_total, 4), places=4)
             self.assertAlmostEqual(float(sim["timeout_cost_cny"]), round(expected_to_hy4, 4), places=4)
         finally:
@@ -1283,8 +1294,31 @@ class TestV19Features(unittest.TestCase):
         ps_node.module_events = [ev_ps_rpc, ev_ps_clr]
         core_ps, amb_ps = classify_process_events(g, ps_node, is_container=False)
         self.assertIn("ps-c1", core_ps)
-        self.assertIn("ps-m1", amb_ps)
-        self.assertIn("ps-m2", amb_ps)
+        self.assertIn("ps-m1", core_ps)
+        self.assertIn("ps-m2", core_ps)
+        self.assertEqual(amb_ps, [])
+
+        extra_sys_mods = []
+        for idx in range(11):
+            ev_extra = NormalizedEvent(
+                physical_id=f"ps-sys-{idx}",
+                filepath="sysmon.xml",
+                linenumber=10 + idx,
+                source_type="sysmon",
+                host="web-01",
+                timestamp=200.5 + idx * 0.1,
+                event_type="Sysmon:7",
+                action="7",
+                image_path=ps_node.image,
+                target_path=f"C:\\Windows\\System32\\sysmod_{idx}.dll",
+            )
+            g.events[ev_extra.physical_id] = ev_extra
+            extra_sys_mods.append(ev_extra)
+        ps_node.module_events = [ev_ps_rpc, ev_ps_clr, *extra_sys_mods]
+        core_ps_many, amb_ps_many = classify_process_events(g, ps_node, is_container=False)
+        self.assertIn("ps-c1", core_ps_many)
+        self.assertIn("ps-m1", amb_ps_many)
+        self.assertIn("ps-m2", amb_ps_many)
 
 
 if __name__ == "__main__":

@@ -23,8 +23,9 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNOREC
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
-_INVALID_JSON_ESCAPE_RE = re.compile(r'\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})')
-_UNCLOSED_OBJ_START_RE = re.compile(r'^(?:"|[A-Za-z_][A-Za-z0-9_]*\s*:)')
+_JSON_ESCAPE_TOKEN_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+_JSON_NUM_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?=$|[\s,}\]])")
+_JSON_LITERAL_RE = re.compile(r"(?:true|false|null)(?=$|[\s,}\]])")
 _EXPECTED_JSON_KEYS = frozenset(
     {
         "action",
@@ -260,7 +261,7 @@ class OpenAICompatClient:
         role_tag = (role or "unknown").strip() or "unknown"
 
         utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
-        approx_in_tokens = max(100, math.ceil(utf8_bytes / 2.4) + 64)
+        approx_in_tokens = max(100, math.ceil(utf8_bytes / 3.2) + 64)
         if safe_effort in {"high", "max"}:
             expected_out_tokens = max_tokens
         elif safe_effort == "medium":
@@ -309,7 +310,7 @@ class OpenAICompatClient:
             unsup_efforts = set(self._unsupported_efforts.get(model_key, ()))
         cur_effort = safe_effort
         if include_effort and cur_effort in unsup_efforts:
-            if cur_effort in {"medium", "high", "max"} and "low" not in unsup_efforts:
+            if cur_effort in {"none", "medium", "high", "max"} and "low" not in unsup_efforts:
                 cur_effort = "low"
             else:
                 include_effort = False
@@ -379,13 +380,13 @@ class OpenAICompatClient:
                     if cur_effort == "none":
                         empty_reason_cap = None
                     elif cur_effort == "low" and "glm-5.3-flash" in model_key:
-                        empty_reason_cap = 10000
+                        empty_reason_cap = max(10000, min(14000, int(max_tokens * 2.5)))
                     elif cur_effort == "low":
-                        empty_reason_cap = max(12000, min(24000, int(max_tokens * 4.0)))
+                        empty_reason_cap = max(16000, min(24000, int(max_tokens * 4.0)))
                     elif cur_effort == "medium":
-                        empty_reason_cap = min(18000, int(max_tokens * 2.6))
+                        empty_reason_cap = max(16000, min(24000, int(max_tokens * 3.5)))
                     else:
-                        empty_reason_cap = max(24000, int(max_tokens * 5.2))
+                        empty_reason_cap = max(24000, min(36000, int(max_tokens * 4.0)))
 
                     with urllib.request.urlopen(request, timeout=sock_timeout) as resp:
                         ctype = ""
@@ -468,14 +469,34 @@ class OpenAICompatClient:
                     detail = raw_detail[:240]
                     last_err = f"HTTP {status}" + (f" ({detail})" if detail else "")
                     detail_low = raw_detail.lower()
-                    if status in (402, 422, 429) and (
-                        "budget_exceeded" in detail_low
-                        or "budget has been exceeded" in detail_low
-                        or "insufficient_quota" in detail_low
-                    ):
+                    is_remote_budget_fuse = (
+                        status in (402, 422)
+                        and (
+                            "budget_exceeded" in detail_low
+                            or "budget has been exceeded" in detail_low
+                            or "insufficient_quota" in detail_low
+                            or "quota_exceeded" in detail_low
+                            or "balance" in detail_low
+                        )
+                    ) or (
+                        status == 429
+                        and (
+                            "budget_exceeded" in detail_low
+                            or "budget has been exceeded" in detail_low
+                        )
+                    )
+                    if is_remote_budget_fuse:
                         self.budget.mark_remote_budget_exhausted()
                         logger.warning(
                             "Remote API budget exhausted (%s); fusing remaining LLM calls.",
+                            last_err,
+                        )
+                        return CallOutcome(response=None, timed_out=False, error=last_err)
+                    if status == 429 and ("insufficient_quota" in detail_low or "quota_exceeded" in detail_low):
+                        self._mark_provider_cooling(model, seconds=60.0)
+                        logger.warning(
+                            "Cooling model=%s for 60s after single-channel 429 quota error (%s)",
+                            model,
                             last_err,
                         )
                         return CallOutcome(response=None, timed_out=False, error=last_err)
@@ -491,7 +512,9 @@ class OpenAICompatClient:
                     if include_effort and status in (400, 422) and not _is_unsupported_model_error(status, raw_detail):
                         if "reasoning_effort" in detail_low or "reasoning" in detail_low:
                             self._record_unsupported_effort(model_key, cur_effort)
-                            if cur_effort in {"medium", "high", "max"}:
+                            with self._state_lock:
+                                unsup_now = set(self._unsupported_efforts.get(model_key, ()))
+                            if cur_effort in {"none", "medium", "high", "max"} and "low" not in unsup_now:
                                 cur_effort = "low"
                             else:
                                 self._mark_no_effort_model(model_key)
@@ -773,10 +796,14 @@ def strip_thinking_tags(text: str) -> str:
     return cleaned.strip()
 
 
+def _escape_invalid_json_backslashes(text: str) -> str:
+    return _JSON_ESCAPE_TOKEN_RE.sub(lambda m: r"\\" if m.group(0) == "\\" else m.group(0), text)
+
+
 def _try_parse_json_dict(raw: str) -> dict[str, Any] | None:
     if not raw:
         return None
-    escaped = _INVALID_JSON_ESCAPE_RE.sub(r"\\\\", raw)
+    escaped = _escape_invalid_json_backslashes(raw)
     candidates = (
         raw,
         _TRAILING_COMMA_RE.sub(r"\1", raw),
@@ -819,9 +846,144 @@ def _find_matching_brace(text: str, start: int) -> int:
     return -1
 
 
+def _is_nested_in_unclosed_json_prefix(
+    text: str,
+    open_idx: int,
+    cand_start: int,
+    cand_end: int,
+) -> bool:
+    stack: list[str] = []
+    i = open_idx
+    last_tok = ""
+    has_expected_key = False
+    in_unclosed_str = False
+    while i < cand_start:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "{":
+            if stack and not (
+                (stack[-1] == "{" and last_tok == ":")
+                or (stack[-1] == "[" and last_tok in {"[", ","})
+            ):
+                return False
+            stack.append("{")
+            last_tok = "{"
+            i += 1
+            continue
+        if ch == "[":
+            if not stack or not (
+                (stack[-1] == "{" and last_tok == ":")
+                or (stack[-1] == "[" and last_tok in {"[", ","})
+            ):
+                return False
+            stack.append("[")
+            last_tok = "["
+            i += 1
+            continue
+        if ch == "}":
+            if not stack or stack[-1] != "{":
+                return False
+            stack.pop()
+            last_tok = "val"
+            if not stack:
+                return False
+            i += 1
+            continue
+        if ch == "]":
+            if not stack or stack[-1] != "[":
+                return False
+            stack.pop()
+            last_tok = "val"
+            i += 1
+            continue
+        if ch == ":":
+            if not stack or stack[-1] != "{" or last_tok != "key":
+                return False
+            last_tok = ":"
+            i += 1
+            continue
+        if ch == ",":
+            if not stack or last_tok != "val":
+                return False
+            last_tok = ","
+            i += 1
+            continue
+        if ch == '"':
+            if not stack:
+                return False
+            is_key_pos = stack[-1] == "{" and last_tok in {"{", ","}
+            is_val_pos = (stack[-1] == "{" and last_tok == ":") or (
+                stack[-1] == "[" and last_tok in {"[", ","}
+            )
+            if not (is_key_pos or is_val_pos):
+                return False
+            j = i + 1
+            esc = False
+            closed = False
+            while j < cand_start:
+                c2 = text[j]
+                if esc:
+                    esc = False
+                elif c2 == "\\":
+                    esc = True
+                elif c2 == '"':
+                    closed = True
+                    break
+                elif c2 in "\r\n":
+                    return False
+                j += 1
+            if not closed:
+                if is_val_pos:
+                    in_unclosed_str = True
+                    break
+                return False
+            if is_key_pos:
+                if text[i + 1 : j] in _EXPECTED_JSON_KEYS:
+                    has_expected_key = True
+                last_tok = "key"
+            else:
+                last_tok = "val"
+            i = j + 1
+            continue
+        if not stack:
+            return False
+        is_val_pos = (stack[-1] == "{" and last_tok == ":") or (
+            stack[-1] == "[" and last_tok in {"[", ","}
+        )
+        if not is_val_pos:
+            return False
+        m_lit = _JSON_LITERAL_RE.match(text, i)
+        if m_lit and m_lit.end() <= cand_start:
+            i = m_lit.end()
+            last_tok = "val"
+            continue
+        m_num = _JSON_NUM_RE.match(text, i)
+        if m_num and m_num.end() <= cand_start:
+            i = m_num.end()
+            last_tok = "val"
+            continue
+        return False
+
+    if not stack:
+        return False
+    in_val_slot = in_unclosed_str or (
+        (stack[-1] == "{" and last_tok == ":")
+        or (stack[-1] == "[" and last_tok in {"[", ","})
+    )
+    if not in_val_slot:
+        return False
+    if has_expected_key:
+        return True
+    tail = text[cand_end:].lstrip()
+    return bool(tail) and tail[0] in {',', '"', "]", "}"}
+
+
 def _scan_balanced_json_dicts(text: str) -> list[dict[str, Any]]:
     decoder = json.JSONDecoder(strict=False)
     found: list[dict[str, Any]] = []
+    unclosed_opens: list[int] = []
     pos = 0
     length = len(text)
     while pos < length:
@@ -831,7 +993,11 @@ def _scan_balanced_json_dicts(text: str) -> list[dict[str, Any]]:
         try:
             obj, end = decoder.raw_decode(text, idx)
             if isinstance(obj, dict):
-                found.append(obj)
+                if not any(
+                    _is_nested_in_unclosed_json_prefix(text, open_idx, idx, end)
+                    for open_idx in unclosed_opens
+                ):
+                    found.append(obj)
                 pos = end
                 continue
         except json.JSONDecodeError:
@@ -839,13 +1005,16 @@ def _scan_balanced_json_dicts(text: str) -> list[dict[str, Any]]:
         close_idx = _find_matching_brace(text, idx)
         if close_idx != -1:
             parsed = _try_parse_json_dict(text[idx : close_idx + 1])
-            if parsed is not None:
+            if parsed is not None and not any(
+                _is_nested_in_unclosed_json_prefix(text, open_idx, idx, close_idx + 1)
+                for open_idx in unclosed_opens
+            ):
                 found.append(parsed)
             pos = close_idx + 1
             continue
         tail = text[idx + 1 :].lstrip()
-        if _UNCLOSED_OBJ_START_RE.match(tail):
-            break
+        if tail.startswith('"'):
+            unclosed_opens.append(idx)
         pos = idx + 1
     return found
 
@@ -869,7 +1038,7 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
         if parsed is not None and _has_expected_json_key(parsed):
             return parsed
 
-    escaped_stripped = _INVALID_JSON_ESCAPE_RE.sub(r"\\\\", stripped)
+    escaped_stripped = _escape_invalid_json_backslashes(stripped)
     for candidate_text in (
         stripped,
         _TRAILING_COMMA_RE.sub(r"\1", stripped),

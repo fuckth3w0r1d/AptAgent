@@ -334,16 +334,16 @@ class CrossScenarioBaseline:
             and any(tok in image_path.replace("\\", "/").lower() for tok in _TEMP_OR_PUBLIC_IMAGE_MARKERS)
         )
         if self._soft_prior_active(proc_online_other):
-            if a_df >= 2:
+            if a_df >= 3:
                 return False
-            if a_df == 1 and (b_other >= 1 or img_lcnt >= 5):
+            if a_df >= 1 and (b_other >= 1 or img_lcnt > 12):
                 return False
         elif a_df >= 1:
             return False
         total_other = self.num_prior_scenarios + proc_online_other
         if total_other <= 0:
             return False
-        if b_other >= 1 and img_lcnt >= 15:
+        if b_other >= 2 and img_lcnt >= 15:
             return False
         if proc_online_other <= 4:
             if is_temp_path and proc_online_other >= 3:
@@ -351,7 +351,7 @@ class CrossScenarioBaseline:
             return b_other == 0
         if is_temp_path:
             return b_other <= max(3, int(0.40 * proc_online_other))
-        allowed_b_other = min(3, max(1, int(0.18 * proc_online_other)))
+        allowed_b_other = min(4, max(1, int(0.20 * proc_online_other)))
         return b_other <= allowed_b_other
 
     def should_suppress_rule(
@@ -365,9 +365,9 @@ class CrossScenarioBaseline:
         online_other = self._online_other_for_family(scenario_name, source_family)
         if self._soft_prior_active(online_other):
             other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-            if a_df >= 2 and b_other >= 1:
+            if a_df >= 2 and b_other >= max(2, int(0.15 * online_other + 0.5)) and other_avg >= 2.0:
                 return True
-            if a_df >= 1 and b_other >= 2 and other_avg >= 2.0:
+            if a_df >= 1 and b_other >= max(3, int(0.20 * online_other + 0.5)) and other_avg >= 2.5:
                 return True
             eff_other = b_other + _PRIOR_SOFT_WEIGHT * a_df
             eff_total = online_other + _PRIOR_SOFT_WEIGHT * self.num_prior_scenarios
@@ -407,9 +407,9 @@ class CrossScenarioBaseline:
         online_other = self._online_other_for_family(scenario_name, source_family)
         if self._soft_prior_active(online_other):
             other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-            if a_df >= 2 and b_other >= 1:
+            if a_df >= 2 and b_other >= 2:
                 return True
-            if a_df >= 1 and b_other >= 2 and other_avg >= 2.0:
+            if a_df >= 1 and b_other >= max(3, int(0.20 * online_other + 0.5)) and other_avg >= 2.5:
                 return True
             eff_other = b_other + _PRIOR_SOFT_WEIGHT * a_df
             eff_total = online_other + _PRIOR_SOFT_WEIGHT * self.num_prior_scenarios
@@ -419,7 +419,7 @@ class CrossScenarioBaseline:
                 return True
             if eff_other >= max(3.0, 0.40 * eff_total) and b_other >= 2 and other_avg >= 3.0:
                 return True
-            return bool(b_other >= max(2, int(0.25 * online_other + 0.5)) and other_avg >= 5.0)
+            return bool(b_other >= max(2, int(0.30 * online_other + 0.5)) and other_avg >= 5.0)
 
         if a_df >= 2:
             return True
@@ -454,8 +454,8 @@ class CrossScenarioBaseline:
         a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
         online_other = self._online_other_for_family(scenario_name, source_family)
         soft_prior = self._soft_prior_active(online_other)
-        total_other = self.num_prior_scenarios + online_other
-        other_df = a_df + b_other
+        total_other = online_other if soft_prior else (self.num_prior_scenarios + online_other)
+        other_df = b_other if soft_prior else (a_df + b_other)
 
         ent_bonus = 0.0
         if entity_hash and self.num_online_scenarios >= 2:
@@ -469,7 +469,7 @@ class CrossScenarioBaseline:
             return ent_bonus
 
         is_bg = self.is_strong_background(scenario_name, tpl_hash, local_count=lcnt, source_family=source_family)
-        if a_df >= 2:
+        if not soft_prior and a_df >= 2:
             return ent_bonus
         if not soft_prior and self.num_prior_scenarios >= 3 and self.num_online_scenarios <= 1 and a_df >= 1:
             return ent_bonus
@@ -480,6 +480,7 @@ class CrossScenarioBaseline:
 
         other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
         base_cap = max(8, int(max_novel_local_count))
+        prior_damp = (0.85 if a_df >= 2 else (0.93 if a_df == 1 else 1.0)) if soft_prior else 1.0
 
         tpl_score = 0.0
         if other_df == 0:
@@ -500,7 +501,7 @@ class CrossScenarioBaseline:
                 tpl_score = 0.72
             elif lcnt <= base_cap:
                 tpl_score = 0.58
-            elif other_avg <= 2.5:
+            elif other_avg <= 3.0:
                 if lcnt <= 16:
                     tpl_score = 0.48
                 elif lcnt <= 25:
@@ -510,18 +511,19 @@ class CrossScenarioBaseline:
                 tpl_score = 0.62
             elif lcnt <= base_cap:
                 tpl_score = 0.48
-            elif other_avg <= 2.5:
+            elif other_avg <= 3.0:
                 if lcnt <= 16:
                     tpl_score = 0.44
                 elif lcnt <= 25:
                     tpl_score = 0.40
-        elif total_other >= 12 and 3 <= other_df <= int(0.30 * total_other) and (other_avg == 0.0 or other_avg <= 2.5):
+        elif total_other >= 12 and 3 <= other_df <= int(0.35 * total_other) and (other_avg == 0.0 or other_avg <= 3.0):
             if lcnt <= 2:
                 tpl_score = 0.54
             elif lcnt <= 4:
                 tpl_score = 0.46
 
-        return max(round(tpl_score, 4), ent_bonus)
+        tpl_score = round(tpl_score * prior_damp, 4)
+        return max(tpl_score, ent_bonus)
 
 
 def build_and_save_a_board_prior(

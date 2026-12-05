@@ -14,31 +14,12 @@ from submission_agent.orchestration.state_graph import END, GraphRunResult, Stat
 from submission_agent.schema import ScenarioPrediction
 
 
-def _has_fast_path_anchor(state: InvestigationState) -> bool:
-    graph = state.graph
-    if graph is None or not state.strong_signal_clusters:
-        return False
-    linked_cids = {str(lk[k]) for lk in graph.cross_cluster_links for k in ("src", "dst")}
-    for c in state.strong_signal_clusters:
-        if c.cadence_tag == "PERIODIC_BG":
-            continue
-        if c.max_rule_score >= 0.90:
-            return True
-        if c.max_rule_score >= 0.85 and (
-            c.has_novel_image or len(c.modalities) >= 2 or len(c.hosts) >= 2 or c.cluster_id in linked_cids
-        ):
-            return True
-    return False
-
-
 def _route_after_build_env(state: InvestigationState) -> str:
     if state.final_prediction is not None or not state.can_use_llm:
         return "finalize"
     if state.graph is not None and not state.graph.clusters:
         return "blindspot_audit"
-    if _has_fast_path_anchor(state):
-        state.triage_fast_skipped = True
-        return "investigate"
+    state.triage_fast_skipped = False
     return "triage"
 
 

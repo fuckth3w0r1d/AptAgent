@@ -4,12 +4,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from submission_agent.schema import normalize_alias_token, normalize_cluster_id
+from submission_agent.schema import normalize_cluster_id
 from submission_agent.validation import TACTIC_RE, VALID_ATTACK_V19_TACTICS
 
 _VERDICT_ATTACK = frozenset({"attack", "malicious", "compromised", "intrusion", "true_positive"})
 _VERDICT_BENIGN = frozenset({"benign", "clean", "no_attack", "false_positive", "normal"})
 _PROC_ID_RE = re.compile(r"\bP0*(\d+)\b", re.IGNORECASE)
+_CLUSTER_FIND_RE = re.compile(r"\bC0*(\d+)\b", re.IGNORECASE)
+_ALIAS_SINGLE_RE = re.compile(r"^\s*\[?\s*E0*(\d+)\s*\]?\s*$", re.IGNORECASE)
+_TA_EXTRACT_RE = re.compile(r"\b(TA\d{4})\b", re.IGNORECASE)
 
 
 def normalize_verdict(raw: Any) -> str:
@@ -22,15 +25,85 @@ def normalize_verdict(raw: Any) -> str:
 
 
 def _normalize_cluster_tokens(raw: Any) -> list[str]:
-    if not isinstance(raw, list):
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
         return []
-    return [cid for item in raw if (cid := normalize_cluster_id(item))]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        matches = list(_CLUSTER_FIND_RE.finditer(s))
+        if matches:
+            for m in matches:
+                cid = f"C{int(m.group(1)):03d}"
+                if cid not in seen:
+                    seen.add(cid)
+                    out.append(cid)
+            continue
+        for part in re.split(r"[,;]+", s):
+            cid = normalize_cluster_id(part)
+            if cid and cid not in seen:
+                seen.add(cid)
+                out.append(cid)
+    return out
 
 
 def _normalize_alias_tokens(raw: Any) -> list[str]:
-    if not isinstance(raw, list):
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
         return []
-    return [alias for item in raw if (alias := normalize_alias_token(item))]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        m_single = _ALIAS_SINGLE_RE.fullmatch(s)
+        if m_single:
+            tok = f"E{int(m_single.group(1))}"
+            if tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+            continue
+        alias_hits: list[str] = []
+        for part in re.split(r"[,;\s]+", s):
+            m_part = _ALIAS_SINGLE_RE.fullmatch(part)
+            if m_part:
+                alias_hits.append(f"E{int(m_part.group(1))}")
+        if alias_hits:
+            for tok in alias_hits:
+                if tok not in seen:
+                    seen.add(tok)
+                    out.append(tok)
+            continue
+        for part in re.split(r"[,;]+", s):
+            p = part.strip()
+            if p and p not in seen:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
+def _extract_valid_tactic_id(raw: Any) -> str:
+    text = str(raw or "").strip().upper()
+    if not text:
+        return ""
+    if TACTIC_RE.fullmatch(text):
+        return text if text in VALID_ATTACK_V19_TACTICS else ""
+    m = _TA_EXTRACT_RE.search(text)
+    if m:
+        ta = m.group(1).upper()
+        if ta in VALID_ATTACK_V19_TACTICS:
+            return ta
+    return ""
 
 
 def _normalize_proc_ids(raw: Any) -> list[str]:
@@ -104,7 +177,11 @@ def validate_role_output(
                 action = "finalize"
         norm["action"] = action
         if action == "query":
-            if not isinstance(calls, list) or not calls:
+            if role_low == "adjudicator":
+                errors.append(
+                    'adjudicator cannot use action="query"; must return action="finalize" with verdict="attack" or "benign".'
+                )
+            elif not isinstance(calls, list) or not calls:
                 errors.append('action="query" requires a non-empty "calls" list.')
             else:
                 for idx, call in enumerate(calls):
@@ -134,10 +211,18 @@ def validate_role_output(
                     )
                     if not allow_empty_attack and not cids and not eids:
                         errors.append('verdict="attack" requires at least one valid cluster ID or registered E# event alias.')
+                    norm["confirmed_clusters"] = cids
+                    norm["include_event_aliases"] = eids
                 if "exclude_processes" in data:
                     norm["exclude_processes"] = _normalize_proc_ids(data.get("exclude_processes"))
+                if "exclude_event_aliases" in data:
+                    norm["exclude_event_aliases"] = _normalize_alias_tokens(data.get("exclude_event_aliases"))
         else:
-            errors.append('Field "action" must be "query" or "finalize".')
+            errors.append(
+                'Field "action" must be "finalize".'
+                if role_low == "adjudicator"
+                else 'Field "action" must be "query" or "finalize".'
+            )
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
 
     if role_low == "ta_specialist":
@@ -145,22 +230,67 @@ def validate_role_output(
         if not isinstance(raw_tas, (list, dict)):
             errors.append('Field "tactics" must be a list of tactic objects.')
         elif isinstance(raw_tas, list):
-            for idx, item in enumerate(raw_tas):
+            cleaned_list: list[dict[str, Any]] = []
+            for item in raw_tas:
                 if not isinstance(item, dict):
-                    errors.append(f"tactics[{idx}] must be an object.")
                     continue
-                ta = str(item.get("ta") or item.get("tactic") or "").strip().upper()
-                if not TACTIC_RE.fullmatch(ta) or ta not in VALID_ATTACK_V19_TACTICS:
-                    errors.append(f"tactics[{idx}].ta={ta!r} is not a valid ATT&CK v19 tactic ID.")
+                ta = _extract_valid_tactic_id(item.get("ta") or item.get("tactic"))
+                if not ta:
+                    continue
+                cleaned_item = dict(item)
+                cleaned_item["ta"] = ta
+                raw_ev = (
+                    item.get("evidence_aliases")
+                    if item.get("evidence_aliases") is not None
+                    else item.get("evidence_ids")
+                )
+                if raw_ev is not None:
+                    cleaned_item["evidence_aliases"] = _normalize_alias_tokens(raw_ev)
+                cleaned_list.append(cleaned_item)
+            if not cleaned_list:
+                errors.append('Field "tactics" must contain at least one valid ATT&CK v19 tactic object.')
+            else:
+                norm["tactics"] = cleaned_list
         elif not raw_tas:
             errors.append('Field "tactics" dict must be non-empty.')
         else:
+            cleaned_from_dict: list[dict[str, Any]] = []
             for raw_ta, raw_val in raw_tas.items():
-                ta = str(raw_ta or "").strip().upper()
-                if not TACTIC_RE.fullmatch(ta) or ta not in VALID_ATTACK_V19_TACTICS:
-                    errors.append(f"tactics[{raw_ta!r}] is not a valid ATT&CK v19 tactic ID.")
-                elif not isinstance(raw_val, (list, str)) or not raw_val:
-                    errors.append(f"tactics[{ta!r}] must map to a non-empty list of evidence aliases.")
+                ta = _extract_valid_tactic_id(raw_ta)
+                if not ta:
+                    continue
+                if isinstance(raw_val, dict):
+                    raw_ev = (
+                        raw_val.get("evidence_aliases")
+                        if raw_val.get("evidence_aliases") is not None
+                        else raw_val.get("evidence_ids")
+                    )
+                    if raw_ev is None:
+                        raw_ev = raw_val.get("aliases")
+                    ev_list = _normalize_alias_tokens(raw_ev)
+                    if not ev_list:
+                        continue
+                    entry = dict(raw_val)
+                    entry["ta"] = ta
+                    entry["evidence_aliases"] = ev_list
+                    if "confidence" not in entry:
+                        entry["confidence"] = 0.85
+                    cleaned_from_dict.append(entry)
+                elif isinstance(raw_val, (list, str)):
+                    ev_list = _normalize_alias_tokens(raw_val)
+                    if not ev_list:
+                        continue
+                    cleaned_from_dict.append(
+                        {
+                            "ta": ta,
+                            "confidence": 0.85,
+                            "evidence_aliases": ev_list,
+                        }
+                    )
+            if not cleaned_from_dict:
+                errors.append('Field "tactics" dict must contain at least one valid ATT&CK v19 tactic with evidence aliases.')
+            else:
+                norm["tactics"] = cleaned_from_dict
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
 
     return SchemaValidationResult(ok=True, normalized=norm)
