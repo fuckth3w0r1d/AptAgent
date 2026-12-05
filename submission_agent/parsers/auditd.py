@@ -28,9 +28,16 @@ def decode_audit_hex(raw: str) -> str:
         decoded_bytes = bytes.fromhex(text)
     except ValueError:
         return text
-    parts = [p.decode("utf-8", errors="replace") for p in decoded_bytes.split(b"\x00") if p]
+    parts: list[str] = []
+    for chunk in decoded_bytes.split(b"\x00"):
+        if not chunk:
+            continue
+        try:
+            parts.append(chunk.decode("utf-8", errors="strict"))
+        except UnicodeDecodeError:
+            return text
     joined = " ".join(p.strip() for p in parts if p.strip())
-    if not joined:
+    if not joined or "\ufffd" in joined:
         return text
     printable = sum(1 for c in joined if c.isprintable() or c.isspace())
     if printable / len(joined) >= 0.85:
@@ -38,13 +45,18 @@ def decode_audit_hex(raw: str) -> str:
     return text
 
 
-def _extract_audit_kv(body: str) -> dict[str, str]:
+def _extract_audit_kv(body: str) -> tuple[dict[str, str], set[str]]:
     kv: dict[str, str] = {}
+    quoted_keys: set[str] = set()
     for match in _AUDIT_KV_RE.finditer(body):
         key = match.group(1)
-        val = match.group(3) if match.group(3) is not None else (match.group(4) or "")
-        kv[key] = val
-    return kv
+        if match.group(3) is not None:
+            kv[key] = match.group(3)
+            quoted_keys.add(key)
+        else:
+            kv[key] = match.group(4) or ""
+            quoted_keys.discard(key)
+    return kv, quoted_keys
 
 
 def _decode_saddr_ipv4(hex_saddr: str) -> tuple[str, str]:
@@ -86,7 +98,7 @@ def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
     except ValueError:
         timestamp = None
 
-    kv = _extract_audit_kv(body)
+    kv, quoted_keys = _extract_audit_kv(body)
     pid = clean_str(kv.get("pid"))
     ppid = clean_str(kv.get("ppid"))
     user = clean_str(kv.get("UID") or kv.get("EUID") or kv.get("acct") or kv.get("uid"))
@@ -99,6 +111,10 @@ def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
     dst_port = ""
     src_ip = normalize_ip(kv.get("addr"))
 
+    def _decode_if_unquoted(k: str) -> str:
+        raw_v = kv.get(k, "")
+        return raw_v if k in quoted_keys else decode_audit_hex(raw_v)
+
     if rec_type == "EXECVE":
         argc_raw = kv.get("argc", "0")
         try:
@@ -109,16 +125,16 @@ def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
         for idx in range(argc):
             key = f"a{idx}"
             if key in kv:
-                argv.append(decode_audit_hex(kv[key]))
+                argv.append(_decode_if_unquoted(key))
         command_line = " ".join(a for a in argv if a).strip()
     elif rec_type == "PROCTITLE":
-        command_line = decode_audit_hex(kv.get("proctitle", ""))
+        command_line = _decode_if_unquoted("proctitle")
     elif rec_type == "USER_CMD":
-        command_line = decode_audit_hex(kv.get("cmd", ""))
+        command_line = _decode_if_unquoted("cmd")
     elif rec_type == "PATH":
-        target_path = decode_audit_hex(kv.get("name", ""))
+        target_path = _decode_if_unquoted("name")
     elif rec_type == "CWD":
-        target_path = decode_audit_hex(kv.get("cwd", ""))
+        target_path = _decode_if_unquoted("cwd")
     elif rec_type == "SOCKADDR":
         dst_ip, dst_port = _decode_saddr_ipv4(kv.get("saddr", ""))
 

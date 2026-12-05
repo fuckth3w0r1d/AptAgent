@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 
 from submission_agent.context import (
+    build_adjudicator_process_tree_bundle,
     build_ta_specialist_messages,
     compact_messages,
-    render_evidence_bundle,
     select_skills_for_scenario,
 )
 from submission_agent.env import CrossScenarioBaseline, EntityCluster, ScenarioEntityGraph
@@ -161,7 +161,6 @@ class TestToolsAndContext(unittest.TestCase):
             basket=basket,
             confirmed_ids=confirmed,
             attack_summary="exfil",
-            draft_tactics=[],
             pid_to_clusters={},
             max_events=40,
         )
@@ -177,16 +176,17 @@ class TestToolsAndContext(unittest.TestCase):
             core_witness_ids=["e-0"],
             ambient_ids=["e-1", "e-2"],
         )
-        bundle = render_evidence_bundle(
+        msgs_pt, _, _, _ = build_adjudicator_process_tree_bundle(
             graph=graph,
             basket=basket,
             confirmed_clusters=[c1],
             extra_pids=[],
             excluded_pids=set(),
+            attack_summary="core witness check",
             pid_to_clusters={},
-            use_core_witness_only=True,
         )
-        self.assertIn("ambient_filtered=2", bundle)
+        bundle = msgs_pt[1]["content"]
+        self.assertIn("core=1", bundle)
         self.assertIn("echo 0", bundle)
         self.assertNotIn("echo 2", bundle)
 

@@ -7,6 +7,7 @@ from typing import Any
 
 from submission_agent.env.baseline import classify_cadence, source_family
 from submission_agent.env.graph_builder import ScenarioEntityGraph
+from submission_agent.env.models import CONTAINER_BASENAMES
 from submission_agent.env.templates import (
     build_entity_key,
     build_image_key,
@@ -20,6 +21,7 @@ from submission_agent.schema import (
     ip_class,
     normalize_alias_token,
     normalize_cluster_id,
+    path_basename,
 )
 from submission_agent.tools.basket import EvidenceBasket
 from submission_agent.tools.protocol import ToolBatchResult, ToolRegistry, ToolSpec
@@ -265,23 +267,23 @@ class ForensicToolbox:
         self.registry.register(
             ToolSpec(
                 name="search_host_timeline",
-                signature='search_host_timeline(host, center_ts, window_seconds=600, keyword="", source_type="", limit=35)',
+                signature='search_host_timeline(host, center_ts, window_seconds=180, keyword="", source_type="", limit=25)',
                 description="Retrieve chronological events on a host around a timestamp from both graph and full zero-loss telemetry store.",
                 handler=lambda a: self.search_host_timeline(
                     host=str(a.get("host") or ""),
                     center_ts=a.get("center_ts", a.get("timestamp")),
-                    window_seconds=int(a.get("window_seconds", 600) or 600),
+                    window_seconds=int(a.get("window_seconds", 180) or 180),
                     keyword=str(a.get("keyword") or ""),
                     source_type=str(a.get("source_type") or ""),
-                    limit=int(a.get("limit", 35) or 35),
+                    limit=int(a.get("limit", 25) or 25),
                 ),
                 key_normalizer=lambda a: {
                     "host": self._resolve_host_key(str(a.get("host") or "")),
                     "center_ts": str(a.get("center_ts", a.get("timestamp")) or "").strip().lower(),
-                    "window_seconds": int(a.get("window_seconds", 600) or 600),
+                    "window_seconds": max(10, min(1800, int(a.get("window_seconds", 180) or 180))),
                     "keyword": str(a.get("keyword") or "").strip().lower(),
                     "source_type": str(a.get("source_type") or "").strip().lower(),
-                    "limit": int(a.get("limit", 35) or 35),
+                    "limit": max(1, min(30, int(a.get("limit", 25) or 25))),
                 },
             )
         )
@@ -565,10 +567,10 @@ class ForensicToolbox:
         *,
         host: str,
         center_ts: float | int | str,
-        window_seconds: int = 600,
+        window_seconds: int = 180,
         keyword: str = "",
         source_type: str = "",
-        limit: int = 35,
+        limit: int = 25,
     ) -> tuple[str, int, int]:
         h_key = self._resolve_host_key(host)
         ts_val = _parse_ts(center_ts)
@@ -576,7 +578,7 @@ class ForensicToolbox:
             return f"search_host_timeline error: invalid center_ts={center_ts!r}.", 0, 0
 
         win = max(10, min(1800, int(window_seconds)))
-        lim = max(1, min(35, int(limit)))
+        lim = max(1, min(30, int(limit)))
         k_q = (keyword or "").strip().lower()
         s_q = (source_type or "").strip().lower()
 
@@ -752,7 +754,8 @@ class ForensicToolbox:
         if pkey and pkey in self.graph.procs:
             node = self.graph.procs[pkey]
             proc_notes.append(f"proc={node.image} (pid={node.pid}, user={node.user or '-'})")
-            core_pids, _ = classify_process_events(self.graph, node, is_container=False)
+            node_is_container = path_basename(node.image) in CONTAINER_BASENAMES
+            core_pids, _ = classify_process_events(self.graph, node, is_container=node_is_container)
             for xpid in core_pids:
                 _add(xpid)
             if node.parent_key and node.parent_key in self.graph.procs:
@@ -865,6 +868,7 @@ class ForensicToolbox:
         tpl_hashes: Counter[str] = Counter()
         ent_hashes: Counter[str] = Counter()
         families: set[str] = set()
+        seen_baseline_pids: set[str] = set()
         matched_count = 0
 
         for pid, ev in self.graph.events.items():
@@ -882,6 +886,7 @@ class ForensicToolbox:
             if dom_q and dom_q not in ev_dom:
                 continue
             matched_count += 1
+            seen_baseline_pids.add(pid)
             if ev.host:
                 host_counts[ev.host] += 1
             if ev_img:
@@ -912,11 +917,40 @@ class ForensicToolbox:
                     ent_hashes[hash_template(ek)] += 1
 
         primary_tok = ip_q or dom_q or (img_q.rsplit("/", 1)[-1] if img_q else "") or (tgt_q.rsplit("/", 1)[-1] if tgt_q else "")
+        needs_strict_store_filter = (
+            ("/" in img_q)
+            or ("/" in tgt_q)
+            or (sum(bool(x) for x in (img_q, tgt_q, ip_q, dom_q)) > 1)
+        )
         store_matches = 0
         if primary_tok and len(primary_tok) >= 3 and len(self.graph.store) > 0:
-            s_slots, store_matches = self.graph.store.search_indicator(primary_tok, host=h_q, limit=200)
-            if matched_count == 0 and s_slots:
+            fetch_lim = min(max(250, len(self.graph.store)), 5000) if needs_strict_store_filter else 250
+            s_slots, raw_store_matches = self.graph.store.search_indicator(primary_tok, host=h_q, limit=fetch_lim)
+            if needs_strict_store_filter:
+                img_need = img_q[:100]
+                tgt_need = tgt_q[:120]
+                filtered_slots: list[int] = []
                 for slot in s_slots:
+                    cline = self.graph.store.compact_lines[slot].replace("\\", "/").lower()
+                    if img_need and img_need not in cline:
+                        continue
+                    if tgt_need and tgt_need not in cline:
+                        continue
+                    if ip_q and ip_q not in cline:
+                        continue
+                    if dom_q and dom_q not in cline:
+                        continue
+                    filtered_slots.append(slot)
+                store_matches = len(filtered_slots)
+                s_slots = filtered_slots[:250]
+            else:
+                store_matches = raw_store_matches
+            if s_slots:
+                for slot in s_slots:
+                    spid = self.graph.store.pids[slot]
+                    if spid in seen_baseline_pids:
+                        continue
+                    seen_baseline_pids.add(spid)
                     h = self.graph.store.hosts[self.graph.store.host_ids[slot]]
                     s = self.graph.store.sources[self.graph.store.source_ids[slot]]
                     if h:

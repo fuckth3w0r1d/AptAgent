@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from submission_agent.llm.catalog import estimate_cost_cny
@@ -76,12 +77,44 @@ class BudgetTracker:
             return self._usage.reserved_cny
 
     @property
+    def gross_remaining_cny(self) -> float:
+        with self._lock:
+            if self._remote_exhausted:
+                return 0.0
+            return max(0.0, self.effective_budget_cny - self._usage.spent_cny)
+
+    @property
     def remaining_cny(self) -> float:
         with self._lock:
             if self._remote_exhausted:
                 return 0.0
             committed = self._usage.spent_cny + self._usage.reserved_cny
             return max(0.0, self.effective_budget_cny - committed)
+
+    def compute_uncommitted_pool(
+        self,
+        active_allocs: Mapping[str, float],
+        *,
+        unstarted_scenarios: int,
+        scenario_workers: int = 1,
+    ) -> float:
+        unstarted = max(1, int(unstarted_scenarios))
+        workers = max(1, int(scenario_workers))
+        with self._lock:
+            if self._remote_exhausted:
+                return 0.0
+            gross_remaining = max(0.0, self.effective_budget_cny - self._usage.spent_cny)
+            if gross_remaining <= 0.0:
+                return 0.0
+            active_net_unspent = sum(
+                max(0.0, float(alloc) - self._scenario_spent.get(aname, 0.0))
+                for aname, alloc in active_allocs.items()
+            )
+            pool = max(0.0, gross_remaining - active_net_unspent * 0.70)
+            if unstarted <= workers:
+                tail_floor = gross_remaining * (unstarted / (unstarted + len(active_allocs)))
+                pool = max(pool, tail_floor)
+            return min(gross_remaining, pool)
 
     def scenario_spent_cny(self, scenario_name: str) -> float:
         if not scenario_name:
@@ -156,9 +189,10 @@ class BudgetTracker:
         complexity_weight: float = 1.0,
     ) -> float:
         rem = max(1, int(remaining_scenarios))
-        rem_cny = self.remaining_cny
         if available_pool_cny is not None:
-            rem_cny = min(rem_cny, max(0.0, float(available_pool_cny)))
+            rem_cny = min(self.gross_remaining_cny, max(0.0, float(available_pool_cny)))
+        else:
+            rem_cny = self.remaining_cny
         if rem_cny <= 0.0:
             return 0.0
         fair_share = rem_cny / rem
@@ -195,7 +229,7 @@ class BudgetTracker:
         rem = max(1, int(remaining_scenarios))
         workers = max(1, int(scenario_workers))
         rem_s = self.remaining_seconds
-        avg_cny = self.remaining_cny / rem
+        avg_cny = self.gross_remaining_cny / rem
         eff_time = (rem_s * workers) / rem
         if rem_s < 20.0 or avg_cny < 0.03 or eff_time < 25.0:
             return 4

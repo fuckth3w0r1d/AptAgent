@@ -6,13 +6,27 @@ from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from submission_agent.schema import LATERAL_PORTS, NormalizedEvent, ip_class, safe_int, short_user
+from submission_agent.schema import (
+    LATERAL_PORTS,
+    NormalizedEvent,
+    ip_class,
+    is_benign_infra_domain,
+    safe_int,
+    short_user,
+)
 
 _GUID_RE = re.compile(r"\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _USERS_SEG_RE = re.compile(r"(?<=/users/)([^/]+)(?=/)")
 _LNX_HOME_RE = re.compile(r"(?<=/home/)([^/]+)(?=/)")
+_LINUX_ROOT_MULTI_SLASH_RE = re.compile(
+    r"(?<![a-z0-9:/])/{2,}(?=(?:etc|usr|tmp|var|home|opt|bin|sbin|dev|lib|lib64|proc|root|run|srv|sys|mnt|media)/)"
+)
 _UNC_HOST_RE = re.compile(r"(?<![a-z0-9:/])//([a-z0-9_.-]+)/")
+_TRIPLE_SLASH_RE = re.compile(r"(?<![a-z0-9:/])/{3,}")
+_DRIVE_MULTI_SLASH_RE = re.compile(r"(?<![a-z0-9])([a-z]:)/{2,}")
+_INNER_MULTI_SLASH_RE = re.compile(r"(?<=[a-z0-9_.\-)$~\]}%?])/{2,}")
+_ROUTINE_INT_CONN_PORTS = frozenset({"53", "80", "88", "123", "137", "138", "389", "443", "636"})
 _SPN_HOST_RE = re.compile(r"^([a-z0-9_.-]+)/([a-z0-9_.-]+)(?::\d+)?$")
 _LOCAL_DOMAIN_RE = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home\.arpa)\b")
 _HEX_PREFIX_RE = re.compile(r"\b0x[0-9a-f]{2,}\b")
@@ -178,6 +192,10 @@ def normalize_text(
     if not text:
         return ""
     s = text.strip().lower().replace("\\", "/")
+    s = _LINUX_ROOT_MULTI_SLASH_RE.sub("/", s)
+    s = _TRIPLE_SLASH_RE.sub("//", s)
+    s = _DRIVE_MULTI_SLASH_RE.sub(r"\1/", s)
+    s = _INNER_MULTI_SLASH_RE.sub("/", s)
     s = _UNC_HOST_RE.sub("//<h>/", s)
     s = _LOCAL_DOMAIN_RE.sub("<h>", s)
     if host_pattern is not None:
@@ -249,7 +267,7 @@ def _port_bucket(port: str) -> str:
         return str(num)
     if num >= 49152:
         return "eph"
-    return f"hi:{num}"
+    return "hi"
 
 
 def _norm_domain(domain: str) -> str:
@@ -299,38 +317,6 @@ def _norm_ua(ua: str) -> str:
     return normalize_text(low, max_len=60)
 
 
-_INFRA_ENTITY_DOMAIN_SUFFIXES = (
-    ".amazonaws.com",
-    ".cloudfront.net",
-    ".cloudflare.com",
-    ".akamaiedge.net",
-    ".akadns.net",
-    ".akamai.net",
-    ".akamaitechnologies.com",
-    ".azure.com",
-    ".azureedge.net",
-    ".microsoft.com",
-    ".windows.com",
-    ".windowsupdate.com",
-    ".googleapis.com",
-    ".gstatic.com",
-    ".google.com",
-    ".digicert.com",
-    ".sectigo.com",
-    ".letsencrypt.org",
-    ".verisign.com",
-    ".globalsign.com",
-    ".entrust.net",
-    ".ubuntu.com",
-    ".debian.org",
-    ".redhat.com",
-    ".apple.com",
-    ".mozilla.com",
-    ".github.com",
-    ".githubusercontent.com",
-)
-
-
 def build_entity_key(event: NormalizedEvent) -> str | None:
     src = event.source_type
     if src == "zeek_x509":
@@ -348,7 +334,7 @@ def build_entity_key(event: NormalizedEvent) -> str | None:
             if event.domain:
                 dom = event.domain.strip().lower().rstrip(".")
                 if dom and not dom.endswith((".local", ".internal", ".lan")):
-                    if any(dom.endswith(sfx) for sfx in _INFRA_ENTITY_DOMAIN_SUFFIXES):
+                    if is_benign_infra_domain(dom):
                         return None
                     return f"ent:dom|{dom}"
             return f"ent:ip|{event.dst_ip}"
@@ -418,44 +404,75 @@ def build_template_key(
             return f"sys:1|{img}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
         if eid == "3":
             return f"sys:3|{img}|{ip_class(event.dst_ip)}:{_port_bucket(event.dst_port)}"
+        if eid == "4":
+            st = str(event.extra.get("State") or "").strip().lower()
+            return f"sys:4|{st}"
         if eid in {"7", "8", "11", "12", "13", "14"}:
             return f"sys:{eid}|{img}|{_nt(event.target_path, 150)}"
         if eid == "10":
             acc = str(event.extra.get("GrantedAccess", "")).lower()
             return f"sys:10|{img}|{_nt(event.target_path, 120)}|{acc}"
+        if eid == "16":
+            cfg = _nt(str(event.extra.get("Configuration") or event.target_path or ""), 120)
+            return f"sys:16|{cfg}"
+        if eid in {"17", "18"}:
+            pipe = _nt(str(event.extra.get("PipeName") or event.target_path or ""), 120)
+            return f"sys:{eid}|{img}|{pipe}"
         if eid == "22":
             return f"sys:22|{img}|{_norm_domain(event.domain)}"
         return f"sys:{eid}|{img}|{_nt(event.target_path, 120)}"
 
     if src in {"win_security", "win_xml"}:
         eid = event.action
-        if eid == "4688":
-            return f"sec:4688|{_nt(event.image_path, 120)}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
-        if eid in {"4624", "4625", "4648"}:
-            scls = ip_class(event.src_ip)
-            lt = str(event.extra.get("LogonType", ""))
-            return f"sec:{eid}|{scls}|{lt}|{_nt(event.image_path, 100)}"
-        if eid in {"4768", "4769", "4771"}:
-            enc = str(event.extra.get("TicketEncryptionType", "")).lower()
-            pre = str(event.extra.get("PreAuthType", "")).lower()
-            raw_svc = (event.target_path or str(event.extra.get("ServiceName", ""))).strip().lower()
-            m_spn = _SPN_HOST_RE.match(raw_svc)
-            svc = f"{m_spn.group(1)}/<h>" if m_spn else _nt(raw_svc, 100, use_hp=True)
-            return f"sec:{eid}|{enc}|{pre}|{svc}"
-        return f"sec:{eid}|{_nt(event.target_path or event.command_line, 160, use_hp=True)}"
+        et_prefix = et.split(":", 1)[0] if ":" in et else et
+        chan_pfx = "sec" if et_prefix == "WinSec" else (et_prefix.lower() or "win")
+        if chan_pfx == "sec":
+            if eid == "4688":
+                return f"sec:4688|{_nt(event.image_path, 120)}|{_nt(event.parent_image, 100)}|{_nt(event.command_line, 180, use_hp=True)}"
+            if eid in {"4624", "4625", "4648"}:
+                scls = ip_class(event.src_ip)
+                lt = str(event.extra.get("LogonType", ""))
+                return f"sec:{eid}|{scls}|{lt}|{_nt(event.image_path, 100)}"
+            if eid in {"4768", "4769", "4771"}:
+                enc = str(event.extra.get("TicketEncryptionType", "")).lower()
+                pre = str(event.extra.get("PreAuthType", "")).lower()
+                raw_svc = (event.target_path or str(event.extra.get("ServiceName", ""))).strip().lower()
+                m_spn = _SPN_HOST_RE.match(raw_svc)
+                svc = f"{m_spn.group(1)}/<h>" if m_spn else _nt(raw_svc, 100, use_hp=True)
+                return f"sec:{eid}|{enc}|{pre}|{svc}"
+            if eid in {"4946", "4947", "4948", "4950"}:
+                fw_key = _nt(str(event.extra.get("RuleName") or event.extra.get("SettingType") or event.target_path or ""), 120, use_hp=True)
+                fw_val = _nt(str(event.extra.get("SettingValue") or event.extra.get("ApplicationPath") or ""), 80, use_hp=True)
+                return f"sec:{eid}|{fw_key}|{fw_val}"
+            if eid == "5136":
+                attr = str(event.extra.get("AttributeLDAPDisplayName") or "").strip().lower()
+                obj_dn = _nt(str(event.extra.get("ObjectDN") or event.target_path or ""), 120, use_hp=True)
+                return f"sec:5136|{attr}|{obj_dn}"
+        elif chan_pfx == "windef":
+            if eid == "5007":
+                nv = _nt(str(event.extra.get("New Value") or event.target_path or ""), 160, use_hp=True)
+                return f"windef:5007|{nv}"
+            if eid in {"1116", "1117"}:
+                threat = _nt(str(event.extra.get("ThreatName") or ""), 80)
+                return f"windef:{eid}|{threat}|{_nt(event.target_path, 120)}"
+        return f"{chan_pfx}:{eid}|{_nt(event.target_path or event.command_line or event.url, 160, use_hp=True)}"
 
     if src.startswith("zeek_"):
         stream = src[5:]
         if stream == "conn":
             dcls = ip_class(event.dst_ip)
             scls = ip_class(event.src_ip)
-            orig_b = safe_int(event.extra.get("orig_bytes"))
+            orig_b = safe_int(event.extra.get("orig_bytes")) or safe_int(event.extra.get("orig_ip_bytes"))
             dp = event.dst_port
             if dcls == "ext":
                 size_b = "big" if orig_b >= 500_000 else "std"
                 return f"zeek:conn|{scls}|{dcls}:{_port_bucket(dp)}|{size_b}"
             if dcls == "int" and dp in LATERAL_PORTS:
+                if orig_b >= 1_000_000:
+                    return f"zeek:conn|{scls}|int:{dp}|lat:big"
                 return f"zeek:conn|{scls}|int:{dp}|lat"
+            if dcls == "int" and dp and dp not in _ROUTINE_INT_CONN_PORTS and orig_b >= 1_000_000:
+                return f"zeek:conn|{scls}|int:{_port_bucket(dp)}|big"
             return None
         if stream == "dns":
             return f"zeek:dns|{_norm_domain(event.domain)}|{str(event.extra.get('qtype_name', '')).lower()}"

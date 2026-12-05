@@ -4,7 +4,20 @@ import re
 from dataclasses import dataclass, field
 
 from submission_agent.env.templates import normalize_text
-from submission_agent.schema import CandidateHit, NormalizedEvent, path_basename
+from submission_agent.schema import (
+    BENIGN_INFRA_DOMAIN_SUFFIXES as BENIGN_INFRA_DOMAIN_SUFFIXES,
+)
+from submission_agent.schema import (
+    CandidateHit,
+    NormalizedEvent,
+    path_basename,
+)
+from submission_agent.schema import (
+    is_benign_infra_domain as is_benign_infra_domain,
+)
+from submission_agent.schema import (
+    normalize_logon_id as normalize_logon_id,
+)
 
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 CMD_TOKEN_RE = re.compile(r"[a-z0-9_.-]+")
@@ -113,35 +126,6 @@ _NON_INTERACTIVE_CMD_TOKENS = (
 )
 _WEB_SERVER_BASENAMES = frozenset({"w3wp.exe", "httpd", "httpd.exe", "nginx", "nginx.exe", "apache2", "tomcat", "java"})
 _WEB_SERVER_PREFIXES = ("php-fpm", "httpd", "nginx", "apache", "tomcat", "uwsgi", "gunicorn")
-_BENIGN_EXT_DOMAIN_SUFFIXES = (
-    ".local",
-    ".internal",
-    ".lan",
-    ".home.arpa",
-    ".in-addr.arpa",
-    ".ip6.arpa",
-    ".microsoft.com",
-    ".windowsupdate.com",
-    ".msftncsi.com",
-    ".office365.com",
-    ".live.com",
-    ".googleapis.com",
-    ".google.com",
-    ".gstatic.com",
-    ".amazonaws.com",
-    ".cloudfront.net",
-    ".akamai.net",
-    ".akamaiedge.net",
-    ".azure.com",
-    ".azureedge.net",
-    ".digicert.com",
-    ".apple.com",
-    ".mozilla.com",
-    ".mozilla.org",
-    ".ubuntu.com",
-    ".debian.org",
-    ".github.com",
-)
 _NON_DOMAIN_EXTS = frozenset(
     {
         "exe", "dll", "jar", "py", "sh", "ps1", "bat", "cmd", "vbs", "js", "ts", "so", "bin",
@@ -181,10 +165,19 @@ def is_interactive_shell_node(node: ProcessNode) -> bool:
 
 
 def norm_ext_domain(domain: str) -> str:
-    d = (domain or "").strip().lower().rstrip(".")
+    d = (domain or "").strip().lower()
+    if not d or d.startswith("["):
+        return ""
+    if d.count(":") == 1:
+        host_part, port_part = d.rsplit(":", 1)
+        if port_part.isdigit():
+            d = host_part
+    elif ":" in d:
+        return ""
+    d = d.rstrip(".")
     if not d or "." not in d or IPV4_RE.fullmatch(d):
         return ""
-    if any(d.endswith(sfx) for sfx in _BENIGN_EXT_DOMAIN_SUFFIXES):
+    if is_benign_infra_domain(d):
         return ""
     return d
 

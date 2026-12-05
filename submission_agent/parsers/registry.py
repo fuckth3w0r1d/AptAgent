@@ -43,17 +43,30 @@ _PENDING_4104_MAX_SPAN = 256
 ZEEK_STREAMS = frozenset(
     {
         "conn",
+        "dce_rpc",
         "dhcp",
         "dns",
         "files",
         "http",
+        "ntlm",
         "ocsp",
         "pe",
+        "rdp",
+        "smb_files",
+        "smb_mapping",
         "smtp",
+        "ssh",
         "ssl",
         "x509",
     }
 )
+
+
+def _normalize_zeek_stream(raw_stem: str) -> str:
+    s = (raw_stem or "").strip().lower()
+    while s.startswith("zeek_"):
+        s = s[5:]
+    return s
 
 _ZEEK_INDICATOR_KEYS = (
     "id.orig_h",
@@ -69,7 +82,8 @@ _ZEEK_INDICATOR_KEYS = (
 def _parse_json_auto(ref: IndexedRef, raw: dict[str, Any], *, stream_hint: str) -> NormalizedEvent:
     if isinstance(raw, dict):
         if "ts" in raw and any(k in raw for k in _ZEEK_INDICATOR_KEYS):
-            return parse_zeek_record(ref, raw, zeek_stream=stream_hint or "unknown")
+            stream = _normalize_zeek_stream(stream_hint) or "unknown"
+            return parse_zeek_record(ref, raw, zeek_stream=stream)
         if "rule" in raw and ("agent" in raw or "full_log" in raw or "manager" in raw):
             return parse_wazuh_json_record(ref, raw)
         if "object" in raw or "properties" in raw or "timestamp_ms" in raw:
@@ -84,7 +98,7 @@ def _sniff_file_head(raw_filepath: str, data_dir: Path, *, max_lines: int = 8) -
         if not path.is_file():
             return []
         lines: list[str] = []
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
             for line in handle:
                 stripped = line.strip()
                 if stripped:
@@ -111,8 +125,9 @@ class ParserRegistry:
 
         if name == "ecar.json":
             return parse_ecar_record, "ecar"
-        if suffix == ".json" and stem in ZEEK_STREAMS:
-            return (lambda ref, raw, _s=stem: parse_zeek_record(ref, raw, zeek_stream=_s)), f"zeek_{stem}"
+        norm_zeek = _normalize_zeek_stream(stem)
+        if suffix == ".json" and norm_zeek in ZEEK_STREAMS:
+            return (lambda ref, raw, _s=norm_zeek: parse_zeek_record(ref, raw, zeek_stream=_s)), f"zeek_{norm_zeek}"
         if suffix == ".xml":
             if "sysmon" in name:
                 return (lambda ref, raw: parse_windows_xml_record(ref, raw, source_type="sysmon")), "sysmon"

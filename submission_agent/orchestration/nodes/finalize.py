@@ -28,12 +28,17 @@ def finalize_node(state: InvestigationState) -> InvestigationState:
                     pid_to_cluster=pid_to_cluster,
                 )
             state.mode = state.mode or "agent_attack"
+            triage_label = (
+                "fast_skipped"
+                if state.triage_fast_skipped
+                else f"{state.triage.attack_votes}/{state.triage.total_valid}"
+            )
             pred = ScenarioPrediction(
                 ta_physical_ids=ta_map,
                 physical_id_set=list(state.final_confirmed_ids),
                 metadata={
                     "mode": state.mode,
-                    "triage": f"{state.triage.attack_votes}/{state.triage.total_valid}",
+                    "triage": triage_label,
                     "tool_turns": state.proposal.tool_turns if state.proposal is not None else 0,
                     "confirmed_clusters": [c.cluster_id for c in state.final_clusters],
                     "extra_ids": state.final_extra_count,
@@ -60,11 +65,13 @@ def finalize_node(state: InvestigationState) -> InvestigationState:
             "scenario_spent_cny": round(state.spent_cny, 6),
             "graph_seconds": round(state.graph_seconds, 2),
             "elapsed_seconds": round(time.monotonic() - state.start_monotonic + extra_graph_s, 2),
+            "triage_fast_skipped": state.triage_fast_skipped,
             "blindspot_audited": state.blindspot_audited,
             "blindspot_escalated": state.blindspot_escalated,
-            "challenge_ran": state.challenge.ran,
         }
     )
+    if state.triage_fast_skipped and pred.metadata.get("triage") == "0/0":
+        pred.metadata["triage"] = "fast_skipped"
     if state.basket is not None:
         pred.metadata["discovered_clusters"] = len(state.basket.discovered_cluster_ids)
         pred.metadata["discovered_events"] = len(state.basket.discovered_event_ids)

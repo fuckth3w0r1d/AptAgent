@@ -9,7 +9,7 @@ from submission_agent.parsers.common import (
     normalize_ip,
     parse_iso_timestamp,
 )
-from submission_agent.schema import IndexedRef, NormalizedEvent
+from submission_agent.schema import IndexedRef, NormalizedEvent, normalize_logon_id
 
 
 def _parse_ecar_timestamp(ts_val: Any) -> float | None:
@@ -64,7 +64,7 @@ def parse_ecar_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
 
     object_id = clean_str(raw.get("objectID"))
     actor_id = clean_str(raw.get("actorID"))
-    logon_id = clean_str(props.get("logon_id")).lower()
+    logon_id = normalize_logon_id(clean_str(props.get("logon_id")))
     session_id = clean_str(props.get("session_id"))
     uid = logon_id or object_id or clean_str(raw.get("id"))
     net_summary = f"{src_ip}:{src_port}->{dst_ip}:{dst_port}" if (src_ip or dst_ip) else ""

@@ -11,12 +11,28 @@ if TYPE_CHECKING:
     from submission_agent.env.graph_builder import ScenarioEntityGraph
     from submission_agent.env.models import DisjointSet
 
+_DEFENSE_IMPAIR_BRIDGE_TYPES = frozenset(
+    {
+        "WinSec:4719",
+        "WinSec:1102",
+        "WinDef:5001",
+        "WinDef:5007",
+        "WinDef:1116",
+        "WinDef:1117",
+        "Sysmon:4",
+    }
+)
 _PERSIST_BRIDGE_TYPES = frozenset(
     {
         "WinSec:4698",
         "WinSec:4697",
         "WinSec:4719",
         "WinSec:1102",
+        "WinDef:5001",
+        "WinDef:5007",
+        "WinDef:1116",
+        "WinDef:1117",
+        "Sysmon:4",
         "WinSys:7045",
         "Sysmon:12",
         "Sysmon:13",
@@ -115,6 +131,14 @@ def apply_persistence_config_bridges(
             and not is_security_sensitive_registry(ev.target_path)
         ):
             continue
+        if (
+            ev.event_type == "Sysmon:4"
+            and pid not in graph.rule_hits_by_id
+            and str(ev.extra.get("State", "")).strip().lower() != "stopped"
+        ):
+            continue
+        if ev.event_type in {"WinDef:5007", "WinDef:1116", "WinDef:1117"} and pid not in graph.rule_hits_by_id:
+            continue
         if pid not in graph.novelty_scores and pid not in graph.rule_hits_by_id:
             continue
 
@@ -127,6 +151,8 @@ def apply_persistence_config_bridges(
                 str(ev.extra.get("Details", "")),
                 str(ev.extra.get("PossibleCause", "")),
                 str(ev.extra.get("Destination", "")),
+                str(ev.extra.get("New Value", "")),
+                ev.image_path if ev.event_type in {"WinDef:1116", "WinDef:1117"} else "",
                 ev.target_path,
                 ev.command_line,
             )
@@ -164,8 +190,8 @@ def apply_persistence_config_bridges(
             s_idx = seed_procs_ts_by_host.get(ev.host)
             if s_idx is not None:
                 sts, spkeys = s_idx
-                win_before = 90.0 if ev.event_type in {"WinSec:4719", "WinSec:1102"} else 30.0
-                win_after = 60.0 if ev.event_type in {"WinSec:4719", "WinSec:1102"} else 10.0
+                win_before = 90.0 if ev.event_type in _DEFENSE_IMPAIR_BRIDGE_TYPES else 30.0
+                win_after = 60.0 if ev.event_type in _DEFENSE_IMPAIR_BRIDGE_TYPES else 10.0
                 lo = bisect.bisect_left(sts, ev.timestamp - win_before)
                 hi = bisect.bisect_right(sts, ev.timestamp + win_after)
                 best_k: str | None = None

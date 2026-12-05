@@ -34,6 +34,44 @@ def ip_class(ip: str) -> str:
 
 
 LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
+BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
+    ".local",
+    ".internal",
+    ".lan",
+    ".home.arpa",
+    ".in-addr.arpa",
+    ".ip6.arpa",
+    ".microsoft.com",
+    ".windows.com",
+    ".windowsupdate.com",
+    ".msftncsi.com",
+    ".office365.com",
+    ".live.com",
+    ".azure.com",
+    ".azureedge.net",
+    ".googleapis.com",
+    ".google.com",
+    ".gstatic.com",
+    ".amazonaws.com",
+    ".cloudfront.net",
+    ".cloudflare.com",
+    ".akamai.net",
+    ".akamaiedge.net",
+    ".akadns.net",
+    ".akamaitechnologies.com",
+    ".digicert.com",
+    ".sectigo.com",
+    ".letsencrypt.org",
+    ".verisign.com",
+    ".globalsign.com",
+    ".entrust.net",
+    ".apple.com",
+    ".mozilla.com",
+    ".mozilla.org",
+    ".ubuntu.com",
+    ".debian.org",
+    ".redhat.com",
+)
 TERM_EVENT_TYPES = frozenset({"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"})
 SKELETON_EVENT_TYPES = frozenset(
     {
@@ -103,6 +141,42 @@ def short_user(user: str) -> str:
     if "@" in low:
         low = low.split("@", 1)[0]
     return low
+
+
+def is_benign_infra_domain(domain: str) -> bool:
+    raw = (domain or "").strip().lower()
+    if not raw or raw.startswith("["):
+        return False
+    if raw.count(":") == 1:
+        host_part, port_part = raw.rsplit(":", 1)
+        if port_part.isdigit():
+            raw = host_part
+    elif ":" in raw:
+        return False
+    d = raw.rstrip(".")
+    if not d or "." not in d:
+        return False
+    if ip_class(d) != "other":
+        return False
+    return any(d == sfx[1:] or d.endswith(sfx) for sfx in BENIGN_INFRA_DOMAIN_SUFFIXES)
+
+
+def normalize_logon_id(raw: str) -> str:
+    text = str(raw or "").strip().lower()
+    if not text or text in {"-", "n/a", "null", "none"}:
+        return ""
+    try:
+        if text.startswith("0x"):
+            val = int(text, 16)
+        elif text.isdigit():
+            val = int(text, 10)
+        else:
+            return text
+    except ValueError:
+        return text
+    if val < 0:
+        return text
+    return hex(val)
 
 _PS_ENCODED_CMD_RE = re.compile(
     r"(?:powershell|pwsh)(?:\.exe)?\b.*?(?:^|\s)[-/]e(?:c|nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{16,})",
@@ -253,6 +327,9 @@ class NormalizedEvent:
         if orig_b is None and resp_b is None:
             orig_b = self.extra.get("orig_ip_bytes")
             resp_b = self.extra.get("resp_ip_bytes")
+        if orig_b is None and resp_b is None:
+            orig_b = self.extra.get("bytes_sent")
+            resp_b = self.extra.get("bytes_received")
         if orig_b is not None or resp_b is not None:
             if self.source_type == "web_access" and orig_b is None:
                 rb_s = str(resp_b).strip()
@@ -279,15 +356,21 @@ class NormalizedEvent:
         if self.user:
             fields.append(f"user={self.user}")
 
-        orig_fn = str(self.extra.get("OriginalFileName") or "").strip()
+        orig_fn = str(self.extra.get("OriginalFileName") or self.extra.get("original_file_name") or "").strip()
         if orig_fn:
-            img_base = self.image_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if img_base and orig_fn.lower() != img_base:
+            img_base = path_basename(self.image_path)
+            orig_base = path_basename(orig_fn)
+            if img_base and orig_base != img_base:
                 fields.append(f"orig={orig_fn}")
         signed = self.extra.get("Signed")
-        sig_status = str(self.extra.get("SignatureStatus") or "").strip()
+        sig_status = str(self.extra.get("SignatureStatus") or self.extra.get("signature_status") or "").strip()
         if signed is not None and (str(signed).strip().lower() == "false" or (sig_status and sig_status.lower() != "valid")):
             fields.append(f"signed={signed}/{sig_status}" if sig_status else f"signed={signed}")
+        elif signed is None and sig_status and sig_status.lower() not in {"valid", "signed", "trusted"}:
+            fields.append(f"sig={sig_status}")
+        pipe_name = str(self.extra.get("PipeName") or self.extra.get("pipe_name") or "").strip()
+        if pipe_name and pipe_name.lower() not in (self.target_path or "").lower():
+            fields.append(f"pipe={pipe_name[:80]}")
 
         if self.image_path:
             fields.append(f"img={self.image_path}")

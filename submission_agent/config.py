@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ANALYZER = "aptagent_v17"
+DEFAULT_ANALYZER = "aptagent_v19"
 
 
 def parse_openai_models(raw_value: str | None) -> list[str]:
@@ -155,8 +155,10 @@ class PipelineConfig:
     def effective_max_budget_cny(self, num_scenarios: int) -> float:
         if not self.enable_llm or self.max_budget_cny <= 0.0:
             return max(0.0, self.max_budget_cny)
+        if self.budget_explicit:
+            return max(0.0, self.max_budget_cny)
         platform_cap = 3.0 if num_scenarios <= 3 else 20.0
-        if self.budget_explicit or not self.auto_scale_budget:
+        if not self.auto_scale_budget:
             return min(self.max_budget_cny, platform_cap)
         scaled = min(platform_cap, max(3.0, 1.0 * max(1, num_scenarios)))
         return min(platform_cap, max(self.max_budget_cny, scaled)) if num_scenarios > 3 else scaled
@@ -165,7 +167,7 @@ class PipelineConfig:
         max_b = self.effective_max_budget_cny(num_scenarios)
         if max_b <= 0.0:
             return 0.0, 0.0, 0.0
-        if num_scenarios > 3 and max_b >= 20.0:
+        if not self.budget_explicit and num_scenarios > 3 and max_b >= 20.0:
             admission = round(min(18.80, max_b * max(self.budget_safety_margin, 0.94)), 4)
             hard_fuse = round(min(19.50, max_b * 0.975), 4)
             return max_b, admission, hard_fuse

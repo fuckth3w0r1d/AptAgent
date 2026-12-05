@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Sequence
@@ -8,6 +9,7 @@ from typing import Any
 
 from submission_agent.config import PipelineConfig
 from submission_agent.llm.catalog import (
+    estimate_cost_cny,
     get_model_spec,
     safe_reasoning_effort,
     select_available_model,
@@ -24,14 +26,24 @@ FAMILY_HY4 = "hy4"
 
 _FAMILY_PREFERRED_FLASH: dict[str, tuple[str, ...]] = {
     FAMILY_DEEPSEEK: ("deepseek-v4.1-flash",),
-    FAMILY_GLM: ("glm-5.3-flash", "glm-5.3"),
-    FAMILY_HY4: ("hy4-flash", "hy4"),
+    FAMILY_GLM: ("glm-5.3-flash",),
+    FAMILY_HY4: ("hy4-flash",),
 }
 _FAMILY_PREFERRED_STRONG: dict[str, tuple[str, ...]] = {
     FAMILY_DEEPSEEK: ("deepseek-v4.1-flash",),
     FAMILY_GLM: ("glm-5.3", "glm-5.3-flash"),
     FAMILY_HY4: ("hy4", "hy4-flash"),
 }
+_SAME_FAMILY_DOWNGRADE: dict[str, str] = {
+    "glm-5.3": "glm-5.3-flash",
+    "hy4": "hy4-flash",
+}
+_FLASH_ONLY_ROLES = frozenset({"triage", "investigator", "blindspot_audit"})
+
+
+def is_flash_model(model_name: str) -> bool:
+    base = model_name.strip().lower().rsplit("/", 1)[-1]
+    return "flash" in base
 
 
 def model_family(model_name: str) -> str:
@@ -106,11 +118,23 @@ class ModelRouter:
         fam = model_family(model_name)
         return not (self._allowed_families and fam not in self._allowed_families)
 
-    def _active_models(self, *, exclude: set[str] | None = None) -> list[str]:
+    def _active_models(
+        self,
+        *,
+        exclude: set[str] | None = None,
+        flash_only: bool = False,
+    ) -> list[str]:
         excl = {m.strip().lower() for m in (exclude or set())}
+        candidates = (
+            [m for m in self.available_models if is_flash_model(m)]
+            if flash_only
+            else list(self.available_models)
+        )
+        if flash_only and not candidates:
+            return []
         alive: list[str] = []
         cooling: list[str] = []
-        for m in self.available_models:
+        for m in candidates:
             low = m.strip().lower()
             if low in excl or self.client.is_model_unavailable(m):
                 continue
@@ -126,8 +150,10 @@ class ModelRouter:
         *,
         preferred_order: Sequence[str] | None = None,
         exclude: set[str] | None = None,
+        flash_only: bool = False,
     ) -> str | None:
-        pool = self._active_models(exclude=exclude)
+        only_flash = flash_only or (role.strip().lower() in _FLASH_ONLY_ROLES)
+        pool = self._active_models(exclude=exclude, flash_only=only_flash)
         if not pool:
             return None
         role_cfg = self.config.resolve_llm_role(role)
@@ -142,11 +168,19 @@ class ModelRouter:
         strong_tier: bool = False,
         family_sequence: Sequence[str] | None = None,
         slot_preferences: Sequence[Sequence[str]] | None = None,
+        exclude_families: set[str] | None = None,
     ) -> list[str]:
         n = max(1, int(count))
-        pool = self._active_models()
+        only_flash = (not strong_tier) or (role.strip().lower() in _FLASH_ONLY_ROLES)
+        use_strong = strong_tier and not only_flash
+        pool = self._active_models(flash_only=only_flash)
         if not pool:
             return []
+        excl_fams = {f.strip().lower() for f in (exclude_families or set()) if f and f.strip()}
+        if excl_fams:
+            filtered_pool = [m for m in pool if model_family(m) not in excl_fams]
+            if filtered_pool:
+                pool = filtered_pool
         role_cfg = self.config.resolve_llm_role(role)
         if slot_preferences:
             slot_chosen: list[str] = []
@@ -160,16 +194,18 @@ class ModelRouter:
                     slot_chosen.append(picked)
             return slot_chosen[:n]
 
-        fam_map = _FAMILY_PREFERRED_STRONG if strong_tier else _FAMILY_PREFERRED_FLASH
+        fam_map = _FAMILY_PREFERRED_STRONG if use_strong else _FAMILY_PREFERRED_FLASH
         seq = list(family_sequence) if family_sequence else [FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4]
+        effective_pool = pool
 
         fam_models: dict[str, str] = {}
         for fam in (FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4):
-            cand_prefs = [m for m in role_cfg.models if model_family(m) == fam]
-            for extra in fam_map[fam]:
-                if extra not in cand_prefs:
-                    cand_prefs.append(extra)
-            fam_pool = [m for m in pool if model_family(m) == fam]
+            cand_prefs: list[str] = list(fam_map[fam])
+            if use_strong:
+                for m in role_cfg.models:
+                    if model_family(m) == fam and m not in cand_prefs:
+                        cand_prefs.append(m)
+            fam_pool = [m for m in effective_pool if model_family(m) == fam]
             if fam_pool:
                 picked = select_available_model(fam_pool, cand_prefs)
                 if picked:
@@ -188,20 +224,76 @@ class ModelRouter:
             for fam in (FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4):
                 if fam in fam_models and fam_models[fam] not in fallback_cycle:
                     fallback_cycle.append(fam_models[fam])
-            for m in role_cfg.models:
-                picked = select_available_model(pool, [m])
-                if picked and picked not in fallback_cycle:
-                    fallback_cycle.append(picked)
-            primary = select_available_model(pool, role_cfg.models)
+            if use_strong:
+                for m in role_cfg.models:
+                    picked = select_available_model(effective_pool, [m])
+                    if picked and picked not in fallback_cycle:
+                        fallback_cycle.append(picked)
+            primary = select_available_model(
+                effective_pool,
+                role_cfg.models if use_strong else ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash"],
+            )
             if primary and primary not in fallback_cycle:
                 fallback_cycle.insert(0, primary)
             if not fallback_cycle:
-                fallback_cycle = list(pool)
+                fallback_cycle = list(effective_pool)
             idx = 0
             while len(chosen) < n and fallback_cycle:
                 chosen.append(fallback_cycle[idx % len(fallback_cycle)])
                 idx += 1
         return chosen[:n]
+
+    def pick_fallback_model(
+        self,
+        role: str,
+        failed_model: str,
+        *,
+        exclude: set[str] | None = None,
+        exclude_families: set[str] | None = None,
+    ) -> str | None:
+        excl = {m.strip().lower() for m in (exclude or set())}
+        excl.add(failed_model.strip().lower())
+        only_flash = is_flash_model(failed_model) or (role.strip().lower() in _FLASH_ONLY_ROLES)
+        pool = self._active_models(exclude=excl, flash_only=only_flash)
+        if not pool:
+            return None
+        base = failed_model.strip().lower().rsplit("/", 1)[-1]
+        same_fam_down = _SAME_FAMILY_DOWNGRADE.get(base)
+        if same_fam_down:
+            matched_same = [m for m in pool if m.strip().lower().rsplit("/", 1)[-1] == same_fam_down]
+            if matched_same:
+                return matched_same[0]
+        excl_fams = {f.strip().lower() for f in (exclude_families or set()) if f and f.strip()}
+        cand_pool = pool
+        if excl_fams:
+            filtered = [m for m in pool if model_family(m) not in excl_fams]
+            if filtered:
+                cand_pool = filtered
+        if only_flash:
+            return select_available_model(cand_pool, ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash"])
+        role_cfg = self.config.resolve_llm_role(role)
+        return select_available_model(cand_pool, role_cfg.models)
+
+    def estimate_call_cost(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        *,
+        effort: str = "low",
+        max_tokens: int = 2400,
+    ) -> float:
+        utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
+        approx_in = max(100, math.ceil(utf8_bytes / 2.4) + 64)
+        eff = safe_reasoning_effort(model, effort)
+        if eff in {"high", "max"}:
+            exp_out = max_tokens
+        elif eff == "medium":
+            exp_out = min(max_tokens, 3200)
+        elif eff == "none":
+            exp_out = min(max_tokens, 1000)
+        else:
+            exp_out = min(max_tokens, 2200)
+        return estimate_cost_cny(model, approx_in, exp_out)
 
     def resolve_effort_and_tokens(
         self,
@@ -258,11 +350,14 @@ class ModelRouter:
         valid_aliases: set[str] | None = None,
         allow_fallback: bool = True,
         allow_repair: bool = True,
+        log_role: str | None = None,
+        exclude_families: set[str] | None = None,
     ) -> StructuredCallResult:
         role_cfg = self.config.resolve_llm_role(role)
         chosen_model = model or self.pick_model(role)
         if not chosen_model:
             return StructuredCallResult(ok=False, error="no_available_model")
+        effective_log_role = (log_role or role).strip() or role
 
         total_cost = 0.0
         tried_models: set[str] = set()
@@ -294,6 +389,7 @@ class ModelRouter:
                 max_wait_seconds=max_wait_seconds,
                 deadline=deadline,
                 scenario_name=scenario_name,
+                role=effective_log_role,
             )
             total_cost += outcome.charged_cny
             last_outcome = outcome
@@ -321,19 +417,26 @@ class ModelRouter:
             is_empty_trunc = (resp is not None and not resp.content.strip()) or (
                 "empty-content" in err_low or "empty reasoning" in err_low
             )
+            if is_empty_trunc and eff in {"medium", "high", "max"}:
+                current_effort_override = "low"
+                continue
             if is_empty_trunc and eff != "none" and spec.supports_none_off:
                 current_effort_override = "none"
                 continue
-            alt_model = self.pick_model(role, exclude=tried_models)
+            alt_model = self.pick_fallback_model(
+                role,
+                current_model,
+                exclude=tried_models,
+                exclude_families=exclude_families,
+            )
             if alt_model:
                 current_model = alt_model
-                alt_spec = get_model_spec(alt_model)
-                current_effort_override = "none" if (is_empty_trunc and alt_spec.supports_none_off) else None
+                current_effort_override = None
             else:
-                if eff != "none" and spec.supports_none_off:
-                    current_effort_override = "none"
-                elif eff != "low":
+                if eff in {"medium", "high", "max"}:
                     current_effort_override = "low"
+                elif eff != "none" and spec.supports_none_off:
+                    current_effort_override = "none"
                 else:
                     break
 
@@ -399,17 +502,20 @@ class ModelRouter:
             {"role": "assistant", "content": last_resp.content[:1200]},
             {"role": "user", "content": format_repair_instruction(role, val.errors)},
         ]
-        repair_eff = safe_reasoning_effort(last_resp.model, last_resp.reasoning_effort or "low")
+        repair_spec = get_model_spec(last_resp.model)
+        repair_eff = "none" if repair_spec.supports_none_off else safe_reasoning_effort(last_resp.model, "low")
+        repair_max_tokens = 2048 if repair_eff == "none" else 3072
         repair_outcome = self.client.chat_completion_outcome(
             model=last_resp.model,
             messages=repair_msgs,
             reasoning_effort=repair_eff,
-            max_tokens=calibrate_max_tokens(repair_eff, 2048),
+            max_tokens=repair_max_tokens,
             temperature=0.0,
             scenario_budget_remaining_cny=rem_budget,
             max_wait_seconds=min(45.0, max(12.0, rem_time - 6.0)),
             deadline=deadline,
             scenario_name=scenario_name,
+            role=f"{effective_log_role}_repair",
         )
         total_cost += repair_outcome.charged_cny
         if repair_outcome.response is not None and repair_outcome.response.raw_json is not None:

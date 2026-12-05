@@ -377,8 +377,9 @@ class TestEnvAndDetectors(unittest.TestCase):
                 )
 
             xml_events = [
-                _ev_4769("2025-01-01T10:00:01Z", "common_svc", "10.0.0.10", "u1"),
-                _ev_4769("2025-01-01T10:00:02Z", "common_svc", "10.0.0.11", "u2"),
+                _ev_4769("2025-01-01T10:00:00Z", "common_svc", "10.0.0.10", "u1"),
+                _ev_4769("2025-01-01T10:00:01Z", "common_svc", "10.0.0.11", "u2"),
+                _ev_4769("2025-01-01T10:00:02Z", "common_svc", "10.0.0.12", "u3"),
                 _ev_4769("2025-01-01T10:00:03Z", "rare_sql_svc", "10.0.0.20", "attacker"),
             ]
             (dc_dir / "windows_event_security.xml").write_text(
@@ -405,9 +406,10 @@ class TestEnvAndDetectors(unittest.TestCase):
             ]
             (dc_dir / "ecar.json").write_text("\n".join(ecar_lines) + "\n", encoding="utf-8")
             idx = {
-                "k1": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 1},
-                "k2": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 2},
-                "k3": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 3},
+                "k0": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 1},
+                "k1": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 2},
+                "k2": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 3},
+                "k3": {"filepath": "data/DC-01.example.local/windows_event_security.xml", "linenumber": 4},
                 "e1": {"filepath": "data/DC-01.example.local/ecar.json", "linenumber": 1},
                 "e2": {"filepath": "data/DC-01.example.local/ecar.json", "linenumber": 2},
                 "e3": {"filepath": "data/DC-01.example.local/ecar.json", "linenumber": 3},
@@ -421,6 +423,7 @@ class TestEnvAndDetectors(unittest.TestCase):
                 data_dir=data_dir,
                 baseline=CrossScenarioBaseline(num_online_scenarios=1),
             )
+            self.assertNotIn("k0", graph.rule_hits_by_id)
             self.assertNotIn("k1", graph.rule_hits_by_id)
             self.assertNotIn("k2", graph.rule_hits_by_id)
             self.assertIn("k3", graph.rule_hits_by_id)

@@ -34,12 +34,15 @@ from submission_agent.env.cluster_ranking import (
 from submission_agent.env.cohesion_guard import filter_host_cohesion
 from submission_agent.env.models import (
     GENERIC_CACHE_EXTS,
+    IPV4_RE,
     RARE_EXT_IP_MAX_HITS,
     SYSTEM_LOGON_IDS,
     DisjointSet,
     EntityCluster,
     ProcessNode,
+    is_benign_infra_domain,
     norm_ext_domain,
+    normalize_logon_id,
 )
 from submission_agent.env.telemetry_store import ScenarioTelemetryStore
 from submission_agent.env.templates import (
@@ -68,15 +71,18 @@ _COMPACT_RETAIN_TYPES = frozenset(
         "eCAR:USER_SESSION:LOGIN",
         "eCAR:THREAD:REMOTE_CREATE",
         "eCAR:PROCESS:OPEN",
+        "Sysmon:4",
         "Sysmon:8",
         "Sysmon:10",
         "Sysmon:12",
         "Sysmon:13",
         "Sysmon:14",
+        "Sysmon:16",
         "Sysmon:19",
         "Sysmon:20",
         "Sysmon:21",
         "Sysmon:22",
+        "WinSec:1100",
         "WinSec:4624",
         "WinSec:4625",
         "WinSec:4648",
@@ -89,9 +95,18 @@ _COMPACT_RETAIN_TYPES = frozenset(
         "WinSec:4756",
         "WinSec:4768",
         "WinSec:4769",
+        "WinSec:4946",
+        "WinSec:4947",
+        "WinSec:4948",
+        "WinSec:4950",
+        "WinSec:5136",
         "WinSec:5140",
         "WinSec:5145",
         "WinSec:1102",
+        "WinDef:1116",
+        "WinDef:1117",
+        "WinDef:5001",
+        "WinDef:5007",
         "WinSys:7045",
         "WinPS:4104",
         "WinWMI:5861",
@@ -163,6 +178,32 @@ _SYSLOG_SIGNAL_TOKENS = (
 )
 
 
+_INFRA_PRUNABLE_EXFIL_RULES = frozenset(
+    {
+        "EXFIL_HIGH_RATIO_EXT_UPLOAD",
+        "EXFIL_LARGE_EXT_UPLOAD",
+        "EXFIL_HTTP_POST_UPLOAD",
+    }
+)
+
+
+def _clean_domain_candidate(raw: str) -> str:
+    d = (raw or "").strip().lower()
+    if not d or d.startswith("["):
+        return ""
+    if ":" in d:
+        host_part, _, port_part = d.rpartition(":")
+        if ":" in host_part or not port_part.isdigit():
+            return ""
+        d = host_part
+    d = d.rstrip(".")
+    if not d or "." not in d or IPV4_RE.fullmatch(d):
+        return ""
+    if ip_class(d) in {"int", "ext", "local"}:
+        return ""
+    return d
+
+
 class ScenarioEntityGraph:
     def __init__(
         self,
@@ -198,10 +239,12 @@ class ScenarioEntityGraph:
         self.zeek_by_fuid: dict[str, list[str]] = defaultdict(list)
         self.zeek_fuid_to_uids: dict[str, set[str]] = defaultdict(set)
         self.zeek_conn_by_tuple: dict[tuple[str, str, str, str], list[tuple[float, float, str]]] = defaultdict(list)
+        self.zeek_conn_by_3tuple: dict[tuple[str, str, str], list[tuple[float, float, str]]] = defaultdict(list)
         self.zeek_dns_by_src_dom: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
         self.ecar_logins_by_logon: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.ecar_logins_by_session: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.winsec_4624_by_logon: dict[tuple[str, str], list[str]] = defaultdict(list)
+        self.winsec_linked_logon: dict[tuple[str, str], set[str]] = defaultdict(set)
         self.syslog_by_session: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.syslog_auth_by_host_user: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.syslog_sudo_by_host: dict[str, list[str]] = defaultdict(list)
@@ -215,6 +258,8 @@ class ScenarioEntityGraph:
         self.ext_ip_procs: dict[str, set[str]] = defaultdict(set)
         self.ext_dom_hosts: dict[str, set[str]] = defaultdict(set)
         self.ext_dom_procs: dict[str, set[str]] = defaultdict(set)
+        self.ext_ip_domains: dict[str, set[str]] = defaultdict(set)
+        self.known_infra_ext_ips: set[str] = set()
         self.proc_injection_edges: list[tuple[str, str, str]] = []
         self.file_write_events_by_path: dict[tuple[str, str], list[tuple[float | None, str]]] = defaultdict(list)
         self.source_counts: Counter[str] = Counter()
@@ -272,13 +317,26 @@ class ScenarioEntityGraph:
     def is_rare_ext_ip(self, ip: str) -> bool:
         if not ip or ip_class(ip) != "ext":
             return False
+        if ip in self.known_infra_ext_ips:
+            return False
+        total_hits = self.ext_ip_total_hits.get(ip, 0)
+        if total_hits > RARE_EXT_IP_MAX_HITS:
+            if self.baseline is None or total_hits > 120:
+                return False
+            ent_h = hash_template(f"ent:ip|{ip}")
+            src_h = hash_template(f"ent:src_ip|{ip}")
+            if (
+                self.baseline.entity_other_df(self.scenario_name, ent_h) > 0
+                or self.baseline.entity_other_df(self.scenario_name, src_h) > 0
+            ):
+                return False
         hosts = self.ext_ip_hosts.get(ip)
         procs = self.ext_ip_procs.get(ip)
         if hosts or procs:
             h_cnt = len(hosts) if hosts else 0
             p_cnt = len(procs) if procs else 0
             return h_cnt <= 2 and p_cnt <= 2
-        return self.ext_ip_total_hits.get(ip, 0) <= RARE_EXT_IP_MAX_HITS
+        return True
 
     def is_rare_ext_domain(self, domain: str) -> str:
         d = norm_ext_domain(domain)
@@ -311,6 +369,10 @@ class ScenarioEntityGraph:
         self.ext_ip_procs.clear()
         self.ext_dom_hosts.clear()
         self.ext_dom_procs.clear()
+        self.known_infra_ext_ips.clear()
+        for ip, doms in self.ext_ip_domains.items():
+            if doms and all(is_benign_infra_domain(d) for d in doms):
+                self.known_infra_ext_ips.add(ip)
         for ev in self.events.values():
             ep_hosts: set[str] = set()
             if ev.host and not self.is_sensor_host(ev.host):
@@ -335,6 +397,39 @@ class ScenarioEntityGraph:
                         self.ext_dom_hosts[dom].update(ep_hosts)
                     if pbase:
                         self.ext_dom_procs[dom].add(pbase)
+        self._prune_known_infra_exfil_hits()
+
+    def _prune_known_infra_exfil_hits(self) -> None:
+        if not self.known_infra_ext_ips:
+            return
+        to_pop: list[str] = []
+        for pid, hits in list(self.rule_hits_by_id.items()):
+            if not any(h.rule_id in _INFRA_PRUNABLE_EXFIL_RULES for h in hits):
+                continue
+            ev = self.events.get(pid)
+            if ev is None or ev.dst_ip not in self.known_infra_ext_ips:
+                continue
+            kept = [h for h in hits if h.rule_id not in _INFRA_PRUNABLE_EXFIL_RULES]
+            if kept:
+                self.rule_hits_by_id[pid] = kept
+            else:
+                to_pop.append(pid)
+        for pid in to_pop:
+            self.rule_hits_by_id.pop(pid, None)
+        for node in self.procs.values():
+            if not node.rule_hits:
+                continue
+            if not any(h.rule_id in _INFRA_PRUNABLE_EXFIL_RULES for h in node.rule_hits):
+                continue
+            node.rule_hits = [
+                h
+                for h in node.rule_hits
+                if not (
+                    h.rule_id in _INFRA_PRUNABLE_EXFIL_RULES
+                    and (hev := self.events.get(h.physical_id)) is not None
+                    and hev.dst_ip in self.known_infra_ext_ips
+                )
+            ]
 
     def _event_lateral_pair(self, ev: NormalizedEvent) -> tuple[str, str] | None:
         ev_host = self.resolve_host_name(ev.host)
@@ -477,6 +572,22 @@ class ScenarioEntityGraph:
         kerb_user_spn_counts: dict[tuple[str, str], int] = defaultdict(int)
         kerb_user_spns: dict[str, set[str]] = defaultdict(set)
         kerb_spn_total: dict[str, int] = defaultdict(int)
+        seen_ext_ip_buckets: set[tuple[str, str, int]] = set()
+
+        def _count_ext_ip_hit(ip: str, peer_ip: str, host: str, ts: float | None) -> None:
+            cur = graph.ext_ip_total_hits[ip]
+            if ts is None or cur > 200:
+                graph.ext_ip_total_hits[ip] = cur + 1
+                return
+            host_or_src = (
+                peer_ip
+                if (peer_ip and ip_class(peer_ip) == "int")
+                else (host.lower() if host else peer_ip)
+            )
+            bkey = (host_or_src, ip, int(ts // 2))
+            if bkey not in seen_ext_ip_buckets:
+                seen_ext_ip_buckets.add(bkey)
+                graph.ext_ip_total_hits[ip] = cur + 1
 
         def _record_ip_vote(ip: str, raw_h: str, weight: int, ts: float | None) -> None:
             if not ip or not raw_h or ip_class(ip) != "int":
@@ -573,7 +684,7 @@ class ScenarioEntityGraph:
                     if ntlm_host:
                         _record_ip_vote(ev.src_ip, ntlm_host, 2, ev.timestamp)
                 elif ev.source_type == "web_access":
-                    srv_ip = str(ev.extra.get("server_ip") or "").strip()
+                    srv_ip = str(ev.extra.get("server_ip") or ev.dst_ip or "").strip()
                     if srv_ip and ev.host:
                         _record_ip_vote(srv_ip, ev.host, 2, ev.timestamp)
 
@@ -597,20 +708,41 @@ class ScenarioEntityGraph:
                 ransom_det.observe(ev)
 
                 if ev.dst_ip and ip_class(ev.dst_ip) == "ext":
-                    graph.ext_ip_total_hits[ev.dst_ip] += 1
+                    _count_ext_ip_hit(ev.dst_ip, ev.src_ip, ev.host, ev.timestamp)
+                    if ev.domain and ev.source_type in {"zeek_ssl", "zeek_http"}:
+                        cand_dom = _clean_domain_candidate(ev.domain)
+                        if cand_dom:
+                            graph.ext_ip_domains[ev.dst_ip].add(cand_dom)
                 if ev.src_ip and ip_class(ev.src_ip) == "ext":
-                    graph.ext_ip_total_hits[ev.src_ip] += 1
+                    _count_ext_ip_hit(ev.src_ip, ev.dst_ip, ev.host, ev.timestamp)
                 if ev.domain:
-                    ext_dom = norm_ext_domain(ev.domain)
-                    if ext_dom:
-                        graph.ext_dom_total_hits[ext_dom] += 1
+                    dom_clean = _clean_domain_candidate(ev.domain)
+                    if dom_clean:
+                        ext_dom = norm_ext_domain(dom_clean)
+                        if ext_dom:
+                            graph.ext_dom_total_hits[ext_dom] += 1
+                        if ev.source_type == "zeek_dns":
+                            raw_ans = ev.extra.get("answers")
+                            ans_items = raw_ans if isinstance(raw_ans, list) else ([str(raw_ans)] if raw_ans else [])
+                            for ans_item in ans_items:
+                                for m_ip in IPV4_RE.finditer(str(ans_item)):
+                                    ip_val = m_ip.group(0)
+                                    if ip_class(ip_val) == "ext":
+                                        graph.ext_ip_domains[ip_val].add(dom_clean)
+                        elif ev.event_type == "Sysmon:22":
+                            qres = str(ev.extra.get("QueryResults") or "")
+                            if qres:
+                                for m_ip in IPV4_RE.finditer(qres):
+                                    ip_val = m_ip.group(0)
+                                    if ip_class(ip_val) == "ext":
+                                        graph.ext_ip_domains[ip_val].add(dom_clean)
 
                 rule_hits = evaluate_universal_rules(ev)
                 if rule_hits and should_suppress_bg_rule:
                     rule_hits = [
                         h
                         for h in rule_hits
-                        if h.score >= 0.86 or h.rule_id not in BG_SUPPRESSIBLE_RULES
+                        if h.rule_id not in BG_SUPPRESSIBLE_RULES
                     ]
                 if rule_hits:
                     graph.rule_hits_by_id[ev.physical_id].extend(rule_hits)
@@ -711,8 +843,9 @@ class ScenarioEntityGraph:
                     elif ev.event_type == "eCAR:PROCESS:TERMINATE":
                         retained_ecar_terms.append(ev)
                     elif ev.event_type == "eCAR:USER_SESSION:LOGIN":
-                        if ev.logon_id:
-                            graph.ecar_logins_by_logon[(ev.host, ev.logon_id)].append(ev.physical_id)
+                        norm_lid = normalize_logon_id(ev.logon_id)
+                        if norm_lid:
+                            graph.ecar_logins_by_logon[(ev.host, norm_lid)].append(ev.physical_id)
                         if ev.session_id:
                             graph.ecar_logins_by_session[(ev.host, ev.session_id)].append(ev.physical_id)
                         if ev.src_ip and ip_class(ev.src_ip) in {"int", "ext"}:
@@ -832,6 +965,25 @@ class ScenarioEntityGraph:
 
     def _attach_auditd_events(self, auditd_events: list[NormalizedEvent]) -> None:
         proc_by_audit_seq: dict[tuple[str, str], str] = {}
+        execve_seqs: set[tuple[str, str]] = set()
+        execve_ts_by_host_pid: dict[tuple[str, str], list[float]] = defaultdict(list)
+        for ev in auditd_events:
+            atype = str(ev.extra.get("audit_type") or "").upper()
+            aseq = str(ev.extra.get("audit_seq") or "").strip()
+            if atype == "EXECVE":
+                if aseq:
+                    execve_seqs.add((ev.host, aseq))
+                if ev.pid and ev.timestamp is not None:
+                    execve_ts_by_host_pid[(ev.host, ev.pid)].append(ev.timestamp)
+        for ev in auditd_events:
+            atype = str(ev.extra.get("audit_type") or "").upper()
+            if atype == "SYSCALL" and ev.pid and ev.timestamp is not None:
+                sc = str(ev.extra.get("syscall") or ev.action or "").lower()
+                if sc in {"execve", "execveat", "59", "322"}:
+                    execve_ts_by_host_pid[(ev.host, ev.pid)].append(ev.timestamp)
+        for ts_list in execve_ts_by_host_pid.values():
+            ts_list.sort()
+
         deferred: list[NormalizedEvent] = []
         for ev in auditd_events:
             atype = str(ev.extra.get("audit_type") or "").upper()
@@ -839,19 +991,27 @@ class ScenarioEntityGraph:
             if atype not in {"SYSCALL", "EXECVE"} or not ev.pid:
                 deferred.append(ev)
                 continue
+            sc = str(ev.extra.get("syscall") or ev.action or "").lower()
+            is_exec = (
+                atype == "EXECVE"
+                or (bool(aseq) and (ev.host, aseq) in execve_seqs)
+                or sc in {"execve", "execveat", "59", "322"}
+            )
             pkey = proc_by_audit_seq.get((ev.host, aseq)) if aseq else None
             if pkey is None:
                 pkey = self._match_proc_by_pid_time(
                     ev.host,
                     ev.pid,
                     ev.timestamp,
-                    is_create=(atype == "EXECVE"),
-                    max_delta=2.0 if atype == "EXECVE" else 30.0,
+                    is_create=is_exec,
+                    max_delta=2.0 if is_exec else 30.0,
                     image_hint=ev.image_path,
+                    strict_window=not is_exec,
+                    next_exec_ts_map=execve_ts_by_host_pid if not is_exec else None,
                 )
             if pkey is not None:
                 node = self.procs[pkey]
-                if atype == "EXECVE" or not node.create_ids:
+                if is_exec or not node.create_ids:
                     if ev.physical_id not in node.create_ids:
                         node.create_ids.append(ev.physical_id)
                 elif ev.dst_ip:
@@ -863,6 +1023,12 @@ class ScenarioEntityGraph:
                     node.command_line = ev.command_line
                 if ev.image_path and not node.image:
                     node.image = ev.image_path
+                if ev.session_id and not node.session_id:
+                    node.session_id = ev.session_id
+                if ev.ppid and not node.ppid:
+                    node.ppid = ev.ppid
+                if ev.user and not node.user:
+                    node.user = ev.user
             else:
                 pkey = f"{ev.host}:aud:{ev.pid}:{ev.linenumber}"
                 node = ProcessNode(
@@ -896,6 +1062,8 @@ class ScenarioEntityGraph:
                     is_create=False,
                     max_delta=30.0,
                     image_hint=ev.image_path,
+                    strict_window=True,
+                    next_exec_ts_map=execve_ts_by_host_pid,
                 )
             if pkey is None:
                 continue
@@ -933,7 +1101,11 @@ class ScenarioEntityGraph:
                 node.has_signal()
                 or node.has_novel_image
                 or node.flow_events
-                or (node.logon_id and node.logon_id not in SYSTEM_LOGON_IDS and node.zeek_uids)
+                or (
+                    (norm_node_lid := normalize_logon_id(node.logon_id))
+                    and norm_node_lid not in SYSTEM_LOGON_IDS
+                    and node.zeek_uids
+                )
             ):
                 keep_proc_keys.add(pkey)
             elif node.create_ts is not None and node.host in cluster_windows_by_host:
@@ -1008,11 +1180,12 @@ class ScenarioEntityGraph:
             if ev.object_id:
                 keep_fuids.add(ev.object_id)
                 keep_uids.update(self.zeek_fuid_to_uids.get(ev.object_id, ()))
-            certs = ev.extra.get("cert_chain_fuids")
-            if isinstance(certs, list):
-                for cf in certs:
-                    if cf:
-                        keep_fuids.add(str(cf))
+            for fuid_key in ("cert_chain_fuids", "orig_fuids", "resp_fuids", "fuids"):
+                flist = ev.extra.get(fuid_key)
+                if isinstance(flist, list):
+                    for cf in flist:
+                        if cf:
+                            keep_fuids.add(str(cf))
         for uid in keep_uids:
             for zpid in self.zeek_by_uid.get(uid, ()):
                 keep_ids.add(zpid)
@@ -1020,11 +1193,12 @@ class ScenarioEntityGraph:
                 if zev is not None:
                     if zev.object_id:
                         keep_fuids.add(zev.object_id)
-                    certs = zev.extra.get("cert_chain_fuids")
-                    if isinstance(certs, list):
-                        for cf in certs:
-                            if cf:
-                                keep_fuids.add(str(cf))
+                    for fuid_key in ("cert_chain_fuids", "orig_fuids", "resp_fuids", "fuids"):
+                        flist = zev.extra.get(fuid_key)
+                        if isinstance(flist, list):
+                            for cf in flist:
+                                if cf:
+                                    keep_fuids.add(str(cf))
         for fuid in keep_fuids:
             for zpid in self.zeek_by_fuid.get(fuid, ()):
                 keep_ids.add(zpid)
@@ -1042,6 +1216,7 @@ class ScenarioEntityGraph:
             {f: kept for f, pids in self.zeek_by_fuid.items() if (kept := [p for p in pids if p in keep_ids])},
         )
         self.zeek_conn_by_tuple.clear()
+        self.zeek_conn_by_3tuple.clear()
         self.zeek_dns_by_src_dom.clear()
         self.file_write_events_by_path = defaultdict(
             list,
@@ -1125,9 +1300,13 @@ class ScenarioEntityGraph:
                             tags=h.tags,
                         )
                     )
-                elif host_cnt >= 2 or pair_cnt >= 4 or svc_tot >= 6:
+                elif (
+                    (host_cnt >= 3 or svc_tot >= 6)
+                    if not svc.startswith("http/")
+                    else (host_cnt >= 2 or pair_cnt >= 4 or svc_tot >= 6)
+                ):
                     continue
-                elif svc_tot <= 2 and host_cnt <= 1:
+                elif svc_tot <= 2 and host_cnt <= 1 and not svc.startswith("http/"):
                     updated.append(
                         CandidateHit(
                             physical_id=h.physical_id,
@@ -1167,21 +1346,27 @@ class ScenarioEntityGraph:
                     s_cu = str(cu).strip()
                     if s_cu:
                         self.zeek_fuid_to_uids[ev.object_id].add(s_cu)
-        cert_fuids = ev.extra.get("cert_chain_fuids")
-        if isinstance(cert_fuids, list) and ev.uid:
-            for cf in cert_fuids:
-                s_cf = str(cf).strip()
-                if s_cf:
-                    self.zeek_fuid_to_uids[s_cf].add(ev.uid)
+        for fuid_key in ("cert_chain_fuids", "orig_fuids", "resp_fuids", "fuids"):
+            fuid_list = ev.extra.get(fuid_key)
+            if isinstance(fuid_list, list) and ev.uid:
+                for cf in fuid_list:
+                    s_cf = str(cf).strip()
+                    if s_cf:
+                        self.zeek_fuid_to_uids[s_cf].add(ev.uid)
         if stream == "conn" and ev.src_ip and ev.dst_ip and ev.uid:
             raw_dur = ev.extra.get("duration")
             try:
                 z_dur = max(0.0, float(raw_dur)) if raw_dur not in (None, "", "-") else 0.0
             except (TypeError, ValueError):
                 z_dur = 0.0
+            ts_val = ev.timestamp or 0.0
             self.zeek_conn_by_tuple[(ev.src_ip, ev.src_port, ev.dst_ip, ev.dst_port)].append(
-                (ev.timestamp or 0.0, z_dur, ev.uid)
+                (ts_val, z_dur, ev.uid)
             )
+            if ev.dst_port:
+                self.zeek_conn_by_3tuple[(ev.src_ip, ev.dst_ip, ev.dst_port)].append(
+                    (ts_val, z_dur, ev.uid)
+                )
         elif stream == "dns" and ev.src_ip and ev.domain and ev.uid:
             self.zeek_dns_by_src_dom[(ev.src_ip, ev.domain.lower())].append(
                 (ev.timestamp or 0.0, ev.uid)
@@ -1263,6 +1448,8 @@ class ScenarioEntityGraph:
         is_term: bool = False,
         max_delta: float = 5.0,
         image_hint: str = "",
+        strict_window: bool = False,
+        next_exec_ts_map: dict[tuple[str, str], list[float]] | None = None,
     ) -> str | None:
         if not pid:
             return None
@@ -1272,7 +1459,7 @@ class ScenarioEntityGraph:
         hint_base = path_basename(image_hint)
         if len(cands) == 1 and ts is None:
             cand_node = self.procs[cands[0]]
-            if is_create and hint_base and cand_node.image and path_basename(cand_node.image) != hint_base:
+            if hint_base and cand_node.image and path_basename(cand_node.image) != hint_base:
                 return None
             return cands[0]
         best_key: str | None = None
@@ -1307,9 +1494,34 @@ class ScenarioEntityGraph:
                         best_dist = dist
                         best_key = pkey
             else:
+                if hint_base and node.image and path_basename(node.image) != hint_base:
+                    continue
                 if node.create_ts is not None and ts is not None:
-                    end = node.term_ts + 5.0 if node.term_ts is not None else node.create_ts + 86400.0
-                    if node.create_ts - 5.0 <= ts <= end:
+                    if strict_window:
+                        if node.term_ts is not None:
+                            end = node.term_ts + 5.0
+                        else:
+                            next_ts: float | None = None
+                            for other_k in cands:
+                                if other_k == pkey:
+                                    continue
+                                other_ts = self.procs[other_k].create_ts
+                                if other_ts is not None and other_ts > node.create_ts + 0.001 and (
+                                    next_ts is None or other_ts < next_ts
+                                ):
+                                    next_ts = other_ts
+                            if next_exec_ts_map is not None:
+                                e_list = next_exec_ts_map.get((host, pid))
+                                if e_list:
+                                    idx = bisect.bisect_right(e_list, node.create_ts + 0.001)
+                                    if idx < len(e_list) and (next_ts is None or e_list[idx] < next_ts):
+                                        next_ts = e_list[idx]
+                            end = (next_ts - 1e-6) if next_ts is not None else node.create_ts + 86400.0
+                        lo = node.create_ts - min(5.0, max_delta)
+                    else:
+                        end = node.term_ts + 5.0 if node.term_ts is not None else node.create_ts + 86400.0
+                        lo = node.create_ts - 5.0
+                    if lo <= ts <= end:
                         dist = abs(ts - node.create_ts)
                         if dist < best_dist:
                             best_dist = dist
@@ -1439,7 +1651,21 @@ class ScenarioEntityGraph:
             eid = ev.action
             if eid == "4624":
                 if ev.logon_id:
-                    self.winsec_4624_by_logon[(ev.host, ev.logon_id)].append(ev.physical_id)
+                    norm_lid = normalize_logon_id(ev.logon_id)
+                    self.winsec_4624_by_logon[(ev.host, norm_lid)].append(ev.physical_id)
+                    if norm_lid != ev.logon_id:
+                        self.winsec_4624_by_logon[(ev.host, ev.logon_id)].append(ev.physical_id)
+                    raw_linked = str(ev.extra.get("TargetLinkedLogonId") or "")
+                    linked_lid = normalize_logon_id(raw_linked) if raw_linked.strip() else ""
+                    if (
+                        norm_lid
+                        and norm_lid not in SYSTEM_LOGON_IDS
+                        and linked_lid
+                        and linked_lid not in SYSTEM_LOGON_IDS
+                        and linked_lid != norm_lid
+                    ):
+                        self.winsec_linked_logon[(ev.host, norm_lid)].add(linked_lid)
+                        self.winsec_linked_logon[(ev.host, linked_lid)].add(norm_lid)
                 if ev.src_ip and ip_class(ev.src_ip) in {"int", "ext"}:
                     self.logins_by_host_src_ip[(ev.host, ev.src_ip)].append(ev.physical_id)
             elif eid == "4688":
@@ -1555,15 +1781,40 @@ class ScenarioEntityGraph:
     def _match_zeek_for_flow(self, ev: NormalizedEvent) -> list[str]:
         if not (ev.src_ip and ev.dst_ip):
             return []
-        cands = self.zeek_conn_by_tuple.get((ev.src_ip, ev.src_port, ev.dst_ip, ev.dst_port))
-        if not cands:
-            return []
         ts = ev.timestamp or 0.0
-        matched: list[str] = []
-        for zts, z_dur, uid in cands:
-            if abs(zts - ts) <= 12.0 or (z_dur > 0.0 and (zts - 12.0) <= ts <= (zts + z_dur + 12.0)):
-                matched.append(uid)
-        return matched
+        for tup in (
+            (ev.src_ip, ev.src_port, ev.dst_ip, ev.dst_port),
+            (ev.dst_ip, ev.dst_port, ev.src_ip, ev.src_port),
+        ):
+            cands = self.zeek_conn_by_tuple.get(tup)
+            if not cands:
+                continue
+            matched = [
+                uid
+                for zts, z_dur, uid in cands
+                if abs(zts - ts) <= 12.0 or (z_dur > 0.0 and (zts - 12.0) <= ts <= (zts + z_dur + 12.0))
+            ]
+            if matched:
+                return matched
+        fallback_tuples: list[tuple[str, str, str]] = []
+        if not ev.src_port and ev.dst_port:
+            fallback_tuples.append((ev.src_ip, ev.dst_ip, ev.dst_port))
+            fallback_tuples.append((ev.dst_ip, ev.src_ip, ev.dst_port))
+        elif ev.src_port and not ev.dst_port:
+            fallback_tuples.append((ev.dst_ip, ev.src_ip, ev.src_port))
+            fallback_tuples.append((ev.src_ip, ev.dst_ip, ev.src_port))
+        for tup3 in fallback_tuples:
+            cands3 = self.zeek_conn_by_3tuple.get(tup3)
+            if not cands3:
+                continue
+            matched3 = [
+                uid
+                for zts, z_dur, uid in cands3
+                if abs(zts - ts) <= 6.0 or (z_dur > 0.0 and (zts - 6.0) <= ts <= (zts + z_dur + 6.0))
+            ]
+            if matched3:
+                return matched3[:4]
+        return []
 
     def _expand_zeek_uid(self, uid: str) -> list[str]:
         ids: list[str] = []
@@ -1577,11 +1828,12 @@ class ScenarioEntityGraph:
             if ev is not None:
                 if ev.object_id:
                     fuids.add(ev.object_id)
-                certs = ev.extra.get("cert_chain_fuids")
-                if isinstance(certs, list):
-                    for cf in certs:
-                        if cf:
-                            fuids.add(str(cf))
+                for fuid_key in ("cert_chain_fuids", "orig_fuids", "resp_fuids", "fuids"):
+                    flist = ev.extra.get(fuid_key)
+                    if isinstance(flist, list):
+                        for cf in flist:
+                            if cf:
+                                fuids.add(str(cf))
         for fuid in fuids:
             for pid in self.zeek_by_fuid.get(fuid, []):
                 if pid not in seen:

@@ -4,7 +4,6 @@ from submission_agent.orchestration.nodes import (
     adjudicate_node,
     blindspot_audit_node,
     build_env_node,
-    challenge_node,
     finalize_node,
     investigate_node,
     ta_attribute_node,
@@ -15,11 +14,31 @@ from submission_agent.orchestration.state_graph import END, GraphRunResult, Stat
 from submission_agent.schema import ScenarioPrediction
 
 
+def _has_fast_path_anchor(state: InvestigationState) -> bool:
+    graph = state.graph
+    if graph is None or not state.strong_signal_clusters:
+        return False
+    linked_cids = {str(lk[k]) for lk in graph.cross_cluster_links for k in ("src", "dst")}
+    for c in state.strong_signal_clusters:
+        if c.cadence_tag == "PERIODIC_BG":
+            continue
+        if c.max_rule_score >= 0.90:
+            return True
+        if c.max_rule_score >= 0.85 and (
+            c.has_novel_image or len(c.modalities) >= 2 or len(c.hosts) >= 2 or c.cluster_id in linked_cids
+        ):
+            return True
+    return False
+
+
 def _route_after_build_env(state: InvestigationState) -> str:
     if state.final_prediction is not None or not state.can_use_llm:
         return "finalize"
     if state.graph is not None and not state.graph.clusters:
         return "blindspot_audit"
+    if _has_fast_path_anchor(state):
+        state.triage_fast_skipped = True
+        return "investigate"
     return "triage"
 
 
@@ -47,7 +66,7 @@ def _route_after_investigate(state: InvestigationState) -> str:
         and not state.strong_signal_clusters
     ):
         return "blindspot_audit"
-    return "challenge"
+    return "adjudicate"
 
 
 def _route_after_adjudicate(state: InvestigationState) -> str:
@@ -70,7 +89,6 @@ def build_investigation_graph() -> StateGraph[InvestigationState]:
     graph.add_node("triage", triage_node)
     graph.add_node("blindspot_audit", blindspot_audit_node)
     graph.add_node("investigate", investigate_node)
-    graph.add_node("challenge", challenge_node)
     graph.add_node("adjudicate", adjudicate_node)
     graph.add_node("ta_attribute", ta_attribute_node)
     graph.add_node("finalize", finalize_node)
@@ -82,7 +100,6 @@ def build_investigation_graph() -> StateGraph[InvestigationState]:
     graph.add_conditional_edges("triage", _route_after_triage)
     graph.add_conditional_edges("blindspot_audit", _route_after_blindspot)
     graph.add_conditional_edges("investigate", _route_after_investigate)
-    graph.add_edge("challenge", "adjudicate")
     graph.add_conditional_edges("adjudicate", _route_after_adjudicate)
     graph.add_edge("ta_attribute", "finalize")
     graph.add_edge("finalize", END)

@@ -13,7 +13,7 @@ from submission_agent.env.models import (
     norm_ext_domain,
     normalize_pattern_cmd,
 )
-from submission_agent.env.templates import normalize_text
+from submission_agent.env.templates import hash_template, normalize_text
 from submission_agent.env.witness_extractor import classify_process_events
 from submission_agent.schema import (
     LATERAL_PORTS,
@@ -572,10 +572,32 @@ def dedupe_and_rank_clusters(
                     rep.has_bare_ip_tls,
                     rep.search_text,
                 ) = build_cluster_member_index(core_evs)
+        all_container_procs = bool(rep.process_keys) and all(
+            path_basename(graph.procs[pk].image) in CONTAINER_BASENAMES
+            for pk in rep.process_keys
+            if pk in graph.procs
+        )
+        has_unique_rare_ext = (
+            graph.baseline is not None
+            and any(
+                graph.is_rare_ext_ip(ip)
+                and ip not in graph.known_infra_ext_ips
+                and len(graph.ext_ip_hosts.get(ip, ())) <= 2
+                and len(graph.ext_ip_procs.get(ip, ())) <= 2
+                and graph.baseline.entity_other_df(graph.scenario_name, hash_template(f"ent:ip|{ip}")) == 0
+                and graph.baseline.entity_other_df(graph.scenario_name, hash_template(f"ent:src_ip|{ip}")) == 0
+                for ip in rep.ext_ips
+            )
+        )
         is_c2_beacon_like = (
             rep.has_self_signed_ip_cert
             or rep.has_bare_ip_tls
-            or any(graph.is_rare_ext_ip(ip) for ip in rep.ext_ips)
+            or (
+                any(graph.is_rare_ext_ip(ip) for ip in rep.ext_ips)
+                and not all_container_procs
+                and (rep.max_rule_score >= 0.78 or rep.has_novel_image)
+            )
+            or has_unique_rare_ext
         )
         if cadence_tag == "PERIODIC_BG" and is_c2_beacon_like:
             cadence_tag = ""
@@ -978,7 +1000,7 @@ def select_stratified_clusters(
             if (
                 not bucket_key
                 and c.cadence_tag != "PERIODIC_BG"
-                and (c.has_novel_image or c.max_novelty >= 0.72)
+                and (c.has_novel_image or (c.max_novelty >= 0.75 and c.score >= 2.0))
                 and any(m in {"ecar", "sysmon", "win_security"} for m in c.modalities)
             ):
                 bucket_key = "lotl_proc"

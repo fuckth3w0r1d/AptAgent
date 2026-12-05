@@ -7,7 +7,6 @@ from submission_agent.orchestration.ledger import (
     StepHypothesis,
 )
 from submission_agent.orchestration.state import (
-    ChallengeOutcome,
     InvestigationProposal,
     InvestigationState,
     ScenarioRunContext,
@@ -26,7 +25,6 @@ from submission_agent.orchestration.workflow import build_investigation_graph, r
 __all__ = [
     "END",
     "CausalLinkClaim",
-    "ChallengeOutcome",
     "CounterEvidence",
     "GraphRunResult",
     "InvestigationLedger",

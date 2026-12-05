@@ -9,7 +9,7 @@ from submission_agent.validation import TACTIC_RE, VALID_ATTACK_V19_TACTICS
 
 _VERDICT_ATTACK = frozenset({"attack", "malicious", "compromised", "intrusion", "true_positive"})
 _VERDICT_BENIGN = frozenset({"benign", "clean", "no_attack", "false_positive", "normal"})
-_GROUP_ID_RE = re.compile(r"\bG\d+\b", re.IGNORECASE)
+_PROC_ID_RE = re.compile(r"\bP0*(\d+)\b", re.IGNORECASE)
 
 
 def normalize_verdict(raw: Any) -> str:
@@ -33,18 +33,24 @@ def _normalize_alias_tokens(raw: Any) -> list[str]:
     return [alias for item in raw if (alias := normalize_alias_token(item))]
 
 
-def _normalize_group_ids(raw: Any) -> list[str]:
-    if not isinstance(raw, list):
+def _normalize_proc_ids(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
         return []
     out: list[str] = []
     seen: set[str] = set()
-    for item in raw:
-        m = _GROUP_ID_RE.search(str(item or ""))
-        if m:
-            gid = m.group(0).upper()
-            if gid not in seen:
-                seen.add(gid)
-                out.append(gid)
+    for item in items:
+        for m in _PROC_ID_RE.finditer(str(item or "")):
+            num = int(m.group(1))
+            if num <= 0:
+                continue
+            pid_tok = f"P{num}"
+            if pid_tok not in seen:
+                seen.add(pid_tok)
+                out.append(pid_tok)
     return out
 
 
@@ -121,37 +127,17 @@ def validate_role_output(
                         cids = [c for c in cids if c in valid_clusters]
                     if valid_aliases is not None:
                         eids = [e for e in eids if e in valid_aliases]
-                    if not cids and not eids:
+                    allow_empty_attack = (
+                        role_low == "adjudicator"
+                        and valid_clusters is not None
+                        and len(valid_clusters) == 0
+                    )
+                    if not allow_empty_attack and not cids and not eids:
                         errors.append('verdict="attack" requires at least one valid cluster ID or registered E# event alias.')
-                if "exclude_group_ids" in data:
-                    norm["exclude_group_ids"] = _normalize_group_ids(data.get("exclude_group_ids"))
+                if "exclude_processes" in data:
+                    norm["exclude_processes"] = _normalize_proc_ids(data.get("exclude_processes"))
         else:
             errors.append('Field "action" must be "query" or "finalize".')
-        return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
-
-    if role_low in {"verifier", "challenge"}:
-        verdict = normalize_verdict(data.get("verdict"))
-        if verdict not in {"attack", "benign"}:
-            errors.append('Field "verdict" must be "attack" or "benign".')
-        else:
-            norm["verdict"] = verdict
-            if verdict == "attack":
-                cids = _normalize_cluster_tokens(data.get("confirmed_clusters"))
-                if valid_clusters is not None:
-                    cids = [c for c in cids if c in valid_clusters]
-                eids = _normalize_alias_tokens(data.get("include_event_aliases") or data.get("core_event_aliases"))
-                if valid_aliases is not None:
-                    eids = [e for e in eids if e in valid_aliases]
-                if valid_clusters and not cids and not eids:
-                    errors.append('verdict="attack" requires at least one grounded cluster ID from proposed clusters or a registered E# alias.')
-        return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
-
-    if role_low == "precision_refiner":
-        raw_gids = data.get("exclude_group_ids")
-        if raw_gids is not None and not isinstance(raw_gids, list):
-            errors.append('Field "exclude_group_ids" must be a list of G# group IDs.')
-        else:
-            norm["exclude_group_ids"] = _normalize_group_ids(raw_gids)
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
 
     if role_low == "ta_specialist":
@@ -166,6 +152,15 @@ def validate_role_output(
                 ta = str(item.get("ta") or item.get("tactic") or "").strip().upper()
                 if not TACTIC_RE.fullmatch(ta) or ta not in VALID_ATTACK_V19_TACTICS:
                     errors.append(f"tactics[{idx}].ta={ta!r} is not a valid ATT&CK v19 tactic ID.")
+        elif not raw_tas:
+            errors.append('Field "tactics" dict must be non-empty.')
+        else:
+            for raw_ta, raw_val in raw_tas.items():
+                ta = str(raw_ta or "").strip().upper()
+                if not TACTIC_RE.fullmatch(ta) or ta not in VALID_ATTACK_V19_TACTICS:
+                    errors.append(f"tactics[{raw_ta!r}] is not a valid ATT&CK v19 tactic ID.")
+                elif not isinstance(raw_val, (list, str)) or not raw_val:
+                    errors.append(f"tactics[{ta!r}] must map to a non-empty list of evidence aliases.")
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
 
     return SchemaValidationResult(ok=True, normalized=norm)

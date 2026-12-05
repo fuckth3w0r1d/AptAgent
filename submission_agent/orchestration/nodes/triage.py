@@ -17,11 +17,7 @@ logger = get_logger("aptagent.orchestration.triage")
 def _select_triage_k(state: InvestigationState) -> int:
     rem_s = state.remaining_seconds()
     rem_b = state.remaining_budget()
-    if state.is_compact and state.graph is not None and len(state.graph.clusters) <= 4:
-        return 3 if (rem_s > 75.0 and rem_b >= 0.08) else 1
-    if state.tier == 1 and rem_s > 120.0 and rem_b >= 0.14:
-        return 4
-    if rem_s > 75.0 and rem_b >= 0.08:
+    if rem_s > 65.0 and rem_b >= 0.06:
         return 3
     return 1
 
@@ -38,64 +34,64 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         return state
 
     k = _select_triage_k(state)
-    message_batches: list[list[dict[str, str]]] = []
-    for sample_idx in range(k):
-        use_supp = (k >= 4 and sample_idx in {1, 2}) or (k == 3 and sample_idx == 1)
-        tail_seed = None if (sample_idx == 0 or (k >= 4 and sample_idx == 1)) else (17 + sample_idx * 31)
-        msgs = build_triage_messages(
-            graph=graph,
-            basket=basket,
-            initial_clusters=state.initial_clusters,
-            is_compact=state.is_compact,
-            pid_to_clusters=toolbox.pid_to_clusters,
-            max_compact_events=min(state.max_events, 120),
-            shuffle_tail_seed=tail_seed,
-            fixed_head=35,
-            supplemental_focus=use_supp,
-        )
-        message_batches.append(msgs)
-
-    fam_seq = (
-        [FAMILY_DEEPSEEK, FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
-        if k >= 4
-        else [FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM]
+    shared_msgs = build_triage_messages(
+        graph=graph,
+        basket=basket,
+        initial_clusters=state.initial_clusters,
+        is_compact=state.is_compact,
+        pid_to_clusters=toolbox.pid_to_clusters,
+        max_compact_events=min(state.max_events, 120),
+        shuffle_tail_seed=None,
+        fixed_head=45,
+        supplemental_focus=False,
     )
+
     panel = router.pick_diverse_panel(
         "triage",
         count=k,
         strong_tier=False,
-        family_sequence=fam_seq,
+        family_sequence=[FAMILY_DEEPSEEK, FAMILY_HY4, FAMILY_GLM],
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 75.0,
+        time.monotonic() + 65.0,
     )
     valid_cids = set(basket.visible_cluster_ids)
 
     def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
         mdl = panel[slot_idx] if slot_idx < len(panel) else None
         fam = model_family(mdl or "")
-        eff = "none" if (fam == FAMILY_DEEPSEEK and slot_idx >= 1) else "low"
-        max_toks = 2048 if eff == "none" else 5120
-        wait_cap = 32.0 if "glm-5.3-flash" in (mdl or "").lower() else 60.0
-        res = router.call_structured(
-            role="triage",
-            messages=message_batches[slot_idx],
-            model=mdl,
-            effort_override=eff,
-            max_tokens_override=max_toks,
-            scenario_budget_remaining_cny=state.remaining_budget(),
-            max_wait_seconds=wait_cap,
-            deadline=stage_deadline,
-            scenario_name=graph.scenario_name,
-            valid_clusters=valid_cids,
-            allow_fallback=True,
-            allow_repair=True,
-        )
-        state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
-        return res.ok, res.data, res.cost_cny
+        eff = "none" if fam == FAMILY_DEEPSEEK else "low"
+        max_toks = 1536 if eff == "none" else 3072
+        wait_cap = 32.0 if "glm-5.3-flash" in (mdl or "").lower() else 55.0
+        est_c = router.estimate_call_cost(mdl, shared_msgs, effort=eff, max_tokens=max_toks) if mdl else 0.02
+        slot_reserve = state.reserve_up_to(est_c)
+        try:
+            res = router.call_structured(
+                role="triage",
+                messages=shared_msgs,
+                model=mdl,
+                effort_override=eff,
+                max_tokens_override=max_toks,
+                scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
+                max_wait_seconds=wait_cap,
+                deadline=stage_deadline,
+                scenario_name=graph.scenario_name,
+                valid_clusters=valid_cids,
+                allow_fallback=True,
+                allow_repair=True,
+            )
+            state.record_llm_usage(
+                res.cost_cny,
+                calls=1 if res.response is not None else 0,
+                released_reservation=slot_reserve,
+            )
+            return res.ok, res.data, res.cost_cny
+        except Exception:
+            state.release_scenario_budget(slot_reserve)
+            raise
 
-    raw_results = run_parallel_slots(len(message_batches), _run_slot, default_on_error=(False, {}, 0.0))
+    raw_results = run_parallel_slots(k, _run_slot, default_on_error=(False, {}, 0.0))
 
     attack_votes = 0
     benign_votes = 0
@@ -148,7 +144,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
             )
         ]
         avg_b = sum(benign_confs) / len(benign_confs) if benign_confs else 0.85
-        min_valid_fast = min(k, 3)
+        min_valid_fast = min(k, 2)
         if state.strong_signal_clusters or attack_votes >= 1 or total_valid < min_valid_fast:
             state.triage = TriageOutcome(
                 status="benign_strong_check",

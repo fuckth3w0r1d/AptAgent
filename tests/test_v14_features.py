@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from submission_agent.config import DEFAULT_ANALYZER, PipelineConfig, RuntimeEnv
-from submission_agent.context.assembler import render_evidence_bundle_with_groups
+from submission_agent.context.assembler import build_adjudicator_process_tree_bundle
 from submission_agent.detectors.sequence_detectors import ZeekReconBurstDetector
 from submission_agent.detectors.universal_rules import evaluate_universal_rules
 from submission_agent.env.baseline import CrossScenarioBaseline
@@ -25,7 +25,6 @@ from submission_agent.llm.router import ModelRouter, StructuredCallResult, calib
 from submission_agent.orchestration.cluster_selection import select_deterministic_clusters
 from submission_agent.orchestration.nodes.adjudicate import adjudicate_node
 from submission_agent.orchestration.nodes.blindspot_audit import blindspot_audit_node
-from submission_agent.orchestration.nodes.challenge import challenge_node
 from submission_agent.orchestration.nodes.investigate import investigate_node
 from submission_agent.orchestration.nodes.ta_attribute import ta_attribute_node
 from submission_agent.orchestration.nodes.triage import triage_node
@@ -43,9 +42,9 @@ from submission_agent.tools.forensic_tools import ForensicToolbox
 
 class TestV15Features(unittest.TestCase):
     def test_three_family_routing_no_glm_strong_in_triage_and_low_cost_reservation(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v17")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v19")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v17")
+        self.assertEqual(cfg.analyzer, "aptagent_v19")
         self.assertEqual(calibrate_max_tokens("low", 2048), 3072)
 
         full_platform_models = [
@@ -141,10 +140,8 @@ class TestV15Features(unittest.TestCase):
             )
             called_models.append((role, mdl, toks))
             if eff == "low":
-                if role == "triage":
-                    self.assertEqual(toks, 4096)
-                elif role == "investigator":
-                    self.assertGreaterEqual(toks, 4096)
+                if role in {"triage", "investigator", "blindspot_audit"}:
+                    self.assertGreaterEqual(toks, 3072)
                 else:
                     self.assertGreaterEqual(toks, 6144)
             resp = LLMResponse(
@@ -177,15 +174,6 @@ class TestV15Features(unittest.TestCase):
                 return StructuredCallResult(
                     ok=True,
                     data={"action": "finalize", "verdict": "attack", "confirmed_clusters": ["C001"], "confidence": 0.9},
-                    response=resp,
-                    model=mdl,
-                    effort=eff,
-                    cost_cny=0.001,
-                )
-            if role == "challenge":
-                return StructuredCallResult(
-                    ok=True,
-                    data={"verdict": "attack", "confirmed_clusters": ["C001"], "objections": []},
                     response=resp,
                     model=mdl,
                     effort=eff,
@@ -226,29 +214,26 @@ class TestV15Features(unittest.TestCase):
             triage_node(state)
             blindspot_audit_node(state)
             investigate_node(state)
-            challenge_node(state)
             adjudicate_node(state)
             ta_attribute_node(state)
 
         roles_seen = {role for role, _, _ in called_models}
         self.assertEqual(
             roles_seen,
-            {"triage", "blindspot_audit", "investigator", "challenge", "adjudicator", "ta_specialist"},
+            {"triage", "blindspot_audit", "investigator", "adjudicator", "ta_specialist"},
         )
         triage_calls = [m for r, m, _ in called_models if r == "triage"]
         adj_calls = [m for r, m, _ in called_models if r == "adjudicator"]
         ta_calls = [m for r, m, _ in called_models if r == "ta_specialist"]
-        self.assertEqual(len(triage_calls), 4)
+        self.assertEqual(len(triage_calls), 3)
         self.assertNotIn("glm-5.3", triage_calls)
         self.assertIn("hy4-flash", triage_calls)
         self.assertIn("glm-5.3-flash", triage_calls)
         self.assertIn("deepseek-v4.1-flash", triage_calls)
-        self.assertEqual(len(adj_calls), 3)
-        self.assertEqual(set(adj_calls), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
-        self.assertEqual(len(ta_calls), 5)
-        self.assertEqual(ta_calls.count("glm-5.3"), 2)
-        self.assertEqual(ta_calls.count("hy4"), 1)
-        self.assertEqual(ta_calls.count("deepseek-v4.1-flash"), 2)
+        self.assertEqual(len(adj_calls), 2)
+        self.assertEqual(set(adj_calls), {"deepseek-v4.1-flash", "glm-5.3"})
+        self.assertEqual(len(ta_calls), 2)
+        self.assertEqual(set(ta_calls), {"deepseek-v4.1-flash", "glm-5.3"})
 
     def test_exec_pid_isolation_and_no_cross_guid_process_merge(self) -> None:
         xml_a = (
@@ -554,17 +539,17 @@ class TestV15Features(unittest.TestCase):
             core_witness_ids=pids,
         )
         basket = EvidenceBasket(graph)
-        _, gmap = render_evidence_bundle_with_groups(
+        msgs_pt, _, _, zero_blind = build_adjudicator_process_tree_bundle(
             graph=graph,
             basket=basket,
             confirmed_clusters=[c1],
             extra_pids=[],
             excluded_pids=set(),
+            attack_summary="check",
             pid_to_clusters={},
-            include_groups=True,
         )
-        self.assertEqual(len(gmap), 1)
-        self.assertEqual(set(gmap["G1"]), {"ev-17", "ev-18", "ev-19", "ev-20"})
+        self.assertTrue(zero_blind)
+        self.assertIn("Standalone / Network / Auth events", msgs_pt[1]["content"])
 
         ev_wipe = NormalizedEvent(
             physical_id="w1",

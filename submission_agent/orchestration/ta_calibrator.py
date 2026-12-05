@@ -55,6 +55,8 @@ def _backfill_strong_anchor_tactics(
             fallback_pool=sem_ids,
             preferred_ids=(set(ranked) | set(sem_ids)) or None,
             pid_to_cluster=pid_to_cluster,
+            rule_hits_by_id=rule_hits_by_id,
+            ta=ta,
             limit=ta_evidence_limit,
         )
         if picked:
@@ -104,6 +106,49 @@ def _rank_primary_rule_ids(
     return [pid for _, pid in scored]
 
 
+_PROC_CREATE_EQUIV_TYPES = frozenset({"Sysmon:1", "WinSec:4688", "eCAR:PROCESS:CREATE"})
+_STRICT_UNANCHORED_TAS = frozenset({"TA0011", "TA0005", "TA0040"})
+
+
+def _action_equiv_key(ev: NormalizedEvent) -> tuple[str, str, str, str]:
+    img = path_basename(ev.image_path)
+    if ev.event_type in _PROC_CREATE_EQUIV_TYPES:
+        time_or_id = f"t:{int(ev.timestamp // 3.0)}" if ev.timestamp is not None else f"p:{ev.physical_id}"
+        return (ev.host.lower(), "PROC_CREATE", img, time_or_id)
+    et = ev.event_type or ev.source_type or "-"
+    detail_parts: list[str] = []
+    if ev.target_path:
+        detail_parts.append(ev.target_path.replace("\\", "/").strip().lower()[-80:])
+    if ev.dst_ip:
+        detail_parts.append(f"{ev.dst_ip.strip().lower()}:{ev.dst_port or 0}")
+    elif ev.domain:
+        detail_parts.append(ev.domain.strip().lower().rstrip("."))
+    if ev.command_line:
+        detail_parts.append(" ".join(ev.command_line.strip().lower().split())[:80])
+    detail = "|".join(detail_parts) if detail_parts else (ev.summary.strip().lower()[:64] or ev.physical_id)
+    time_or_id = f"t:{int(ev.timestamp)}" if ev.timestamp is not None else f"p:{ev.physical_id}"
+    return (ev.host.lower(), et, f"{img}|{detail}", time_or_id)
+
+
+def _mechanism_key(
+    pid: str,
+    ev: NormalizedEvent,
+    rule_hits_by_id: dict[str, list[CandidateHit]] | None,
+    ta: str = "",
+) -> tuple[str, str, str]:
+    hits = rule_hits_by_id.get(pid, ()) if rule_hits_by_id else ()
+    r0 = ev.event_type or ev.source_type or "-"
+    if hits:
+        if ta:
+            ta_hits = [h for h in hits if ta in h.tactics or h.primary_tactic == ta]
+            pool = ta_hits if ta_hits else hits
+        else:
+            pool = hits
+        best_hit = max(pool, key=lambda h: (h.score, h.rule_id))
+        r0 = best_hit.rule_id
+    return (ev.host.lower(), path_basename(ev.image_path), r0)
+
+
 def select_diverse_evidence(
     ranked_ids: list[str],
     *,
@@ -112,6 +157,8 @@ def select_diverse_evidence(
     preferred_ids: set[str] | None = None,
     anchor_ids: set[str] | None = None,
     pid_to_cluster: dict[str, str] | None = None,
+    rule_hits_by_id: dict[str, list[CandidateHit]] | None = None,
+    ta: str = "",
     limit: int = 3,
 ) -> list[str]:
     primary: list[str] = []
@@ -144,6 +191,9 @@ def select_diverse_evidence(
     used_steps: set[tuple[str, str, int]] = set()
     used_sources: set[str] = set()
     used_clusters: set[str] = set()
+    used_hosts: set[str] = set()
+    used_equivs: set[tuple[str, str, str, str]] = set()
+    used_mechs: set[tuple[str, str, str]] = set()
     has_anchor = False
 
     def _record_pick(pid: str) -> None:
@@ -152,6 +202,10 @@ def select_diverse_evidence(
         ev = events_by_id[pid]
         used_steps.add(_step_bucket(ev))
         used_sources.add(ev.source_type)
+        if ev.host:
+            used_hosts.add(ev.host.lower())
+        used_equivs.add(_action_equiv_key(ev))
+        used_mechs.add(_mechanism_key(pid, ev, rule_hits_by_id, ta=ta))
         if anchor_ids and pid in anchor_ids:
             has_anchor = True
         cid = pid_to_cluster.get(pid) if pid_to_cluster else None
@@ -162,7 +216,7 @@ def select_diverse_evidence(
         remaining = list(pool)
         while len(selected) < limit and remaining:
             best_idx = 0
-            best_gain = -1.0
+            best_gain = -1e9
             for idx, pid in enumerate(remaining):
                 ev = events_by_id[pid]
                 gain = 0.0
@@ -171,37 +225,33 @@ def select_diverse_evidence(
                     gain += 2.2
                 if _step_bucket(ev) not in used_steps:
                     gain += 2.4
+                if ev.host and ev.host.lower() not in used_hosts:
+                    gain += 1.8
                 if ev.source_type not in used_sources:
                     gain += 1.5
                 if ev.event_type not in TERM_EVENT_TYPES:
                     gain += 1.2
-                if anchor_ids and pid in anchor_ids:
-                    gain += 4.5 if not has_anchor else 1.5
-                if preferred_ids and pid in preferred_ids:
+                if _action_equiv_key(ev) in used_equivs:
+                    gain -= 3.5
+                if _mechanism_key(pid, ev, rule_hits_by_id, ta=ta) in used_mechs:
+                    gain -= 2.0
+                else:
                     gain += 1.4
-                gain += max(0.0, 1.2 - 0.15 * idx)
+                if anchor_ids and pid in anchor_ids:
+                    gain += 1.6 if not has_anchor else 0.4
+                if preferred_ids and pid in preferred_ids:
+                    gain += 0.8
+                gain += max(0.0, 1.4 - 0.15 * idx)
                 if gain > best_gain:
                     best_gain = gain
                     best_idx = idx
             _record_pick(remaining.pop(best_idx))
 
     if primary:
-        first_idx = 0
         non_term_indices = [
             idx for idx, pid in enumerate(primary) if events_by_id[pid].event_type not in TERM_EVENT_TYPES
         ]
-        if non_term_indices:
-            first_idx = non_term_indices[0]
-            if anchor_ids and primary[first_idx] not in anchor_ids:
-                for idx in non_term_indices[:5]:
-                    if primary[idx] in anchor_ids:
-                        first_idx = idx
-                        break
-            elif preferred_ids and primary[first_idx] not in preferred_ids:
-                for idx in non_term_indices[:4]:
-                    if primary[idx] in preferred_ids:
-                        first_idx = idx
-                        break
+        first_idx = non_term_indices[0] if non_term_indices else 0
         _record_pick(primary[first_idx])
         rest_primary = primary[:first_idx] + primary[first_idx + 1 :]
         _fill_from(rest_primary)
@@ -299,6 +349,7 @@ def _fallback_tactics(
     events_by_id: dict[str, NormalizedEvent],
     ta_evidence_limit: int,
     pid_to_cluster: dict[str, str] | None = None,
+    rule_hits_by_id: dict[str, list[CandidateHit]] | None = None,
 ) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for ta, pids in primary_rule_tactics_map.items():
@@ -310,6 +361,8 @@ def _fallback_tactics(
             fallback_pool=sem_ids or non_term_confirmed,
             preferred_ids=pref_ids or None,
             pid_to_cluster=pid_to_cluster,
+            rule_hits_by_id=rule_hits_by_id,
+            ta=ta,
             limit=ta_evidence_limit,
         )
         if picked:
@@ -322,6 +375,8 @@ def _fallback_tactics(
             fallback_pool=non_term_confirmed,
             preferred_ids=set(exec_ids),
             pid_to_cluster=pid_to_cluster,
+            rule_hits_by_id=rule_hits_by_id,
+            ta="TA0002",
             limit=ta_evidence_limit,
         )
     return out
@@ -367,13 +422,21 @@ def calibrate_llm_tactics(
         has_primary_rule = ta in primary_rule_tactics_map
         has_sem_support = bool(semantic_pool.get(ta))
         is_exec_high_prior = ta in HIGH_PRIOR_TACTICS and has_exec_events
+        is_anchored = is_exec_high_prior or has_primary_rule or has_sem_support or (ta in rule_tactics)
         if is_exec_high_prior or has_primary_rule:
             threshold = min_high_prior_conf
         elif has_sem_support or ta in rule_tactics:
             threshold = min_general_conf
+        elif ta in _STRICT_UNANCHORED_TAS:
+            threshold = max(min_general_conf, min_unanchored_conf, 0.84)
         else:
             threshold = max(min_general_conf, min_unanchored_conf)
         if conf < threshold:
+            continue
+        if not is_anchored and not any(
+            pid in events_by_id and events_by_id[pid].event_type not in TERM_EVENT_TYPES
+            for pid in llm_cands
+        ):
             continue
         prim_ranked = _rank_primary_rule_ids(ta, primary_rule_tactics_map.get(ta, []), rule_hits_by_id)
         merged_cands = list(llm_cands)
@@ -397,6 +460,8 @@ def calibrate_llm_tactics(
             preferred_ids=pref_ids or None,
             anchor_ids=set(prim_ranked) or None,
             pid_to_cluster=pid_to_cluster,
+            rule_hits_by_id=rule_hits_by_id,
+            ta=ta,
             limit=ta_evidence_limit,
         )
         if picked:
@@ -420,8 +485,86 @@ def calibrate_llm_tactics(
             events_by_id=events_by_id,
             ta_evidence_limit=ta_evidence_limit,
             pid_to_cluster=pid_to_cluster,
+            rule_hits_by_id=rule_hits_by_id,
         )
     return out
+
+
+def needs_ta_tiebreak(
+    sample_outputs: list[Any],
+    *,
+    sample_families: list[str],
+    alias_to_pid: dict[str, str],
+    confirmed_ids: list[str],
+    events_by_id: dict[str, NormalizedEvent],
+    rule_hits_by_id: dict[str, list[CandidateHit]],
+    min_high_prior_conf: float = 0.60,
+    min_general_conf: float = 0.72,
+    min_unanchored_conf: float = 0.80,
+) -> bool:
+    if len(sample_outputs) < 2:
+        return True
+    if len({f for f in sample_families if f and f != "other"}) < 2:
+        return True
+    confirmed_set = set(confirmed_ids)
+    rule_tactics, primary_rule_tactics_map = _index_rule_tactics(confirmed_ids, rule_hits_by_id)
+    semantic_pool = build_semantic_ta_pool(
+        confirmed_ids,
+        events_by_id=events_by_id,
+        rule_hits_by_id=rule_hits_by_id,
+    )
+    has_exec_events = bool(semantic_pool.get("TA0002"))
+
+    filtered_samples: list[dict[str, list[str]]] = []
+    for raw in sample_outputs[:2]:
+        parsed_map = _parse_raw_tactics_entries(
+            raw,
+            alias_to_pid=alias_to_pid,
+            confirmed_set=confirmed_set,
+        )
+        kept: dict[str, list[str]] = {}
+        for ta, (conf, llm_cands) in parsed_map.items():
+            has_primary_rule = ta in primary_rule_tactics_map
+            has_rule_support = ta in rule_tactics
+            is_exec_high_prior = ta in HIGH_PRIOR_TACTICS and has_exec_events
+            has_support = is_exec_high_prior or has_rule_support or bool(semantic_pool.get(ta))
+            if not is_exec_high_prior and not llm_cands and not has_rule_support:
+                continue
+            if has_primary_rule or is_exec_high_prior:
+                min_vote_conf = min_high_prior_conf
+            elif has_support:
+                min_vote_conf = min_general_conf
+            elif ta in _STRICT_UNANCHORED_TAS:
+                min_vote_conf = max(min_general_conf, min_unanchored_conf, 0.84)
+            else:
+                min_vote_conf = max(min_general_conf, min_unanchored_conf)
+            if conf < min_vote_conf and not has_primary_rule:
+                continue
+            kept[ta] = llm_cands
+        filtered_samples.append(kept)
+
+    f0, f1 = filtered_samples[0], filtered_samples[1]
+    if set(f0.keys()) != set(f1.keys()):
+        return True
+
+    for ta in f0:
+        has_exec_anchor = ta in HIGH_PRIOR_TACTICS and has_exec_events
+        has_support = has_exec_anchor or (ta in rule_tactics) or bool(semantic_pool.get(ta))
+        if has_support:
+            continue
+        eq_0 = {
+            _action_equiv_key(events_by_id[pid])
+            for pid in f0[ta]
+            if pid in events_by_id and events_by_id[pid].event_type not in TERM_EVENT_TYPES
+        }
+        eq_1 = {
+            _action_equiv_key(events_by_id[pid])
+            for pid in f1[ta]
+            if pid in events_by_id and events_by_id[pid].event_type not in TERM_EVENT_TYPES
+        }
+        if not (eq_0 & eq_1):
+            return True
+    return False
 
 
 def aggregate_voted_tactics(
@@ -434,8 +577,9 @@ def aggregate_voted_tactics(
     ta_evidence_limit: int = 3,
     min_high_prior_conf: float = 0.60,
     min_general_conf: float = 0.72,
-    min_unanchored_conf: float = 0.78,
+    min_unanchored_conf: float = 0.80,
     pid_to_cluster: dict[str, str] | None = None,
+    sample_families: list[str] | None = None,
 ) -> dict[str, list[str]]:
     confirmed_set = set(confirmed_ids)
     if not confirmed_set:
@@ -478,13 +622,16 @@ def aggregate_voted_tactics(
     ta_votes: dict[str, int] = defaultdict(int)
     ta_high_conf_votes: dict[str, int] = defaultdict(int)
     ta_confs: dict[str, list[float]] = defaultdict(list)
+    ta_families: dict[str, set[str]] = defaultdict(set)
     borda_scores: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     pid_mentions: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    non_term_pid_mentions: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    non_term_equiv_mentions: dict[str, dict[tuple[str, str, str, str], int]] = defaultdict(lambda: defaultdict(int))
     unanchored_conf = max(min_general_conf, min_unanchored_conf)
     has_exec_events = bool(semantic_pool.get("TA0002"))
+    has_family_info = len({f for f in (sample_families or ()) if f and f != "other"}) >= 2
 
-    for raw in sample_outputs:
+    for s_idx, raw in enumerate(sample_outputs):
+        s_fam = sample_families[s_idx] if (sample_families and s_idx < len(sample_families)) else ""
         parsed_map = _parse_raw_tactics_entries(
             raw,
             alias_to_pid=alias_to_pid,
@@ -501,19 +648,25 @@ def aggregate_voted_tactics(
                 continue
             ta_votes[ta] += 1
             ta_confs[ta].append(conf)
+            if s_fam:
+                ta_families[ta].add(s_fam)
             if conf >= unanchored_conf:
                 ta_high_conf_votes[ta] += 1
+            seen_non_term_equivs: set[tuple[str, str, str, str]] = set()
             for rank, pid in enumerate(llm_cands):
                 weight = 3.0 if rank == 0 else (2.0 if rank == 1 else (1.0 if rank == 2 else 0.5))
                 borda_scores[ta][pid] += weight
                 pid_mentions[ta][pid] += 1
                 ev_obj = events_by_id.get(pid)
                 if ev_obj is not None and ev_obj.event_type not in TERM_EVENT_TYPES:
-                    non_term_pid_mentions[ta][pid] += 1
+                    eq_k = _action_equiv_key(ev_obj)
+                    if eq_k not in seen_non_term_equivs:
+                        seen_non_term_equivs.add(eq_k)
+                        non_term_equiv_mentions[ta][eq_k] += 1
 
     rule_vote_thresh = 1 if n_samples == 2 else max(2, math.ceil(n_samples * 0.4))
     general_vote_thresh = 2 if n_samples == 2 else math.ceil(n_samples * 0.6)
-    unanchored_vote_thresh = max(general_vote_thresh, math.ceil(n_samples * 0.8))
+    unanchored_vote_thresh = 2 if n_samples in {2, 3} else max(general_vote_thresh, math.ceil(n_samples * 0.8))
 
     out: dict[str, list[str]] = {}
     for ta, votes in sorted(ta_votes.items(), key=lambda item: (-item[1], item[0])):
@@ -522,18 +675,26 @@ def aggregate_voted_tactics(
         has_support = has_exec_anchor or ta in rule_tactics or bool(semantic_pool.get(ta))
         confs_list = ta_confs.get(ta, [])
         avg_conf = sum(confs_list) / len(confs_list) if confs_list else 0.0
-        max_same_non_term = max(non_term_pid_mentions.get(ta, {}).values(), default=0)
-        has_focused_model_consensus = (
-            votes >= general_vote_thresh and avg_conf >= 0.82 and max_same_non_term >= 2
-        )
+        max_same_non_term = max(non_term_equiv_mentions.get(ta, {}).values(), default=0)
+        distinct_fams = len(ta_families.get(ta, ()))
+        cross_family_ok = (not has_family_info) or (distinct_fams >= 2)
         if has_primary_rule or has_exec_anchor:
-            passed = votes >= rule_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.80)
+            passed = votes >= rule_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.82)
         elif has_support:
             passed = votes >= general_vote_thresh or (n_samples == 2 and votes >= 1 and avg_conf >= 0.85)
-        elif has_focused_model_consensus:
-            passed = True
+        elif ta in _STRICT_UNANCHORED_TAS:
+            passed = (
+                ta_high_conf_votes.get(ta, 0) >= unanchored_vote_thresh
+                and cross_family_ok
+                and max_same_non_term >= 2
+                and avg_conf >= 0.84
+            )
         else:
-            passed = ta_high_conf_votes.get(ta, 0) >= unanchored_vote_thresh
+            passed = (
+                ta_high_conf_votes.get(ta, 0) >= unanchored_vote_thresh
+                and cross_family_ok
+                and max_same_non_term >= 2
+            )
         if not passed:
             continue
         prim_ranked = _rank_primary_rule_ids(ta, primary_rule_tactics_map.get(ta, []), rule_hits_by_id)
@@ -550,7 +711,7 @@ def aggregate_voted_tactics(
                 1 if (pid in events_by_id and events_by_id[pid].event_type in TERM_EVENT_TYPES) else 0,
                 -(
                     mentions_map[pid]
-                    + (1.5 if pid in prim_set else (0.8 if pid in rule_set else (0.3 if pid in sem_set else 0.0)))
+                    + (0.45 if pid in prim_set else (0.25 if pid in rule_set else (0.10 if pid in sem_set else 0.0)))
                 ),
                 -scores_map[pid],
                 0 if pid in prim_set else 1,
@@ -578,6 +739,8 @@ def aggregate_voted_tactics(
             preferred_ids=pref_ids or None,
             anchor_ids=prim_set or None,
             pid_to_cluster=pid_to_cluster,
+            rule_hits_by_id=rule_hits_by_id,
+            ta=ta,
             limit=ta_evidence_limit,
         )
         if picked:
@@ -601,6 +764,7 @@ def aggregate_voted_tactics(
             events_by_id=events_by_id,
             ta_evidence_limit=ta_evidence_limit,
             pid_to_cluster=pid_to_cluster,
+            rule_hits_by_id=rule_hits_by_id,
         )
     return out
 
@@ -630,10 +794,44 @@ def _has_strong_deterministic_ta(
             for pid in cands
             if pid in events_by_id
         )
+    if ta == "TA0004":
+        return any(
+            events_by_id[pid].event_type in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}
+            or any(h.rule_id.startswith(("PRIVESC_", "PRIV_")) for h in rule_hits_by_id.get(pid, ()))
+            or path_basename(events_by_id[pid].image_path)
+            in {"fodhelper.exe", "eventvwr.exe", "computerdefaults.exe", "sdclt.exe", "slui.exe"}
+            or any(
+                k in (events_by_id[pid].command_line or "").lower()
+                for k in (
+                    "chmod +s",
+                    "chmod u+s",
+                    "/etc/sudoers",
+                    "binpath=",
+                    "getsystem",
+                    "token::elevate",
+                    "ms-settings\\shell\\open\\command",
+                )
+            )
+            or (
+                events_by_id[pid].event_type == "WinSec:5136"
+                and (
+                    "adminsdholder"
+                    in str(events_by_id[pid].extra.get("ObjectDN") or events_by_id[pid].target_path or "").lower()
+                    or str(events_by_id[pid].extra.get("AttributeLDAPDisplayName") or "").strip().lower()
+                    in {"msds-allowedtoactonbehalfofotheridentity", "gpcfilesyspath", "gplink"}
+                )
+            )
+            for pid in cands
+            if pid in events_by_id
+        )
     if ta == "TA0005":
         return any(
             events_by_id[pid].event_type in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}
-            or any(h.rule_id.startswith("EVASION_") or h.rule_id == "EXEC_LOLBIN_PROXY" for h in rule_hits_by_id.get(pid, ()))
+            or any(
+                h.rule_id.startswith("EVASION_")
+                or h.rule_id in {"EXEC_LOLBIN_PROXY", "STEALTH_ARTIFACT_WIPE"}
+                for h in rule_hits_by_id.get(pid, ())
+            )
             or path_basename(events_by_id[pid].image_path)
             in {"mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe"}
             or any(
@@ -665,6 +863,19 @@ def _has_strong_deterministic_ta(
         return any(
             events_by_id[pid].event_type in {"WinSec:5145", "WinSec:4648"}
             or events_by_id[pid].source_type in {"zeek_smb_files", "zeek_smb_mapping"}
+            or any(
+                h.rule_id
+                in {
+                    "LATERAL_REMOTE_EXEC",
+                    "LATERAL_WINRM_SESSION",
+                    "LATERAL_SMB_ADMIN_SHARE",
+                    "LATERAL_WMI_WINRM_CHILD",
+                    "LATERAL_NAMED_PIPE",
+                    "LATERAL_DCERPC_REMOTE_EXEC",
+                    "LATERAL_DCOM_CHILD",
+                }
+                for h in rule_hits_by_id.get(pid, ())
+            )
             or any(k in (events_by_id[pid].command_line or "").lower() for k in ("invoke-command", "enter-pssession", "psexec", "wmic /node:"))
             for pid in cands
             if pid in events_by_id
@@ -686,7 +897,11 @@ def _has_strong_deterministic_ta(
         )
     if ta == "TA0112":
         return any(
-            events_by_id[pid].event_type == "WinSec:1102"
+            events_by_id[pid].event_type in {"WinSec:1102", "WinDef:5001"}
+            or (
+                events_by_id[pid].event_type == "Sysmon:4"
+                and str(events_by_id[pid].extra.get("State", "")).strip().lower() == "stopped"
+            )
             or any(k in (events_by_id[pid].command_line or "").lower() for k in ("wevtutil cl", "ufw disable", "iptables -f", "auditctl -d"))
             for pid in cands
             if pid in events_by_id
@@ -728,12 +943,14 @@ def build_deterministic_tactics(
             fallback_pool=sem_ids,
             preferred_ids=(set(ranked) | set(sem_ids)) or None,
             pid_to_cluster=pid_to_cluster,
+            rule_hits_by_id=rule_hits_by_id,
+            ta=ta,
             limit=ta_evidence_limit,
         )
         if picked:
             out[ta] = picked
 
-    for ta in ("TA0002", "TA0001", "TA0003", "TA0005", "TA0007", "TA0008", "TA0009", "TA0011", "TA0112"):
+    for ta in ("TA0002", "TA0001", "TA0003", "TA0004", "TA0005", "TA0007", "TA0008", "TA0009", "TA0011", "TA0112"):
         if ta in out:
             continue
         cands = semantic_pool.get(ta)
@@ -745,6 +962,8 @@ def build_deterministic_tactics(
                 events_by_id=events_by_id,
                 preferred_ids=set(cands),
                 pid_to_cluster=pid_to_cluster,
+                rule_hits_by_id=rule_hits_by_id,
+                ta=ta,
                 limit=ta_evidence_limit,
             )
             if picked:

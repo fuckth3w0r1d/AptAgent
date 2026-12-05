@@ -5,10 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from submission_agent.config import DEFAULT_ANALYZER, PipelineConfig, RuntimeEnv
-from submission_agent.context.assembler import (
-    build_precision_refiner_messages,
-    build_ta_specialist_messages,
-)
+from submission_agent.context.assembler import build_ta_specialist_messages
 from submission_agent.detectors.sequence_detectors import (
     LotlDiscoveryBurstDetector,
     RansomwareFileBurstDetector,
@@ -23,13 +20,9 @@ from submission_agent.env.models import DisjointSet
 from submission_agent.env.templates import build_template_key, hash_template
 from submission_agent.llm.budget import BudgetTracker
 from submission_agent.llm.client import OpenAICompatClient
-from submission_agent.llm.router import StructuredCallResult
-from submission_agent.orchestration.nodes.adjudicate import _run_precision_refiner
 from submission_agent.orchestration.nodes.build_env import _select_initial_clusters_and_strong
-from submission_agent.orchestration.nodes.challenge import _detect_challenge_trigger, challenge_node
 from submission_agent.orchestration.nodes.investigate import _record_baseline_outputs
 from submission_agent.orchestration.state import (
-    InvestigationProposal,
     InvestigationState,
     ScenarioRunContext,
 )
@@ -125,61 +118,8 @@ def _make_state(graph: ScenarioEntityGraph, *, router: Any = None, budget_cny: f
 
 
 class TestV17Features(unittest.TestCase):
-    def test_version_and_challenge_threshold_and_confirmed_clusters(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v17")
-        graph = ScenarioEntityGraph("v17-chal")
-        e1 = _ev("p1", event_type="zeek:conn", source_type="zeek_conn", dst_ip="198.51.100.9", dst_port="443")
-        e2 = _ev("p2", event_type="Sysmon:1", image_path="C:\\Windows\\System32\\ping.exe", command_line="ping 127.0.0.1")
-        graph.events = {"p1": e1, "p2": e2}
-        c1 = EntityCluster(
-            cluster_id="C001",
-            event_ids=["p1"],
-            core_witness_ids=["p1"],
-            hosts=["wks-01"],
-            modalities=["zeek_conn"],
-            start_ts=1_700_000_000.0,
-            end_ts=1_700_000_010.0,
-            score=2.0,
-            max_rule_score=0.84,
-        )
-        c2 = EntityCluster(
-            cluster_id="C002",
-            event_ids=["p2"],
-            core_witness_ids=["p2"],
-            hosts=["wks-01"],
-            modalities=["sysmon"],
-            start_ts=1_700_000_000.0,
-            end_ts=1_700_000_010.0,
-            score=1.0,
-            max_rule_score=0.0,
-        )
-        graph.clusters = [c1, c2]
-        graph.cluster_by_id = {"C001": c1, "C002": c2}
-
-        class _ChalRouter:
-            def pick_diverse_panel(self, *_args: Any, **_kwargs: Any) -> list[str]:
-                return ["glm-5.3"]
-
-            def call_structured(self, *_args: Any, **_kwargs: Any) -> StructuredCallResult:
-                return StructuredCallResult(
-                    ok=True,
-                    data={
-                        "verdict": "attack",
-                        "confirmed_clusters": ["C001"],
-                        "exclude_event_aliases": [],
-                        "objections": ["C002 is routine ping"],
-                    },
-                    model="glm-5.3",
-                )
-
-        st = _make_state(graph, router=_ChalRouter())
-        st.proposal = InvestigationProposal(verdict="attack", confirmed_clusters=[c1, c2], attack_summary="test")
-        self.assertIn("zero_strong_rule_attack", _detect_challenge_trigger(st))
-        challenge_node(st)
-        self.assertTrue(st.challenge.ran)
-        self.assertEqual(st.challenge.confirmed_cluster_ids, ["C001"])
-        self.assertEqual(st.challenge.dropped_cluster_ids, ["C002"])
-        self.assertIn("uncorroborated_bystander_clusters=['C002']", st.challenge.summary)
+    def test_version_contract(self) -> None:
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v19")
 
     def test_multiline_baseline_ledger_and_is_compact_decoupled(self) -> None:
         graph = ScenarioEntityGraph("v17-ledger")
@@ -230,32 +170,27 @@ class TestV17Features(unittest.TestCase):
         graph.clusters = [c1]
         graph.cluster_by_id = {"C001": c1}
         basket = EvidenceBasket(graph)
-        msgs_no = build_ta_specialist_messages(
+        msgs_a = build_ta_specialist_messages(
             graph=graph,
             basket=basket,
             confirmed_ids=["p1"],
             attack_summary="Encoded execution",
-            draft_tactics=[{"ta": "TA0002", "confidence": 0.9, "evidence_aliases": ["E1"]}],
             pid_to_clusters={"p1": ["C001"]},
             ledger_summary="H1: encoded powershell on wks-01",
-            include_draft=False,
         )
-        msgs_yes = build_ta_specialist_messages(
+        msgs_b = build_ta_specialist_messages(
             graph=graph,
             basket=basket,
             confirmed_ids=["p1"],
             attack_summary="Encoded execution",
-            draft_tactics=[{"ta": "TA0002", "confidence": 0.9, "evidence_aliases": ["E1"]}],
             pid_to_clusters={"p1": ["C001"]},
             ledger_summary="H1: encoded powershell on wks-01",
-            include_draft=True,
         )
         marker = "</TELEMETRY_DATA>"
-        prefix_no = msgs_no[1]["content"].split(marker)[0] + marker
-        prefix_yes = msgs_yes[1]["content"].split(marker)[0] + marker
-        self.assertEqual(prefix_no, prefix_yes)
-        self.assertIn("<INVESTIGATION_FINDINGS>", prefix_no)
-        self.assertIn("Draft tactics from investigation", msgs_yes[1]["content"].split(marker)[1])
+        prefix_a = msgs_a[1]["content"].split(marker)[0] + marker
+        prefix_b = msgs_b[1]["content"].split(marker)[0] + marker
+        self.assertEqual(prefix_a, prefix_b)
+        self.assertIn("<OBJECTIVE_CONTEXT>", prefix_a)
 
     def test_client_timeout_cooling_and_complexity_budget(self) -> None:
         budget = BudgetTracker(max_budget_cny=20.0, total_time_limit_seconds=3300.0)
@@ -277,10 +212,10 @@ class TestV17Features(unittest.TestCase):
 
         from submission_agent.llm.client import extract_json_object
 
-        ref_parsed = extract_json_object('{"exclude_group_ids": ["G1"], "reason": "routine ping"}')
+        ref_parsed = extract_json_object('{"exclude_processes": ["P1"], "reason": "routine ping"}')
         self.assertIsNotNone(ref_parsed)
         assert ref_parsed is not None
-        self.assertEqual(ref_parsed["exclude_group_ids"], ["G1"])
+        self.assertEqual(ref_parsed["exclude_processes"], ["P1"])
 
         win_path_parsed = extract_json_object(
             r'{"action": "query", "calls": [{"tool": "search_indicator", "args": {"indicator": "C:\Users\Public\drop.exe"}}]}'
@@ -299,10 +234,10 @@ class TestV17Features(unittest.TestCase):
         bl = CrossScenarioBaseline(
             num_online_scenarios=21,
             num_prior_scenarios=3,
-            prior_df={tpl_h: 1},
+            prior_df={},
             online_df={tpl_h: 4},
             online_total={tpl_h: 6},
-            online_image_df={img_h: 4},
+            online_image_df={img_h: 2},
             per_scenario_counts={"sc-01": {tpl_h: 1}},
             per_scenario_images={"sc-01": {img_h}},
             per_scenario_image_counts={"sc-01": {img_h: 2}},
@@ -460,7 +395,7 @@ class TestV17Features(unittest.TestCase):
                 action="POST",
                 dst_ip="198.51.100.44",
                 dst_port="443",
-                extra={"request_body_len": 250000},
+                extra={"request_body_len": 600000},
             )
         )
         self.assertTrue(any(h.rule_id == "EXFIL_HTTP_POST_UPLOAD" and "TA0010" in h.tactics for h in h_post))
@@ -494,99 +429,7 @@ class TestV17Features(unittest.TestCase):
         r_hits = ransom.finalize({e.physical_id for e in r_evs})
         self.assertTrue(any(h.rule_id == "IMPACT_RANSOMWARE_BURST" for h in r_hits))
 
-    def test_precision_refiner_skips_clean_and_prunes_noisy_bystanders(self) -> None:
-        graph = ScenarioEntityGraph("v17-ref")
-        atk_node = ProcessNode(
-            key="wks-01:atk",
-            host="wks-01",
-            image="C:\\Users\\alice\\Downloads\\evil.exe",
-            has_novel_image=True,
-            create_ids=["a_create"],
-            term_ids=["a_term"],
-        )
-        bys_node = ProcessNode(
-            key="wks-01:bys",
-            host="wks-01",
-            image="C:\\Windows\\System32\\timeout.exe",
-        )
-        all_ids: list[str] = ["a_create", "a_term"]
-        graph.events["a_create"] = _ev("a_create", ts=10.0, image_path=atk_node.image, command_line="evil.exe -run")
-        graph.events["a_term"] = _ev("a_term", ts=20.0, event_type="Sysmon:5", image_path=atk_node.image)
-        graph.rule_hits_by_id["a_create"] = [CandidateHit("a_create", "u", "EXEC_PS_ENCODED", 0.94, ("TA0002",), "test")]
-        for i in range(40):
-            pid = f"b_{i}"
-            all_ids.append(pid)
-            graph.events[pid] = _ev(pid, ts=30.0 + i, image_path=bys_node.image, command_line="timeout /t 5")
-            bys_node.action_ids.append(pid)
-        graph.procs = {"wks-01:atk": atk_node, "wks-01:bys": bys_node}
-        c1 = EntityCluster(
-            cluster_id="C001",
-            event_ids=list(all_ids),
-            core_witness_ids=list(all_ids),
-            hosts=["wks-01"],
-            process_keys=["wks-01:atk", "wks-01:bys"],
-            start_ts=10.0,
-            end_ts=70.0,
-            score=4.0,
-            max_rule_score=0.94,
-            has_novel_image=True,
-        )
-        graph.clusters = [c1]
-        graph.cluster_by_id = {"C001": c1}
-
-        class _RefRouter:
-            def pick_model(self, *_args: Any, **_kwargs: Any) -> str:
-                return "deepseek-v4.1-flash"
-
-            def call_structured(self, *_args: Any, **_kwargs: Any) -> StructuredCallResult:
-                return StructuredCallResult(
-                    ok=True,
-                    data={"exclude_group_ids": ["G1"], "reason": "routine timeout bystander"},
-                    model="deepseek-v4.1-flash",
-                )
-
-        st = _make_state(graph, router=_RefRouter())
-        st.proposal = InvestigationProposal(verdict="attack", confirmed_clusters=[c1], attack_summary="evil run")
-        for pid in ["a_create", "a_term"]:
-            st.toolbox.pid_to_proc_key[pid] = "wks-01:atk"
-            st.toolbox.pid_to_clusters[pid] = ["C001"]
-        for i in range(40):
-            st.toolbox.pid_to_proc_key[f"b_{i}"] = "wks-01:bys"
-            st.toolbox.pid_to_clusters[f"b_{i}"] = ["C001"]
-
-        msgs, gmap = build_precision_refiner_messages(
-            graph=graph,
-            basket=st.basket,
-            confirmed_clusters=[c1],
-            all_confirmed_ids=all_ids,
-            locked_pids={"a_create", "a_term"},
-            pid_to_clusters=st.toolbox.pid_to_clusters,
-            pid_to_proc_key=st.toolbox.pid_to_proc_key,
-        )
-        self.assertTrue(msgs)
-        self.assertIn("G1", gmap)
-        self.assertEqual(len(gmap["G1"]), 40)
-
-        refined, dropped, meta = _run_precision_refiner(st, [c1], all_ids, {"a_create", "a_term"})
-        self.assertEqual(len(dropped), 0)
-        self.assertEqual(meta.get("precision_refiner"), "aborted_overprune")
-
-        graph.events["a_act"] = _ev("a_act", ts=15.0, event_type="Sysmon:11", image_path=atk_node.image, target_path="C:\\temp\\drop.dll")
-        graph.rule_hits_by_id["a_act"] = [CandidateHit("a_act", "u", "EVASION_SYSTEM_BIN_WRITE", 0.88, ("TA0005",), "drop")]
-        st.toolbox.pid_to_proc_key["a_act"] = "wks-01:atk"
-        st.toolbox.pid_to_clusters["a_act"] = ["C001"]
-        all_ids_3 = ["a_create", "a_act", "a_term"] + [f"b_{i}" for i in range(40)]
-        refined2, dropped2, meta2 = _run_precision_refiner(st, [c1], all_ids_3, {"a_create", "a_term"})
-        self.assertEqual(len(dropped2), 40)
-        self.assertEqual(refined2, ["a_create", "a_act", "a_term"])
-        self.assertIn("dropped_40", str(meta2.get("precision_refiner")))
-
-        clean_ref, clean_drop, clean_meta = _run_precision_refiner(st, [c1], ["a_create", "a_act", "a_term"], {"a_create", "a_term"})
-        self.assertEqual(clean_ref, ["a_create", "a_act", "a_term"])
-        self.assertEqual(clean_drop, set())
-        self.assertEqual(clean_meta, {})
-
-    def test_ta_v2_semantics_and_anchor_first_top3(self) -> None:
+    def test_ta_v2_semantics_and_orthogonal_top3(self) -> None:
         e_gac = _ev("g1", event_type="Sysmon:7", target_path="C:\\Windows\\Microsoft.NET\\Framework64\\v4.0\\clr.dll")
         e_side = _ev("s1", event_type="Sysmon:7", target_path="C:\\Users\\alice\\Downloads\\WindowsCodecs.dll")
         e_apt = _ev("apt1", event_type="eCAR:FLOW:CONNECT", image_path="/usr/bin/apt-get", dst_ip="198.51.100.2")

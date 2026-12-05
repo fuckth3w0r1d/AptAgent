@@ -56,11 +56,7 @@ docker image inspect "$FULL_IMAGE" \
   --format 'OS={{.Os}} Arch={{.Architecture}} User={{.Config.User}} Entrypoint={{.Config.Entrypoint}}'
 
 echo "[4/4] 导出提交 tar 包 -> ${TAR_FILE}..."
-if docker buildx version >/dev/null 2>&1; then
-  docker buildx build --provenance=false --sbom=false --platform "$TARGET_PLATFORM" -t "$FULL_IMAGE" --output "type=docker,dest=${TAR_FILE}" "$ROOT"
-else
-  docker save -o "$TAR_FILE" "$FULL_IMAGE"
-fi
+docker save -o "$TAR_FILE" "$FULL_IMAGE"
 chmod 644 "$TAR_FILE"
 ls -lh "$TAR_FILE"
 echo "打包完成，可将此文件上传至比赛平台：${TAR_FILE}"

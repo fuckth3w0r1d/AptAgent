@@ -9,9 +9,9 @@
 | 层次与方向 | 主要目录 | 职责与核心指标影响 |
 | --- | --- | --- |
 | **A. 异构日志流式解析** | `submission_agent/parsers/` | 按文件分组流式解析 eCAR、Windows XML（Sysmon / Security / PowerShell 4104 / WMI / App / BITS）、10 类 Zeek JSONL、Syslog、Apache/Nginx/IIS W3C Web 日志、Linux Auditd（序列聚合与十六进制解码）、Suricata/Wazuh 告警与 Bash 历史，提取精确实体与关系键 |
-| **B. 行为检测与环境底座** | `submission_agent/detectors/`、`submission_agent/env/` | 通用单事件规则、有状态序列检测器（爆破后入侵、Web 扫描后利用、持久化安装序列）、全量无损紧凑存储（`ScenarioTelemetryStore`）、软先验跨场景基线与周期节律识别、精确实体图、跨源因果桥接、核心证据/背景分离与主机连贯性守卫 |
-| **C. 取证工具与上下文工程** | `submission_agent/tools/`、`submission_agent/context/` | 稳定证据别名篮（`EvidenceBasket`）、`ToolSpec`/`ToolRegistry` 与 8 个只读取证工具（含 `read_event_detail` 全文查阅与全量原始存储检索）、渐进式 DFIR 领域知识挂载与账本优先上下文压缩器 |
-| **D. 编排状态机与模型接口** | `submission_agent/orchestration/`、`submission_agent/llm/` | 显式 `StateGraph` 引擎、结构化调查账本、8 个原子状态节点（构图、初筛、盲区原始日志审计、工具取证调查、红蓝对抗挑战、多模型终审裁决、ATT&CK v19 战术归因与安全落盘）、官方 5 模型目录、自适应并发流式客户端与 Schema 校验修复 |
+| **B. 行为检测与环境底座** | `submission_agent/detectors/`、`submission_agent/env/` | 通用单事件规则、6 类有状态序列检测器（爆破后入侵、Web 扫描后利用、持久化安装、外部探测爆发、LOTL 发现爆发与勒索扩展名加密爆发）、全量无损紧凑存储（`ScenarioTelemetryStore`）、面向 21 场景尺度的跨场景基线与周期节律识别、精确实体图、基础设施 IP 反查、跨源因果桥接、核心证据/背景分离与主机连贯性守卫 |
+| **C. 取证工具与上下文工程** | `submission_agent/tools/`、`submission_agent/context/` | 稳定证据别名篮（`EvidenceBasket`）、`ToolSpec`/`ToolRegistry` 与 8 个只读取证工具（含 `read_event_detail` 全文查阅与全量原始存储检索）、渐进式 DFIR 领域知识挂载、进程树（`P#`）裁决视图、64 事件分层 TA 代表矩阵与账本优先上下文压缩器 |
+| **D. 编排状态机与模型接口** | `submission_agent/orchestration/`、`submission_agent/llm/` | 显式 `StateGraph` 引擎、结构化调查账本（含客观上下文隔离视图）、7 个原子状态节点（构图、3-Flash 初筛与强锚点快速通道、盲区原始日志审计、轻量工具取证调查、`2+1` 进程树终审裁决、`2+1` ATT&CK v19 战术归因与安全落盘）、官方 5 模型目录、防反向升级路由、动态预算预留客户端与 Schema 校验修复 |
 | **E. 应用边界与评测工程** | `submission_agent/app/`、`scripts/`、`configs/`、`tests/` | 官方容器运行契约、3 路场景并发与预算时间分片、难例非饱和基准集、Oracle 反事实消融、层级单元测试与 `linux/amd64` 镜像打包 |
 
 ---

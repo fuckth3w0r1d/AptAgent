@@ -59,22 +59,8 @@ class InvestigationProposal:
     excluded_pids: set[str] = field(default_factory=set)
     attack_summary: str = ""
     confidence: float = 0.8
-    draft_tactics: list[dict[str, Any]] = field(default_factory=list)
     tool_turns: int = 0
     from_triage_fallback: bool = False
-
-
-@dataclass(slots=True)
-class ChallengeOutcome:
-    ran: bool = False
-    trigger_reason: str = ""
-    verdict: str = ""
-    objections: list[str] = field(default_factory=list)
-    exclude_pids: set[str] = field(default_factory=set)
-    confirmed_cluster_ids: list[str] = field(default_factory=list)
-    dropped_cluster_ids: list[str] = field(default_factory=list)
-    conflict: bool = False
-    summary: str = ""
 
 
 @dataclass(slots=True)
@@ -106,6 +92,7 @@ class InvestigationState:
     checkpoint_prediction: ScenarioPrediction | None = None
 
     triage: TriageOutcome = field(default_factory=TriageOutcome)
+    triage_fast_skipped: bool = False
     blindspot_audited: bool = False
     blindspot_escalated: bool = False
     blindspot_lead_clusters: list[EntityCluster] = field(default_factory=list)
@@ -113,7 +100,6 @@ class InvestigationState:
     blindspot_summary: str = ""
 
     proposal: InvestigationProposal | None = None
-    challenge: ChallengeOutcome = field(default_factory=ChallengeOutcome)
 
     final_clusters: list[EntityCluster] = field(default_factory=list)
     final_confirmed_ids: list[str] = field(default_factory=list)
@@ -150,6 +136,16 @@ class InvestigationState:
                 return 0.0
             self.reserved_scenario_cny += amt
             return amt
+
+    def reserve_up_to(self, amount_cny: float) -> float:
+        amt = max(0.0, float(amount_cny))
+        if amt <= 0.0:
+            return 0.0
+        with self._lock:
+            avail = max(0.0, self.rem_budget - self.reserved_scenario_cny)
+            take = min(amt, avail)
+            self.reserved_scenario_cny += take
+            return take
 
     def release_scenario_budget(self, amount_cny: float) -> None:
         amt = max(0.0, float(amount_cny))

@@ -6,14 +6,13 @@ from collections import Counter
 from typing import Any
 
 from submission_agent.context.assembler import (
-    build_adjudicator_messages,
+    build_adjudicator_process_tree_bundle,
     build_auto_baseline_summary,
-    build_precision_refiner_messages,
 )
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.models import cluster_core_ids
 from submission_agent.env.witness_extractor import cap_physical_ids, is_security_sensitive_registry
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, model_family
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import (
     find_companion_clusters,
@@ -26,7 +25,6 @@ from submission_agent.schema import ScenarioPrediction, ip_class
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.orchestration.adjudicate")
-
 
 _SPRAWL_CORE_STEP_TYPES = frozenset(
     {"WinSec:4625", "Sysmon:13", "WinSec:4697", "WinSec:4698", "WinSec:4769"}
@@ -118,7 +116,6 @@ def _run_adjudicator_vote(
     companion_cids: set[str] | None = None,
     det_anchor_cids: set[str] | None = None,
     strict_attack_majority: bool = False,
-    require_unanimous_attack: bool = False,
 ) -> tuple[list[EntityCluster], list[str], set[str], dict[str, Any]]:
     graph = state.graph
     basket = state.basket
@@ -132,17 +129,32 @@ def _run_adjudicator_vote(
     total_core_events = sum(len(cluster_core_ids(c)) for c in proposal.confirmed_clusters) + len(
         proposal.extra_pids
     )
+    single_cluster = proposal.confirmed_clusters[0] if len(proposal.confirmed_clusters) == 1 else None
+    has_prunable_bystander = bool(
+        single_cluster is not None
+        and any(
+            (node := graph.procs.get(pkey)) is not None
+            and not node.has_novel_image
+            and not any(h.score >= 0.85 for h in node.rule_hits)
+            for pkey in single_cluster.process_keys
+        )
+    )
     is_trivial_high_conf = (
         not force_vote
         and not comp_set
-        and not state.challenge.conflict
         and not state.blindspot_escalated
-        and len(proposal.confirmed_clusters) == 1
+        and not proposal.from_triage_fallback
+        and not state.triage_fast_skipped
+        and state.triage.benign_votes == 0
+        and single_cluster is not None
+        and single_cluster.cadence_tag != "PERIODIC_BG"
+        and not has_prunable_bystander
         and not proposal.extra_pids
         and total_core_events <= 12
-        and proposal.confirmed_clusters[0].max_rule_score >= 0.90
+        and single_cluster.max_rule_score >= 0.90
         and proposal.confidence >= 0.85
     )
+
     def _fallback_on_unrun(reason: str) -> tuple[list[EntityCluster], list[str], set[str], dict[str, Any]]:
         if proposal.from_triage_fallback:
             det_cids = {c.cluster_id for c in state.deterministic_clusters}
@@ -173,7 +185,6 @@ def _run_adjudicator_vote(
             )
         return _fallback_on_unrun("skipped_budget")
 
-    v_count = 3 if (rem_s >= 55.0 and rem_b >= 0.05) else 1
     baseline_stats = build_auto_baseline_summary(
         graph=graph,
         toolbox=toolbox,
@@ -181,7 +192,8 @@ def _run_adjudicator_vote(
         extra_pids=proposal.extra_pids,
         max_entities=8,
     )
-    msgs = build_adjudicator_messages(
+    primary_only_cids = {c.cluster_id for c in primary_only_clusters}
+    msgs, proc_id_to_pids, locked_proc_ids, zero_anchor_blind = build_adjudicator_process_tree_bundle(
         graph=graph,
         basket=basket,
         confirmed_clusters=proposal.confirmed_clusters,
@@ -189,80 +201,210 @@ def _run_adjudicator_vote(
         excluded_pids=proposal.excluded_pids,
         attack_summary=proposal.attack_summary,
         pid_to_clusters=toolbox.pid_to_clusters,
-        challenge_summary=state.challenge.summary if state.challenge.ran else "",
+        det_anchor_cids=det_anchor_set,
+        companion_cids=comp_set,
+        proposal_cids=primary_only_cids,
         ledger_summary=state.ledger.render_compact_summary(),
         baseline_stats=baseline_stats,
         max_events=state.max_events,
     )
-    use_strong_panel = state.tier == 1 and rem_b >= 0.25 and rem_s >= 70.0
-    panel = router.pick_diverse_panel(
+
+    has_periodic_primary = any(c.cadence_tag == "PERIODIC_BG" for c in primary_only_clusters)
+    has_triage_dissent = state.triage.benign_votes > 0
+    effective_strict = strict_attack_majority or zero_anchor_blind or has_periodic_primary or has_triage_dissent
+
+    use_strong_panel = state.tier == 1 and rem_b >= 0.28 and rem_s >= 65.0
+    min_time_for_two = 32.0 if effective_strict else 50.0
+    primary_count = 2 if (rem_s >= min_time_for_two and rem_b >= 0.04) else 1
+    primary_panel = router.pick_diverse_panel(
         "adjudicator",
-        count=v_count,
+        count=primary_count,
         strong_tier=use_strong_panel,
         family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
     )
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 95.0,
+        time.monotonic() + 115.0,
     )
     primary_cids = {c.cluster_id for c in proposal.confirmed_clusters}
     valid_aliases = set(basket.alias_to_pid.keys())
 
-    def _vote_slot(idx: int) -> tuple[bool, dict[str, Any]]:
-        mdl = panel[idx] if idx < len(panel) else None
-        slot_reserve = state.reserve_scenario_budget(0.06 if (mdl and "glm-5.3" in mdl.lower() and "flash" not in mdl.lower()) else 0.025)
+    def _run_vote_call(
+        mdl: str | None,
+        *,
+        eff_override: str | None,
+        log_role: str,
+        call_deadline: float,
+        exclude_families: set[str] | None = None,
+    ) -> tuple[bool, dict[str, Any], str]:
+        if mdl:
+            eff_val, max_toks = router.resolve_effort_and_tokens(
+                "adjudicator",
+                mdl,
+                effort_override=eff_override,
+            )
+            est_c = router.estimate_call_cost(mdl, msgs, effort=eff_val, max_tokens=max_toks)
+        else:
+            est_c = 0.04
+        slot_reserve = state.reserve_up_to(est_c)
         try:
             res = router.call_structured(
                 role="adjudicator",
+                log_role=log_role,
                 messages=msgs,
                 model=mdl,
-                effort_override="low",
-                max_tokens_override=6144,
+                effort_override=eff_override,
+                max_tokens_override=None,
                 scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
                 max_wait_seconds=75.0,
-                deadline=stage_deadline,
+                deadline=call_deadline,
                 scenario_name=graph.scenario_name,
                 valid_clusters=primary_cids,
                 valid_aliases=valid_aliases,
                 allow_fallback=True,
                 allow_repair=True,
+                exclude_families=exclude_families,
             )
             state.record_llm_usage(
                 res.cost_cny,
                 calls=1 if res.response is not None else 0,
                 released_reservation=slot_reserve,
             )
-            return res.ok, res.data
+            used_fam = model_family(res.model or mdl or "") if res.ok else ""
+            return res.ok, res.data, used_fam
         except Exception:
             state.release_scenario_budget(slot_reserve)
             raise
 
-    results = run_parallel_slots(v_count, _vote_slot, default_on_error=(False, {}))
+    def _primary_slot(idx: int) -> tuple[bool, dict[str, Any], str]:
+        mdl = primary_panel[idx] if idx < len(primary_panel) else None
+        my_fam = model_family(mdl or "") if mdl else ""
+        other_fams = {
+            model_family(m)
+            for i, m in enumerate(primary_panel)
+            if i != idx and m and model_family(m) != "other" and model_family(m) != my_fam
+        }
+        return _run_vote_call(
+            mdl,
+            eff_override=None,
+            log_role="adjudicator",
+            call_deadline=stage_deadline,
+            exclude_families=other_fams or None,
+        )
 
-    attack_votes = 0
-    benign_votes = 0
-    cluster_keep_votes: Counter[str] = Counter()
-    exclude_event_votes: Counter[str] = Counter()
+    results: list[tuple[bool, dict[str, Any], str]] = run_parallel_slots(
+        primary_count,
+        _primary_slot,
+        default_on_error=(False, {}, ""),
+    )
 
-    for ok, v_data in results:
+    def _parse_vote_item(ok: bool, v_data: dict[str, Any]) -> tuple[str, set[str], set[str], set[str], float] | None:
         if not ok or not isinstance(v_data, dict):
-            continue
+            return None
         v_verdict = normalize_verdict(v_data.get("verdict"))
         if v_verdict not in {"attack", "benign"}:
-            continue
+            return None
+        try:
+            v_conf = float(v_data.get("confidence", 0.85))
+        except (TypeError, ValueError):
+            v_conf = 0.85
         if v_verdict == "benign":
-            benign_votes += 1
-            continue
+            return ("benign", set(), set(), set(), v_conf)
         v_clusters, _ = basket.resolve_clusters(
             v_data.get("confirmed_clusters"),
             allowed_ids=primary_cids,
         )
         if not v_clusters and not proposal.extra_pids:
+            return None
+        kept_c = {c.cluster_id for c in v_clusters}
+        raw_ep = v_data.get("exclude_processes")
+        excl_p = {
+            str(p).strip().upper()
+            for p in (raw_ep if isinstance(raw_ep, list) else [])
+            if str(p).strip().upper() in proc_id_to_pids
+        }
+        excl_e = set(basket.resolve_aliases(v_data.get("exclude_event_aliases")))
+        return ("attack", kept_c, excl_p, excl_e, v_conf)
+
+    parsed_primary: list[tuple[str, set[str], set[str], set[str], float]] = []
+    valid_known_fams: list[str] = []
+    for ok, vd, fam in results:
+        item = _parse_vote_item(ok, vd)
+        if item is not None:
+            parsed_primary.append(item)
+            if fam and fam != "other":
+                valid_known_fams.append(fam)
+
+    same_family_degraded = len(valid_known_fams) >= 2 and len(set(valid_known_fams)) < 2
+    need_tiebreak = primary_count >= 2 and (
+        len(parsed_primary) < 2
+        or same_family_degraded
+        or parsed_primary[0][0] != parsed_primary[1][0]
+        or (
+            parsed_primary[0][0] == "attack"
+            and (parsed_primary[0][1] != parsed_primary[1][1] or parsed_primary[0][2] != parsed_primary[1][2])
+        )
+    )
+
+    tiebreak_ran = False
+    if need_tiebreak and state.remaining_seconds() >= 30.0 and state.remaining_budget() >= 0.025:
+        used_valid_fams = set(valid_known_fams)
+        base_tb_order = [FAMILY_HY4, FAMILY_GLM, FAMILY_DEEPSEEK]
+        tb_fam_seq = [f for f in base_tb_order if f not in used_valid_fams] + [
+            f for f in base_tb_order if f in used_valid_fams
+        ]
+        tb_excl_fams = used_valid_fams if len(used_valid_fams) < 3 else None
+        tb_panel = router.pick_diverse_panel(
+            "adjudicator",
+            count=1,
+            strong_tier=use_strong_panel,
+            family_sequence=tb_fam_seq,
+            exclude_families=tb_excl_fams,
+        )
+        if not tb_panel:
+            tb_panel = router.pick_diverse_panel(
+                "adjudicator",
+                count=1,
+                strong_tier=use_strong_panel,
+                family_sequence=tb_fam_seq,
+            )
+        tb_model = tb_panel[0] if tb_panel else None
+        if tb_model:
+            tb_deadline = (
+                min(state.scenario_deadline, time.monotonic() + 70.0)
+                if state.scenario_deadline is not None
+                else time.monotonic() + 70.0
+            )
+            tb_ok, tb_data, _ = _run_vote_call(
+                tb_model,
+                eff_override=None,
+                log_role="adjudicator_tiebreak",
+                call_deadline=tb_deadline,
+                exclude_families=tb_excl_fams,
+            )
+            tiebreak_ran = True
+            tb_parsed = _parse_vote_item(tb_ok, tb_data)
+            if tb_parsed is not None:
+                parsed_primary.append(tb_parsed)
+
+    attack_votes = 0
+    benign_votes = 0
+    attack_confs: list[float] = []
+    cluster_keep_votes: Counter[str] = Counter()
+    exclude_proc_votes: Counter[str] = Counter()
+    exclude_event_votes: Counter[str] = Counter()
+
+    for v_verdict, kept_c, excl_p, excl_e, v_conf in parsed_primary:
+        if v_verdict == "benign":
+            benign_votes += 1
             continue
         attack_votes += 1
-        for c in v_clusters:
-            cluster_keep_votes[c.cluster_id] += 1
-        for pid in set(basket.resolve_aliases(v_data.get("exclude_event_aliases"))):
+        attack_confs.append(v_conf)
+        for cid in kept_c:
+            cluster_keep_votes[cid] += 1
+        for ptag in excl_p:
+            exclude_proc_votes[ptag] += 1
+        for pid in excl_e:
             exclude_event_votes[pid] += 1
 
     v_valid = attack_votes + benign_votes
@@ -271,10 +413,12 @@ def _run_adjudicator_vote(
             return [], [], set(), {"adjudicator": "dispute_failed_benign"}
         return _fallback_on_unrun("failed_keep_primary")
 
-    if require_unanimous_attack:
-        veto_benign = not (v_valid >= 2 and attack_votes == v_valid)
-    elif strict_attack_majority:
-        veto_benign = not (v_valid >= 2 and attack_votes >= max(2, math.ceil(v_valid * 2 / 3)))
+    max_attack_conf = max(attack_confs, default=0.0)
+    if effective_strict:
+        if v_valid >= 2:
+            veto_benign = attack_votes < max(2, math.ceil(v_valid * 2 / 3))
+        else:
+            veto_benign = not (attack_votes == 1 and max_attack_conf >= 0.85)
     elif v_valid >= 2:
         veto_benign = benign_votes >= math.ceil(v_valid * 2 / 3)
     else:
@@ -285,25 +429,27 @@ def _run_adjudicator_vote(
         veto_benign = benign_votes == 1 and not strong_primary
 
     if veto_benign:
-        return [], [], set(), {"adjudicator": "vote_benign", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
+        return (
+            [],
+            [],
+            set(),
+            {
+                "adjudicator": "vote_benign",
+                "adjudicator_votes": f"{attack_votes}/{v_valid}",
+                "adjudicator_tiebreak": tiebreak_ran,
+                "zero_anchor_blind": zero_anchor_blind,
+            },
+        )
 
     linked_all_cids = {str(lk[k]) for lk in graph.cross_cluster_links for k in ("src", "dst")}
-    challenger_dropped_set = set(state.challenge.dropped_cluster_ids) if state.challenge.ran else set()
     comp_keep_thresh = max(2, math.ceil(v_valid * 2 / 3)) if v_valid >= 2 else 1
     kept_clusters: list[EntityCluster] = []
     for c in proposal.confirmed_clusters:
         if c.cluster_id in comp_set:
             continue
         votes = cluster_keep_votes[c.cluster_id]
-        is_challenged_bystander = (
-            c.cluster_id in challenger_dropped_set
-            and c.max_rule_score < 0.75
-            and not c.has_novel_image
-        )
         if attack_votes <= 1:
             keep_ok = votes >= 1
-        elif is_challenged_bystander:
-            keep_ok = votes >= max(2, math.ceil(attack_votes * 2 / 3))
         elif attack_votes == 2:
             has_anchor = (
                 c.max_rule_score >= 0.75
@@ -326,7 +472,7 @@ def _run_adjudicator_vote(
         if votes >= comp_keep_thresh or (is_det_anchor and votes >= det_anchor_thresh):
             kept_clusters.append(c)
 
-    if kept_clusters and not state.challenge.conflict:
+    if kept_clusters:
         kept_id_set = {c.cluster_id for c in kept_clusters}
         for c in proposal.confirmed_clusters:
             if c.cluster_id in kept_id_set:
@@ -338,8 +484,8 @@ def _run_adjudicator_vote(
             )
             allow_det_stage = (
                 c.cluster_id in det_anchor_set
-                and (v_valid < 2 or c_votes >= 1)
                 and is_corroborated_deterministic_stage(graph, c, kept_clusters)
+                and (c_votes >= 1 or v_valid < 2 or (c.max_rule_score >= 0.90 and benign_votes == 0))
             )
             if allow_newbin_stage or allow_det_stage:
                 kept_clusters.append(c)
@@ -359,10 +505,11 @@ def _run_adjudicator_vote(
     voted_excl_pids = {
         pid for pid, cnt in exclude_event_votes.items() if attack_votes > 0 and cnt >= excl_thresh
     }
-    if state.challenge.ran and state.challenge.exclude_pids:
-        for pid in state.challenge.exclude_pids:
-            if exclude_event_votes.get(pid, 0) >= 1:
-                voted_excl_pids.add(pid)
+    excluded_proc_tags: list[str] = []
+    for ptag, cnt in exclude_proc_votes.items():
+        if attack_votes > 0 and cnt >= excl_thresh and ptag not in locked_proc_ids:
+            excluded_proc_tags.append(ptag)
+            voted_excl_pids.update(proc_id_to_pids.get(ptag, ()))
 
     kept_cids = {c.cluster_id for c in kept_clusters}
     kept_cluster_pids = {pid for c in kept_clusters for pid in cluster_core_ids(c)}
@@ -377,135 +524,18 @@ def _run_adjudicator_vote(
     merged_extra = [pid for pid in proposal.extra_pids if pid not in merged_excl]
     if not kept_clusters and not merged_extra:
         return [], [], set(), {"adjudicator": "vote_zero_grounded", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
-    meta: dict[str, Any] = {"adjudicator": "vote_attack", "adjudicator_votes": f"{attack_votes}/{v_valid}"}
+    meta: dict[str, Any] = {
+        "adjudicator": "vote_attack",
+        "adjudicator_votes": f"{attack_votes}/{v_valid}",
+        "adjudicator_tiebreak": tiebreak_ran,
+        "zero_anchor_blind": zero_anchor_blind,
+        "excluded_processes": sorted(excluded_proc_tags),
+    }
     return (
         kept_clusters,
         merged_extra,
         merged_excl,
         meta,
-    )
-
-
-_PRECISION_REFINER_LOCKED_TYPES = frozenset(
-    {
-        "Sysmon:8",
-        "eCAR:THREAD:REMOTE_CREATE",
-        "WinSec:4625",
-        "WinSec:4697",
-        "WinSec:4698",
-        "WinSec:4769",
-        "WinSec:5145",
-        "eCAR:USER_SESSION:LOGIN",
-    }
-)
-
-
-def _run_precision_refiner(
-    state: InvestigationState,
-    final_clusters: list[EntityCluster],
-    all_confirmed_ids: list[str],
-    protected_pids: set[str],
-) -> tuple[list[str], set[str], dict[str, Any]]:
-    graph = state.graph
-    basket = state.basket
-    toolbox = state.toolbox
-    router = state.router
-    if (
-        graph is None
-        or basket is None
-        or toolbox is None
-        or router is None
-        or not state.can_use_llm
-        or state.tier > 2
-        or len(all_confirmed_ids) <= 35
-        or state.remaining_budget() < 0.08
-        or state.remaining_seconds() < 45.0
-    ):
-        return all_confirmed_ids, set(), {}
-
-    zero_rule_cnt = sum(1 for pid in all_confirmed_ids if not graph.rule_hits_by_id.get(pid))
-    if (zero_rule_cnt / len(all_confirmed_ids)) <= 0.55:
-        return all_confirmed_ids, set(), {}
-
-    locked_pids = set(protected_pids)
-    for pid in all_confirmed_ids:
-        ev = graph.events.get(pid)
-        if ev is None:
-            continue
-        if (
-            graph.rule_hits_by_id.get(pid)
-            or ev.event_type in _PRECISION_REFINER_LOCKED_TYPES
-            or (ev.event_type == "Sysmon:13" and is_security_sensitive_registry(ev.target_path))
-        ):
-            locked_pids.add(pid)
-
-    msgs, group_to_pids = build_precision_refiner_messages(
-        graph=graph,
-        basket=basket,
-        confirmed_clusters=final_clusters,
-        all_confirmed_ids=all_confirmed_ids,
-        locked_pids=locked_pids,
-        pid_to_clusters=toolbox.pid_to_clusters,
-        pid_to_proc_key=toolbox.pid_to_proc_key,
-        attack_summary=state.proposal.attack_summary if state.proposal is not None else "",
-        ledger_summary=state.ledger.render_compact_summary(),
-    )
-    if not msgs or not group_to_pids:
-        return all_confirmed_ids, set(), {}
-
-    mdl = router.pick_model(
-        "adjudicator",
-        preferred_order=("deepseek-v4.1-flash", "hy4", "glm-5.3-flash"),
-    )
-    if not mdl:
-        return all_confirmed_ids, set(), {}
-    stage_deadline = min(
-        state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 45.0,
-    )
-    res = router.call_structured(
-        role="precision_refiner",
-        messages=msgs,
-        model=mdl,
-        effort_override="low",
-        max_tokens_override=3072,
-        scenario_budget_remaining_cny=state.remaining_budget(),
-        max_wait_seconds=40.0,
-        deadline=stage_deadline,
-        scenario_name=graph.scenario_name,
-        allow_fallback=True,
-        allow_repair=True,
-    )
-    state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
-    if not res.ok or not isinstance(res.data, dict):
-        return all_confirmed_ids, set(), {"precision_refiner": "failed"}
-
-    raw_gids = res.data.get("exclude_group_ids") or []
-    excl_gids = [g for g in raw_gids if isinstance(g, str) and g in group_to_pids]
-    if not excl_gids:
-        return all_confirmed_ids, set(), {"precision_refiner": f"kept_all_0of{len(group_to_pids)}"}
-
-    dropped_pids: set[str] = set()
-    for gid in excl_gids:
-        for pid in group_to_pids[gid]:
-            if pid not in locked_pids:
-                dropped_pids.add(pid)
-    refined_ids = [pid for pid in all_confirmed_ids if pid not in dropped_pids]
-    if len(refined_ids) < max(3, len(locked_pids)):
-        return all_confirmed_ids, set(), {"precision_refiner": "aborted_overprune"}
-
-    logger.info(
-        "[%s] PrecisionRefiner groups=%d/%d dropped=%d kept=%d",
-        graph.scenario_name,
-        len(excl_gids),
-        len(group_to_pids),
-        len(dropped_pids),
-        len(refined_ids),
-    )
-    return (
-        refined_ids,
-        dropped_pids,
-        {"precision_refiner": f"dropped_{len(dropped_pids)}_from_{len(excl_gids)}of{len(group_to_pids)}"},
     )
 
 
@@ -528,7 +558,7 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
             for c in state.strong_signal_clusters
         )
         is_disputed_strong = (
-            (bool(state.strong_signal_clusters) and state.triage.attack_votes >= 1)
+            (bool(state.strong_signal_clusters) and (state.triage.attack_votes >= 1 or state.triage_fast_skipped))
             or has_high_rule_strong
         )
         strong_cid_set = {c.cluster_id for c in state.strong_signal_clusters}
@@ -554,14 +584,18 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
                 or [c for cid in state.triage.lead_cluster_ids[:2] if (c := graph.get_cluster(cid)) is not None]
             )
 
-        if not fallback_clusters or (not is_vote_attack and not is_disputed_strong and not state.challenge.conflict):
+        if not fallback_clusters or (not is_vote_attack and not is_disputed_strong):
             state.mode = "agent_benign"
             state.final_prediction = ScenarioPrediction(
                 ta_physical_ids={},
                 physical_id_set=[],
                 metadata={
                     "mode": state.mode,
-                    "triage": f"{state.triage.attack_votes}/{state.triage.total_valid}",
+                    "triage": (
+                        "fast_skipped"
+                        if state.triage_fast_skipped
+                        else f"{state.triage.attack_votes}/{state.triage.total_valid}"
+                    ),
                     "tool_turns": prop.tool_turns,
                     "confidence": prop.confidence,
                 },
@@ -576,8 +610,8 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
                 fallback_clusters = fallback_clusters + companions
 
         dispute_parts = [
-            f"Disputed case: triage flagged attack ({state.triage.attack_votes}/{state.triage.total_valid}) "
-            f"with initial summary: {state.triage.summary or '-'}",
+            f"Disputed case: initial signals flagged attack ({state.triage.attack_votes}/{state.triage.total_valid}, fast_skip={state.triage_fast_skipped}) "
+            f"with summary: {state.triage.summary or '-'}",
             f"Investigator benign assessment (tool_turns={prop.tool_turns}, conf={prop.confidence:.2f}): "
             f"{(prop.attack_summary or '-')[:600]}",
         ]
@@ -591,18 +625,12 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
             confidence=state.triage.confidence if is_vote_attack else 0.75,
             tool_turns=prop.tool_turns,
         )
-        has_high_rule_candidate = any(
-            c.max_rule_score >= 0.90 and c.cadence_tag != "PERIODIC_BG"
-            for c in fallback_clusters
-        )
-        require_unanimous = prop.tool_turns >= 1 and not has_high_rule_candidate
         final_clusters, final_extra, final_excluded, adj_meta = _run_adjudicator_vote(
             state,
             dispute_prop,
             force_vote=True,
             companion_cids=dispute_comp_cids,
             strict_attack_majority=True,
-            require_unanimous_attack=require_unanimous,
         )
         adj_meta = {**adj_meta, "benign_disputed": True}
         clean_summary = (
@@ -659,13 +687,13 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
                 excluded_pids=prop.excluded_pids - comp_pids,
                 attack_summary=prop.attack_summary,
                 confidence=prop.confidence,
-                draft_tactics=list(prop.draft_tactics),
                 tool_turns=prop.tool_turns,
+                from_triage_fallback=prop.from_triage_fallback,
             )
         final_clusters, final_extra, final_excluded, adj_meta = _run_adjudicator_vote(
             state,
             ver_prop,
-            force_vote=state.challenge.conflict or state.blindspot_escalated,
+            force_vote=state.blindspot_escalated,
             companion_cids=comp_cids,
             det_anchor_cids=det_anchor_cids,
             strict_attack_majority=state.blindspot_escalated,
@@ -687,7 +715,11 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
             physical_id_set=[],
             metadata={
                 "mode": state.mode,
-                "triage": f"{state.triage.attack_votes}/{state.triage.total_valid}",
+                "triage": (
+                    "fast_skipped"
+                    if state.triage_fast_skipped
+                    else f"{state.triage.attack_votes}/{state.triage.total_valid}"
+                ),
                 "tool_turns": prop.tool_turns,
                 **adj_meta,
             },
@@ -744,23 +776,6 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
             metadata={"mode": state.mode},
         )
         return state
-
-    refined_ids, refined_dropped, refine_meta = _run_precision_refiner(
-        state,
-        final_clusters,
-        all_confirmed_ids,
-        protected_pids,
-    )
-    if refine_meta:
-        state.adjudicate_meta = {**state.adjudicate_meta, **refine_meta}
-    if refined_dropped:
-        effective_excluded = effective_excluded | refined_dropped
-        all_confirmed_ids = refined_ids
-        kept_ref_set = set(refined_ids)
-        final_clusters = [
-            c for c in final_clusters if any(pid in kept_ref_set for pid in cluster_core_ids(c))
-        ]
-        expanded_extra = [pid for pid in expanded_extra if pid in kept_ref_set]
 
     final_ids = cap_physical_ids(
         graph=graph,

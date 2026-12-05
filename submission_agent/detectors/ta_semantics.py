@@ -9,6 +9,7 @@ from submission_agent.schema import (
     NormalizedEvent,
     decode_ps_encoded_command,
     ip_class,
+    is_benign_infra_domain,
     path_basename,
     safe_int,
 )
@@ -19,7 +20,15 @@ _CURL_UPLOAD_FLAG_RE = re.compile(
 )
 _RCLONE_EXFIL_FLAG_RE = re.compile(r"\brclone(?:\.exe)?\b.*\b(?:copy|sync|move)\b", re.IGNORECASE)
 _SCP_EXT_IP_RE = re.compile(r"\bscp\b.*\b(\d{1,3}(?:\.\d{1,3}){3}):", re.IGNORECASE)
-_PS_POST_EXFIL_RE = re.compile(r"(?:invoke-restmethod|invoke-webrequest).*-method\s+post", re.IGNORECASE)
+_PS_WEB_CMDLET_RE = re.compile(r"\b(?:invoke-restmethod|invoke-webrequest|irm|iwr)\b", re.IGNORECASE)
+_PS_METHOD_POST_RE = re.compile(r"-method\s+[\"']?post[\"']?\b", re.IGNORECASE)
+_PS_UPLOAD_BODY_RE = re.compile(r"-(?:infile|body)\b", re.IGNORECASE)
+_IPV4_IN_TEXT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_HTTP_HOST_RE = re.compile(r"https?://([a-z0-9.-]+)", re.IGNORECASE)
+_MULTI_BACKSLASH_RE = re.compile(r"(?<=.)\\{2,}")
+_MULTI_SLASH_RE = re.compile(r"(?<=.)/{2,}")
+_ARCH_VER_SUFFIX_RE = re.compile(r"(?:[-_]?(?:x?64|x86|amd64|arm64|win32|win64|32|64)|[0-9]+(?:\.[0-9]+)*)$")
+_DEFENDER_DISABLE_ZERO_RE = re.compile(r"=\s*(?:0x0+|0)\s*$")
 _BROWSER_BASES = frozenset({"chrome.exe", "msedge.exe", "firefox.exe", "iexplore.exe", "safari"})
 
 _EXEC_EVENT_TYPES = frozenset(
@@ -164,42 +173,157 @@ _SECURITY_SVC_TOKENS = (
 
 
 _PS_OBFUSCATION_PAYLOAD_TOKENS = (
-    "http://",
-    "https://",
-    "downloadstring",
-    "downloadfile",
-    "downloaddata",
-    "invoke-expression",
-    "iex ",
-    "iex(",
-    "invoke-webrequest",
-    "net.webclient",
-    "frombase64string",
-    "start-bitstransfer",
     "amsi",
+    "etweventwrite",
+    "scriptblocklogging",
     "virtualalloc",
     "reflection.assembly",
-    "tcpclient",
-    "mimikatz",
-    "sekurlsa",
-    "lsass",
-    "schtasks",
-    "bypass",
-    "hidden",
+    "reflectivepe",
+    "writeprocessmemory",
+    "createthread",
 )
-_PS_HIDDEN_FLAGS = ("-windowstyle hidden", "-w hidden", "-win hidden", "-window hidden")
 _PS4104_OBF_TOKENS = (
-    "frombase64string",
     "virtualalloc",
     "amsi",
-    "downloadstring",
-    "downloaddata",
-    "invoke-expression",
+    "etweventwrite",
+    "scriptblocklogging",
     "reflection.assembly",
+    "reflectivepe",
     "[byte[]]",
-    "-w hidden",
-    "-windowstyle hidden",
 )
+_MASQ_BENIGN_STEM_PAIRS = frozenset(
+    {
+        ("net", "net1"),
+        ("net1", "net"),
+        ("powershell", "pwsh"),
+        ("pwsh", "powershell"),
+        ("7z", "7za"),
+        ("7za", "7z"),
+        ("7z", "7zg"),
+        ("7zg", "7z"),
+    }
+)
+_WIN_STD_DLL_SUBDIRS = (
+    "c:\\windows\\system32\\",
+    "c:\\windows\\syswow64\\",
+    "c:\\windows\\winsxs\\",
+    "c:\\windows\\assembly\\",
+    "c:\\windows\\microsoft.net\\",
+    "c:\\windows\\servicing\\",
+    "c:\\windows\\installer\\",
+    "c:\\windows\\softwaredistribution\\",
+    "c:\\windows\\fonts\\",
+    "c:\\windows\\systemapps\\",
+    "c:\\windows\\ime\\",
+    "c:\\windows\\speech\\",
+    "c:\\windows\\immersivecontrolpanel\\",
+)
+_WEBDAV_MOUNT_RE = re.compile(r"\bnet(?:\.exe)?\s+use\s+[a-z]:\s+https?://", re.IGNORECASE)
+_TOOL_CLEANUP_RE = re.compile(
+    r"(?:\brm\s+-[rf]+\s+[^\n]*(?:/tmp/|/dev/shm/|/var/tmp/)\S+\.(?:exe|dll|elf|so|dmp|zip|7z|rar|tar|gz|tgz|sh|py|ps1|bin)\b|"
+    r"\bdel\s+/[fq]+\s+[^\n]*(?:\\temp\\|\\public\\|\\programdata\\)\S+\.(?:exe|dll|elf|ps1|bat|cmd|zip|7z|rar|tar|gz|tgz|sh|dmp)\b)",
+    re.IGNORECASE,
+)
+
+
+def has_external_ip(text: str) -> bool:
+    return any(ip_class(m.group(0)) == "ext" for m in _IPV4_IN_TEXT_RE.finditer(text))
+
+
+def has_external_url_or_ip(text: str) -> bool:
+    if has_external_ip(text):
+        return True
+    for m in _HTTP_HOST_RE.finditer(text):
+        host = m.group(1).lower().rstrip(".")
+        if not host or host == "localhost" or host.endswith((".local", ".internal", ".lan")):
+            continue
+        if _IPV4_IN_TEXT_RE.fullmatch(host):
+            if ip_class(host) == "ext":
+                return True
+            continue
+        if "." in host:
+            return True
+    return False
+
+
+def is_external_ps_post_exfil(raw_cmd: str) -> bool:
+    if not raw_cmd:
+        return False
+    return bool(
+        _PS_WEB_CMDLET_RE.search(raw_cmd)
+        and _PS_METHOD_POST_RE.search(raw_cmd)
+        and _PS_UPLOAD_BODY_RE.search(raw_cmd)
+        and _HTTP_HOST_RE.search(raw_cmd)
+        and has_external_url_or_ip(raw_cmd)
+    )
+
+
+def is_defender_5007_impair(ev: NormalizedEvent) -> bool:
+    new_val = str(ev.extra.get("New Value") or ev.target_path or "").strip().lower()
+    if not new_val:
+        return False
+    if "exclusions" in new_val:
+        return True
+    return any(
+        tok in new_val
+        for tok in (
+            "disablerealtimemonitoring",
+            "disablebehaviormonitoring",
+            "disableioavprotection",
+            "disablescriptscanning",
+            "disableantispyware",
+        )
+    ) and not bool(_DEFENDER_DISABLE_ZERO_RE.search(new_val))
+
+
+def is_same_appdata_bundle(image_path: str, dll_path: str) -> bool:
+    if not image_path or not dll_path:
+        return False
+    img = _MULTI_SLASH_RE.sub("/", image_path.replace("\\", "/").lower())
+    dll = _MULTI_SLASH_RE.sub("/", dll_path.replace("\\", "/").lower())
+    if any(tok in dll for tok in ("/temp/", "/tmp/", "/downloads/", "/public/")):
+        return False
+    if "/appdata/" not in dll:
+        return False
+    dll_parts = [p for p in dll.split("/appdata/", 1)[1].split("/") if p]
+    if len(dll_parts) < 3:
+        return False
+    if "/appdata/" in img:
+        img_parts = [p for p in img.split("/appdata/", 1)[1].split("/") if p]
+        return len(img_parts) >= 3 and img_parts[:2] == dll_parts[:2]
+    for pfx in ("/program files/", "/program files (x86)/"):
+        if pfx in img:
+            pf_parts = [p for p in img.split(pfx, 1)[1].split("/") if p]
+            if pf_parts and pf_parts[0] == dll_parts[1]:
+                return True
+    return False
+
+
+def _strip_arch_ver_suffix(stem: str) -> str:
+    cur = stem
+    while True:
+        nxt = _ARCH_VER_SUFFIX_RE.sub("", cur)
+        if not nxt or nxt == cur or len(nxt) < 2:
+            break
+        cur = nxt
+    return cur
+
+
+def is_masqueraded_orig_name(orig_raw: str, img_base: str) -> bool:
+    orig_base = path_basename(orig_raw)
+    if not orig_base or not img_base:
+        return False
+    if "?" in orig_base or orig_base in {"-", "n/a", "null", "none"}:
+        return False
+    if orig_base.endswith(".mui") or img_base.endswith(".mui"):
+        return False
+    orig_stem = orig_base[:-4] if orig_base.endswith(".exe") else orig_base
+    img_stem = img_base[:-4] if img_base.endswith(".exe") else img_base
+    if not orig_stem or not img_stem or orig_stem == img_stem:
+        return False
+    if (orig_stem, img_stem) in _MASQ_BENIGN_STEM_PAIRS:
+        return False
+    return _strip_arch_ver_suffix(orig_stem) != _strip_arch_ver_suffix(img_stem)
 
 
 def is_benign_ops_ps_wrapper(ev: NormalizedEvent, decoded_low: str) -> bool:
@@ -225,16 +349,17 @@ def _has_non_ops_obfuscated_ps(ev: NormalizedEvent, cmd_low: str) -> bool:
             return False
         script_low = str(ev.extra.get("ScriptBlockText") or ev.command_line or "").lower()
         return any(tok in script_low for tok in _PS4104_OBF_TOKENS)
-    if not any(tok in cmd_low for tok in ("powershell", "pwsh", " -enc", " /enc", " -ec ", " /ec ")):
+    cmd_pad = f" {cmd_low} "
+    if not any(tok in cmd_pad for tok in ("powershell", "pwsh", " -enc", " /enc", " -ec ", " /ec ", " -e ", " /e ")):
         return False
     decoded = decode_ps_encoded_command(ev.command_line or "") or ""
     decoded_low = decoded.lower()
     if is_benign_ops_ps_wrapper(ev, decoded_low):
         return False
-    if any(flag in cmd_low for flag in _PS_HIDDEN_FLAGS):
+    has_enc = any(tok in cmd_pad for tok in (" -enc", " /enc", "-encodedcommand", " -ec ", " /ec ", " -e ", " /e "))
+    if has_enc and decoded_low and any(tok in decoded_low for tok in _PS_OBFUSCATION_PAYLOAD_TOKENS):
         return True
-    has_enc = any(tok in cmd_low for tok in (" -enc", " /enc", "-encodedcommand", " -ec ", " /ec "))
-    return bool(has_enc and decoded_low and any(tok in decoded_low for tok in _PS_OBFUSCATION_PAYLOAD_TOKENS))
+    return any(tok in cmd_low for tok in _PS_OBFUSCATION_PAYLOAD_TOKENS)
 
 
 def hit_primary_and_secondary(hit: CandidateHit) -> tuple[str, tuple[str, ...]]:
@@ -248,9 +373,10 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
     et = ev.event_type
     src = ev.source_type
     cmd_low = (ev.command_line or "").lower()
-    tgt_low = (ev.target_path or "").replace("/", "\\").lower()
+    tgt_low = _MULTI_BACKSLASH_RE.sub(r"\\", (ev.target_path or "").replace("/", "\\").lower())
     ua_low = str(ev.extra.get("user_agent") or "").lower()
     img_base = path_basename(ev.image_path)
+    pimg_base = path_basename(ev.parent_image)
 
     if (
         (src in {"web_access", "zeek_http"} and any(tok in ua_low for tok in _SCANNER_UA_TOKENS))
@@ -300,22 +426,38 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
                 for tok in ("\\.bashrc", "\\.bash_profile", "\\.profile", "\\etc\\cron", "\\etc\\systemd\\system\\", "authorized_keys")
             )
         )
+        or (
+            pimg_base == "scrcons.exe"
+            and img_base in {"powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "mshta.exe"}
+        )
         or any(tok in cmd_low for tok in _PERSIST_CMD_TOKENS)
     ):
         tactics.append("TA0003")
 
+    ldap_attr = str(ev.extra.get("AttributeLDAPDisplayName") or "").strip().lower()
+    ldap_obj = f"{ev.target_path} {ev.extra.get('ObjectDN', '')} {ev.summary}".lower()
     if (
         (src == "syslog" and ev.action.lower() in {"sudo", "su"})
         or "sudo " in cmd_low
         or "chmod +s" in cmd_low
         or "chmod u+s" in cmd_low
         or "/etc/sudoers" in cmd_low
+        or ("sc config " in cmd_low and "binpath=" in cmd_low)
+        or ("sc.exe config " in cmd_low and "binpath=" in cmd_low)
+        or (
+            et == "WinSec:5136"
+            and (
+                ldap_attr in {"msds-allowedtoactonbehalfofotheridentity", "gpcfilesyspath", "gplink"}
+                or (ldap_attr == "ntsecuritydescriptor" and "adminsdholder" in ldap_obj)
+            )
+        )
         or et in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}
         or img_base in {"fodhelper.exe", "eventvwr.exe", "computerdefaults.exe", "sdclt.exe", "slui.exe"}
         or any(tok in cmd_low for tok in ("getsystem", "token::elevate", "sedebugprivilege", "seimpersonateprivilege", "ms-settings\\shell\\open\\command"))
     ):
         tactics.append("TA0004")
 
+    img_low = _MULTI_BACKSLASH_RE.sub(r"\\", (ev.image_path or "").replace("/", "\\").lower())
     is_writable_or_staging_dll = any(
         tok in tgt_low
         for tok in (
@@ -326,11 +468,14 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
             "\\downloads\\",
             "\\public\\",
             "\\programdata\\",
-            "\\windows\\adfs\\",
-            "/tmp/",
-            "/dev/shm/",
-            "/var/tmp/",
+            "\\dev\\shm\\",
+            "\\var\\tmp\\",
         )
+    )
+    is_non_std_win_dll = (
+        tgt_low.startswith("c:\\windows\\")
+        and tgt_low.endswith(".dll")
+        and not tgt_low.startswith(_WIN_STD_DLL_SUBDIRS)
     )
     is_unsigned_dll = str(ev.extra.get("Signed") or "").strip().lower() == "false"
     is_gac_or_defender = any(
@@ -340,13 +485,18 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
     is_sideload_mod = (
         et in {"eCAR:MODULE:LOAD", "Sysmon:7"}
         and bool(tgt_low)
+        and tgt_low != img_low
         and not tgt_low.startswith(("c:\\windows\\system32\\", "c:\\windows\\syswow64\\", "c:\\program files"))
         and not is_gac_or_defender
-        and (is_writable_or_staging_dll or is_unsigned_dll)
+        and not is_same_appdata_bundle(ev.image_path, ev.target_path)
+        and (is_writable_or_staging_dll or is_non_std_win_dll or is_unsigned_dll)
     )
-    is_artifact_del = et == "eCAR:FILE:DELETE" and any(tok in tgt_low for tok in ("bash_history", "\\var\\log\\", ".evtx"))
-    orig_fn = str(ev.extra.get("OriginalFileName") or "").strip().lower()
-    is_masq = bool(orig_fn and img_base and orig_fn != img_base)
+    is_artifact_del = (
+        (et == "eCAR:FILE:DELETE" and any(tok in tgt_low for tok in ("bash_history", "\\var\\log\\", ".evtx")))
+        or bool(_TOOL_CLEANUP_RE.search(ev.command_line or ""))
+    )
+    orig_fn = str(ev.extra.get("OriginalFileName") or ev.extra.get("original_file_name") or "").strip()
+    is_masq = et in {"Sysmon:1", "eCAR:PROCESS:CREATE"} and is_masqueraded_orig_name(orig_fn, img_base)
     is_remote_thread = et in {"Sysmon:8", "eCAR:THREAD:REMOTE_CREATE"}
     is_lolbin_proxy = img_base in _LOLBIN_PROXY_BASES or any(tok in cmd_low for tok in _LOLBIN_PROXY_CMDS)
     is_obf_ps = _has_non_ops_obfuscated_ps(ev, cmd_low)
@@ -373,8 +523,9 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
         tactics.append("TA0005")
 
     if (
-        et in {"WinSec:4768", "WinSec:4769", "WinSec:4662"}
-        or src == "zeek_dce_rpc"
+        et in {"WinSec:4768", "WinSec:4769", "WinSec:4662", "WinSec:4625"}
+        or (src == "syslog" and ev.action.lower() == "sshd" and ev.extra.get("auth_outcome") == "failed")
+        or (src == "zeek_dce_rpc" and ("drsuapi" in str(ev.extra.get("endpoint") or "").lower() or "drsgetncchanges" in str(ev.extra.get("operation") or "").lower()))
         or (et in {"Sysmon:10", "eCAR:PROCESS:OPEN"} and tgt_low.endswith("lsass.exe"))
         or any(tok in cmd_low for tok in _CRED_CMD_TOKENS)
     ):
@@ -383,8 +534,17 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
     if any(tok in cmd_low for tok in _DISCOVERY_CMD_TOKENS):
         tactics.append("TA0007")
 
+    pipe_low = str(ev.extra.get("PipeName") or ev.extra.get("pipe_name") or ev.target_path or "").strip().lower()
+    is_lateral_pipe = (et in {"Sysmon:17", "Sysmon:18"} or bool(ev.extra.get("pipe_name"))) and any(
+        sig in pipe_low for sig in ("psexesvc", "paexec", "remcom_communicat", "csexecsvc")
+    )
+    is_non_ops_wsmprov = pimg_base == "wsmprovhost.exe" and not is_benign_ops_ps_wrapper(
+        ev, (decode_ps_encoded_command(ev.command_line or "") or "").lower()
+    )
     if (
         ((et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}) and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS)
+        or is_non_ops_wsmprov
+        or is_lateral_pipe
         or (
             is_multi_host
             and (
@@ -402,14 +562,23 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
     if any(tok in cmd_low for tok in _COLLECT_CMD_TOKENS):
         tactics.append("TA0009")
 
-    is_big_ext_upload = src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and safe_int(ev.extra.get("orig_bytes")) >= 2_000_000
+    orig_b = safe_int(ev.extra.get("orig_bytes")) or safe_int(ev.extra.get("orig_ip_bytes"))
+    resp_b = safe_int(ev.extra.get("resp_bytes")) or safe_int(ev.extra.get("resp_ip_bytes"))
+    is_infra_dom = bool(ev.domain and is_benign_infra_domain(ev.domain))
+    is_big_ext_upload = not is_infra_dom and (
+        (src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and (orig_b >= 2_000_000 or (orig_b >= 1_000_000 and orig_b >= 5 * max(resp_b, 1))))
+        or (src == "zeek_http" and ev.action.upper() in {"POST", "PUT"} and ip_class(ev.dst_ip) == "ext" and safe_int(ev.extra.get("request_body_len")) >= 500_000)
+        or (et == "eCAR:FLOW:CONNECT" and ip_class(ev.dst_ip) == "ext" and safe_int(ev.extra.get("bytes_sent")) >= 5_000_000)
+    )
     raw_cmd = ev.command_line or ""
     is_scp_ext = bool((m_scp := _SCP_EXT_IP_RE.search(raw_cmd)) is not None and ip_class(m_scp.group(1)) == "ext")
+    is_ext_webdav = bool(_WEBDAV_MOUNT_RE.search(raw_cmd) and has_external_url_or_ip(raw_cmd))
     if (
         is_big_ext_upload
         or bool(_CURL_UPLOAD_FLAG_RE.search(raw_cmd))
         or bool(_RCLONE_EXFIL_FLAG_RE.search(raw_cmd))
-        or bool(_PS_POST_EXFIL_RE.search(raw_cmd))
+        or is_external_ps_post_exfil(raw_cmd)
+        or is_ext_webdav
         or is_scp_ext
     ):
         tactics.append("TA0010")
@@ -434,9 +603,8 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
         or (src.startswith("zeek_") and src not in {"zeek_smtp", "zeek_dns"})
         or et == "WinBits:59"
     )
-    pipe_low = str(ev.extra.get("PipeName") or ev.target_path or "").strip().lower()
-    is_c2_pipe = et in {"Sysmon:17", "Sysmon:18"} and any(
-        sig in pipe_low for sig in ("msagent_", "msse-", "postex_", "status_", "mojo.5688.8052")
+    is_c2_pipe = (et in {"Sysmon:17", "Sysmon:18"} or bool(ev.extra.get("pipe_name"))) and any(
+        sig in pipe_low for sig in ("msagent_", "msse-", "postex_", "mojo.5688.8052")
     )
     if (is_non_browser_ext and ip_class(ev.dst_ip) == "ext" and not is_big_ext_upload) or src == "zeek_x509" or is_c2_pipe:
         tactics.append("TA0011")
@@ -445,10 +613,20 @@ def _classify_event_tactics(ev: NormalizedEvent, *, is_multi_host: bool) -> list
         tactics.append("TA0040")
 
     is_sec_svc_stop = (
-        ("systemctl stop" in cmd_low or "systemctl disable" in cmd_low or "sc stop" in cmd_low or "sc config" in cmd_low)
+        ("systemctl stop" in cmd_low or "systemctl disable" in cmd_low or "sc stop" in cmd_low or ("sc config" in cmd_low and ("disabled" in cmd_low or "demand" in cmd_low)))
         and any(sec_tok in cmd_low for sec_tok in _SECURITY_SVC_TOKENS)
     )
-    if et == "WinSec:1102" or is_sec_svc_stop or any(tok in cmd_low for tok in _IMPAIR_CMD_TOKENS):
+    is_fw_tamper = "netsh" in cmd_low and "advfirewall" in cmd_low and any(tok in cmd_low for tok in ("state off", "add rule", "delete rule", "set rule"))
+    is_sysmon_stopped = et == "Sysmon:4" and str(ev.extra.get("State") or "").strip().lower() == "stopped"
+    is_defender_impair = et == "WinDef:5001" or (et == "WinDef:5007" and is_defender_5007_impair(ev))
+    if (
+        et == "WinSec:1102"
+        or is_sysmon_stopped
+        or is_defender_impair
+        or is_sec_svc_stop
+        or is_fw_tamper
+        or any(tok in cmd_low for tok in _IMPAIR_CMD_TOKENS)
+    ):
         tactics.append("TA0112")
 
     return tactics

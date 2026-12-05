@@ -29,7 +29,7 @@ def _iter_xml_event_blocks(path: Path, *, chunk_size: int = 262144) -> Iterator[
     event_start = -1
     search_from = 0
     end_len = len(_XML_EVENT_END)
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
+    with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
         while True:
             chunk = handle.read(chunk_size)
             eof = not chunk
@@ -62,7 +62,7 @@ def _iter_xml_event_blocks(path: Path, *, chunk_size: int = 262144) -> Iterator[
 
 
 def load_index_entries(index_path: Path) -> list[IndexedRef]:
-    data = json.loads(index_path.read_text(encoding="utf-8"))
+    data = json.loads(index_path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
         raise ValueError(f"{index_path} 不是以 physical_record_id 为键的 JSON 对象")
     refs: list[IndexedRef] = []
@@ -86,7 +86,7 @@ def load_index_entries(index_path: Path) -> list[IndexedRef]:
 
 
 def load_valid_id_set(index_path: Path) -> set[str]:
-    data = json.loads(index_path.read_text(encoding="utf-8"))
+    data = json.loads(index_path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
         raise ValueError(f"{index_path} 不是 JSON 对象")
     return set(data.keys())
@@ -106,33 +106,25 @@ def resolve_data_path(raw_filepath: str, data_dir: Path) -> Path:
 
 
 def parse_bash_history_file(path: Path) -> list[dict[str, Any]]:
-    """Parse ``.bash_history`` per official rule: ``#<unix_ts>`` starts each record."""
     records: list[dict[str, Any]] = []
     timestamp: int | None = None
     command_lines: list[str] = []
-    pending: list[str] = []
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
+    raw_lines: list[str] = []
+    with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
         for raw_line in handle:
             text = raw_line.rstrip("\r\n")
+            raw_lines.append(text)
             if BASH_TIMESTAMP_RE.fullmatch(text):
                 if timestamp is not None:
                     records.append({"timestamp": timestamp, "command_lines": command_lines})
                 timestamp = int(text[1:])
                 command_lines = []
-            elif timestamp is None:
-                pending.append(text)
-            else:
+            elif timestamp is not None:
                 command_lines.append(text)
     if timestamp is not None:
         records.append({"timestamp": timestamp, "command_lines": command_lines})
     if not records:
-        records = [
-            {"timestamp": None, "command_lines": [line]}
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
-            if line.strip()
-        ]
-    elif pending:
-        records[0]["command_lines"] = pending + records[0]["command_lines"]
+        records = [{"timestamp": None, "command_lines": [line]} for line in raw_lines]
     return records
 
 
@@ -251,7 +243,7 @@ def iter_raw_records_grouped(
             matched_lines = 0
             actual_lines = 0
             try:
-                with data_path.open("r", encoding="utf-8", errors="replace") as handle:
+                with data_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
                     for idx, raw_line in enumerate(handle, start=1):
                         actual_lines = idx
                         targets = by_line.get(idx)

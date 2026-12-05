@@ -511,7 +511,6 @@ class LotlDiscoveryBurstDetector:
 
 
 _RANSOM_EXTS = (".locked", ".enc", ".encrypted", ".crypt", ".crypted", ".ransom", ".wcry", ".lockbit", ".blackcat", ".ryuk")
-_USER_DOC_EXTS = (".doc", ".docx", ".xls", ".xlsx", ".pdf", ".ppt", ".pptx", ".jpg", ".png", ".sql", ".zip", ".bak", ".csv", ".txt")
 _RANSOM_SKIP_PROCS = frozenset(
     {"trustedinstaller.exe", "tiworker.exe", "msiexec.exe", "msmpeng.exe", "searchindexer.exe", "dpkg", "apt", "yum", "rpm", "tar", "unzip"}
 )
@@ -523,7 +522,7 @@ _RANSOM_SKIP_PATH_TOKENS = ("\\appdata\\", "\\temp\\", "\\tmp\\", "\\programdata
 class RansomwareFileBurstDetector:
     def __init__(self, *, window_seconds: float = 60.0) -> None:
         self.window_seconds = window_seconds
-        self._ops_by_proc: dict[tuple[str, str], list[tuple[float, str, bool, str, str]]] = defaultdict(list)
+        self._ops_by_proc: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.timestamp is None or not ev.host:
@@ -536,16 +535,10 @@ class RansomwareFileBurstDetector:
         tgt = (str(ev.extra.get("new_file_path") or "") or ev.target_path or "").strip().lower()
         if not tgt or any(tok in tgt for tok in _RANSOM_SKIP_PATH_TOKENS):
             return
-        is_ransom_ext = tgt.endswith(_RANSOM_EXTS)
-        ext = "." + tgt.rsplit(".", 1)[-1] if "." in tgt.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] else ""
-        is_user_doc = (
-            ext in _USER_DOC_EXTS
-            and ev.event_type in {"eCAR:FILE:RENAME", "eCAR:FILE:DELETE", "Sysmon:23"}
-        )
-        if not is_ransom_ext and not is_user_doc:
+        if not tgt.endswith(_RANSOM_EXTS):
             return
         proc_k = ev.pid or img_base or "-"
-        self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt, is_ransom_ext, ext, ev.physical_id))
+        self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt, ev.physical_id))
 
     def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
         hits: list[CandidateHit] = []
@@ -553,21 +546,19 @@ class RansomwareFileBurstDetector:
         for (host, proc_k), rows in self._ops_by_proc.items():
             if len(rows) < 6:
                 continue
-            rows.sort(key=lambda x: (x[0], x[4]))
-            best_win: list[tuple[float, str, bool, str, str]] = []
+            rows.sort(key=lambda x: (x[0], x[2]))
+            best_win: list[tuple[float, str, str]] = []
             left = 0
             for right in range(len(rows)):
                 while rows[right][0] - rows[left][0] > self.window_seconds:
                     left += 1
                 win = rows[left : right + 1]
-                ransom_cnt = len({t for _, t, r, _, _ in win if r})
-                doc_cnt = len({t for _, t, _, _, _ in win})
-                doc_exts = {ex for _, _, _, ex, _ in win if ex}
-                if (ransom_cnt >= 6 or (doc_cnt >= 30 and len(doc_exts) >= 3)) and len(win) > len(best_win):
+                ransom_cnt = len({t for _, t, _ in win})
+                if ransom_cnt >= 6 and len(win) > len(best_win):
                     best_win = win
             if not best_win:
                 continue
-            reps = [best_win[0][4], best_win[len(best_win) // 2][4], best_win[-1][4]]
+            reps = [best_win[0][2], best_win[len(best_win) // 2][2], best_win[-1][2]]
             for pid in reps:
                 if pid in valid_pids and pid not in emitted:
                     emitted.add(pid)
@@ -576,9 +567,9 @@ class RansomwareFileBurstDetector:
                             physical_id=pid,
                             detector="sequence_detectors",
                             rule_id="IMPACT_RANSOMWARE_BURST",
-                            score=0.91,
+                            score=0.90,
                             tactics=("TA0040",),
-                            reason=f"High-frequency ransomware file encryption/destruction burst ({len(best_win)} ops in 60s) on {host} ({proc_k})",
+                            reason=f"High-frequency ransomware file encryption burst ({len(best_win)} encrypted files in 60s) on {host} ({proc_k})",
                         )
                     )
         return hits

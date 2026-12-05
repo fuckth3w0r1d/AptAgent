@@ -8,28 +8,65 @@ class _LedgerView(Protocol):
     def cited_aliases(self) -> set[str]: ...
     def render_compact_summary(self, *, max_items: int = 12) -> str: ...
 
+
 _ALIAS_IN_LINE_RE = re.compile(r"\bE\d+\b")
-_PRIORITY_MARKERS = ("RULE:", "NEW_BIN", "[GRAPH_LINK]", "[SLOW_BRIDGE]", "PERIODIC_BG", "inspect_cluster(", "get_entity_baseline(", "read_event_detail(")
+_LEDGER_MEMORY_RE = re.compile(r"<LEDGER_MEMORY>.*?</LEDGER_MEMORY>", re.DOTALL)
+_PRIORITY_MARKERS = (
+    "RULE:",
+    "NEW_BIN",
+    "[GRAPH_LINK]",
+    "[SLOW_BRIDGE]",
+    "PERIODIC_BG",
+    "inspect_cluster(",
+    "get_entity_baseline(",
+    "read_event_detail(",
+    "=== LEAD ",
+)
+
+
+def _strip_ledger_memory(text: str) -> str:
+    if "<LEDGER_MEMORY>" not in text:
+        return text
+    cleaned = _LEDGER_MEMORY_RE.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def _compact_tool_message(text: str, cited_aliases: set[str], max_block_chars: int) -> str:
     if len(text) <= max_block_chars:
         return text
-    kept: list[str] = []
-    omitted = 0
+    lines = text.splitlines()
+    selected_indices: set[int] = set()
+    normal_indices: list[int] = []
     used = 0
-    for line in text.splitlines():
-        is_header = line.startswith(("[Call ", "<TOOL_OUTPUT>", "</TOOL_OUTPUT>", "Ledger "))
+    eff_cap = max(200, max_block_chars - 104)
+    for idx, line in enumerate(lines):
+        is_header = line.startswith(
+            (
+                "[Call ",
+                "<TOOL_OUTPUT>",
+                "</TOOL_OUTPUT>",
+                "<INITIAL_LEAD_EVIDENCE>",
+                "</INITIAL_LEAD_EVIDENCE>",
+                "Ledger ",
+            )
+        )
         has_cited = bool(cited_aliases and any(tok in cited_aliases for tok in _ALIAS_IN_LINE_RE.findall(line)))
         has_marker = any(m in line for m in _PRIORITY_MARKERS)
         if is_header or has_cited or has_marker:
-            if used + len(line) + 1 <= max_block_chars:
-                kept.append(line)
+            if used + len(line) + 1 <= eff_cap:
+                selected_indices.add(idx)
                 used += len(line) + 1
-            else:
-                omitted += 1
         else:
-            omitted += 1
+            normal_indices.append(idx)
+    for idx in normal_indices:
+        if eff_cap - used < 40:
+            break
+        line = lines[idx]
+        if used + len(line) + 1 <= eff_cap:
+            selected_indices.add(idx)
+            used += len(line) + 1
+    kept = [lines[idx] for idx in range(len(lines)) if idx in selected_indices]
+    omitted = len(lines) - len(selected_indices)
     if omitted > 0:
         kept.append(f"  ... [compacted {omitted} lower-priority tool lines; cited E# aliases and rule lines preserved]")
     return "\n".join(kept)
@@ -39,39 +76,69 @@ def compact_messages(
     messages: list[dict[str, str]],
     *,
     ledger: _LedgerView | None = None,
-    max_total_chars: int = 34000,
+    max_total_chars: int = 32000,
 ) -> list[dict[str, str]]:
     total = sum(len(str(m.get("content", ""))) for m in messages)
     if total <= max_total_chars or len(messages) <= 4:
         return list(messages)
 
     cited = ledger.cited_aliases() if ledger is not None else set()
-    head = list(messages[:2])
-    tail = list(messages[-2:])
-    middle = list(messages[2:-2])
+    head = [
+        {"role": m.get("role", "user"), "content": _strip_ledger_memory(str(m.get("content", "")))}
+        for m in messages[:2]
+    ]
+    tail = [
+        {"role": m.get("role", "user"), "content": _strip_ledger_memory(str(m.get("content", "")))}
+        for m in messages[-2:]
+    ]
+    middle: list[dict[str, str]] = []
+    for m in messages[2:-2]:
+        role = m.get("role", "user")
+        raw_content = str(m.get("content", ""))
+        cleaned = _strip_ledger_memory(raw_content)
+        if role == "user" and not cleaned and "<LEDGER_MEMORY>" in raw_content:
+            continue
+        middle.append({"role": role, "content": cleaned})
 
-    fixed_chars = sum(len(str(m.get("content", ""))) for m in head) + sum(
-        len(str(m.get("content", ""))) for m in tail
+    ledger_summary = ledger.render_compact_summary() if ledger is not None else ""
+    memory_block = f"<LEDGER_MEMORY>\n{ledger_summary}\n</LEDGER_MEMORY>" if ledger_summary else ""
+    fixed_chars = (
+        sum(len(m["content"]) for m in head)
+        + sum(len(m["content"]) for m in tail)
+        + sum(min(len(m["content"]), 700) for m in middle if m["role"] == "assistant")
+        + len(memory_block)
     )
-    mid_budget = max(2400, max_total_chars - fixed_chars)
-    per_msg = max(600, mid_budget // max(1, len(middle)))
+    user_mid_count = sum(1 for m in middle if m["role"] != "assistant")
+    mid_budget = max(4500, max_total_chars - fixed_chars)
+    per_msg = max(800, mid_budget // max(1, user_mid_count))
 
     compacted_mid: list[dict[str, str]] = []
     for m in middle:
-        role = m.get("role", "user")
-        content = str(m.get("content", ""))
+        role = m["role"]
+        content = m["content"]
         if role == "assistant":
             compacted_mid.append({"role": role, "content": content[: min(len(content), 700)]})
         else:
             compacted_mid.append({"role": role, "content": _compact_tool_message(content, cited, per_msg)})
 
-    ledger_summary = ledger.render_compact_summary() if ledger is not None else ""
-    if ledger_summary:
-        compacted_mid.append(
-            {
+    if memory_block:
+        if compacted_mid and compacted_mid[-1]["role"] == "user":
+            prev = compacted_mid[-1]["content"]
+            compacted_mid[-1] = {
                 "role": "user",
-                "content": f"<LEDGER_MEMORY>\n{ledger_summary}\n</LEDGER_MEMORY>",
+                "content": f"{prev}\n\n{memory_block}" if prev else memory_block,
             }
-        )
+        elif len(tail) >= 2 and tail[1]["role"] == "user":
+            prev = tail[1]["content"]
+            tail[1] = {
+                "role": "user",
+                "content": f"{memory_block}\n\n{prev}" if prev else memory_block,
+            }
+        elif tail and tail[-1]["role"] == "user":
+            prev = tail[-1]["content"]
+            tail[-1] = {
+                "role": "user",
+                "content": f"{memory_block}\n\n{prev}" if prev else memory_block,
+            }
 
     return head + compacted_mid + tail

@@ -19,7 +19,7 @@ from submission_agent.parsers.index_loader import (
 from submission_agent.parsers.registry import load_events_by_ids
 from submission_agent.schema import NormalizedEvent, decode_ps_encoded_command, ip_class
 
-_TOKEN_RE = re.compile(r"[a-z0-9_.:/-]{3,}")
+_TOKEN_RE = re.compile(r"[a-z0-9_.:/@-]{3,}")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _STOP_TOKENS = frozenset(
     {
@@ -151,7 +151,7 @@ def _extract_index_tokens(ev: NormalizedEvent) -> set[str]:
             str(ev.extra.get("TaskName") or ""),
             str(ev.extra.get("ServiceName") or ""),
             str(ev.extra.get("mailfrom") or ""),
-            str(ev.extra.get("OriginalFileName") or ""),
+            str(ev.extra.get("OriginalFileName") or ev.extra.get("original_file_name") or ""),
         )
         if p
     ).lower()
@@ -201,9 +201,21 @@ def _compact_search_text(ev: NormalizedEvent) -> str:
         parts.append(f"url={ev.url[:120]}")
     if ev.user:
         parts.append(f"u={ev.user[:40]}")
+    orig_fn = str(ev.extra.get("OriginalFileName") or ev.extra.get("original_file_name") or "").strip()
+    if orig_fn:
+        parts.append(f"orig={orig_fn[:60]}")
+    mailfrom = str(ev.extra.get("mailfrom") or "").strip()
+    if mailfrom:
+        parts.append(f"mailfrom={mailfrom[:80]}")
+    svc_name = str(ev.extra.get("ServiceName") or "").strip()
+    if svc_name and svc_name.lower() not in (ev.target_path or "").lower():
+        parts.append(f"svc={svc_name[:80]}")
+    task_name = str(ev.extra.get("TaskName") or "").strip()
+    if task_name and task_name.lower() not in (ev.target_path or "").lower():
+        parts.append(f"task={task_name[:80]}")
     if not parts and ev.summary:
         parts.append(ev.summary[:180])
-    return " | ".join(parts)[:280]
+    return " | ".join(parts)[:360]
 
 
 class ScenarioTelemetryStore:
@@ -261,7 +273,14 @@ class ScenarioTelemetryStore:
         if idx is not None:
             return idx
         if len(table) >= max_cap:
-            return 0
+            overflow_key = sys.intern("<overflow>")
+            ov_idx = mapping.get(overflow_key)
+            if ov_idx is not None:
+                return ov_idx
+            ov_idx = len(table)
+            table.append(overflow_key)
+            mapping[overflow_key] = ov_idx
+            return ov_idx
         idx = len(table)
         table.append(key)
         mapping[key] = idx
@@ -425,10 +444,9 @@ class ScenarioTelemetryStore:
                     matched.append(slot)
 
         total = len(matched)
+        matched.sort(key=lambda s: (self.timestamps[s] <= 0.0, self.timestamps[s], s))
         if total <= limit:
-            matched.sort(key=lambda s: (self.timestamps[s], s))
             return matched, total
-        matched.sort(key=lambda s: (self.timestamps[s], s))
         return matched[:limit], total
 
     def search_host_timeline(
@@ -568,9 +586,11 @@ class ScenarioTelemetryStore:
                 recs = parse_bash_history_file(path)
                 if ln <= len(recs):
                     rec = recs[ln - 1]
-                    return f"#{rec['timestamp']}\n" + "\n".join(rec["command_lines"])[:max_chars]
+                    body = "\n".join(rec["command_lines"])
+                    ts_hdr = f"#{rec['timestamp']}\n" if rec.get("timestamp") is not None else ""
+                    return (ts_hdr + body)[:max_chars]
             else:
-                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
                     for idx, line in enumerate(handle, start=1):
                         if idx == ln:
                             return line.rstrip("\r\n")[:max_chars]

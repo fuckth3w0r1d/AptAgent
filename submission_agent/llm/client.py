@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import math
@@ -22,7 +23,8 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNOREC
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
-_INVALID_JSON_ESCAPE_RE = re.compile(r'\\(?!["\\/bfnrtu])')
+_INVALID_JSON_ESCAPE_RE = re.compile(r'\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})')
+_UNCLOSED_OBJ_START_RE = re.compile(r'^(?:"|[A-Za-z_][A-Za-z0-9_]*\s*:)')
 _EXPECTED_JSON_KEYS = frozenset(
     {
         "action",
@@ -31,11 +33,10 @@ _EXPECTED_JSON_KEYS = frozenset(
         "selected_clusters",
         "confirmed_clusters",
         "tactics",
-        "draft_tactics",
         "objections",
         "confirmed_physical_ids",
         "ta_physical_ids",
-        "exclude_group_ids",
+        "exclude_processes",
     }
 )
 _UNSUPPORTED_MODEL_RE = re.compile(
@@ -143,6 +144,8 @@ class OpenAICompatClient:
         self._model_timeout_streak: dict[str, int] = {}
         self._no_stream_options_models: set[str] = set()
         self._no_stream_models: set[str] = set()
+        self._unsupported_efforts: dict[str, set[str]] = {}
+        self._no_effort_models: set[str] = set()
 
     def _acquire_inflight_slot(self, timeout: float) -> bool:
         end = time.monotonic() + max(0.0, timeout)
@@ -188,8 +191,18 @@ class OpenAICompatClient:
 
     def _mark_provider_cooling(self, model_name: str, seconds: float = 20.0) -> None:
         grp = _model_provider_group(model_name)
+        until = time.monotonic() + seconds
         with self._state_lock:
-            self._provider_cooldown_until[grp] = time.monotonic() + seconds
+            if until > self._provider_cooldown_until.get(grp, 0.0):
+                self._provider_cooldown_until[grp] = until
+
+    def _record_unsupported_effort(self, model_key: str, effort: str) -> None:
+        with self._state_lock:
+            self._unsupported_efforts.setdefault(model_key, set()).add(effort)
+
+    def _mark_no_effort_model(self, model_key: str) -> None:
+        with self._state_lock:
+            self._no_effort_models.add(model_key)
 
     def _record_timeout_for_cooling(self, model_name: str, *, sse_empty_guard: bool = False) -> None:
         grp = _model_provider_group(model_name)
@@ -238,24 +251,24 @@ class OpenAICompatClient:
         max_wait_seconds: float | None = None,
         deadline: float | None = None,
         scenario_name: str = "",
+        role: str = "",
     ) -> CallOutcome:
         model_key = model.strip().lower()
         if self.is_model_unavailable(model_key):
             return CallOutcome(response=None, timed_out=False, error="model_unavailable")
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
+        role_tag = (role or "unknown").strip() or "unknown"
 
-        char_len = sum(len(str(m.get("content", ""))) for m in messages)
         utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
-        bytes_per_tok = 3.4 if char_len > 0 and utf8_bytes <= char_len * 1.15 else 2.6
-        approx_in_tokens = max(100, math.ceil(utf8_bytes / bytes_per_tok) + 64)
+        approx_in_tokens = max(100, math.ceil(utf8_bytes / 2.4) + 64)
         if safe_effort in {"high", "max"}:
             expected_out_tokens = max_tokens
         elif safe_effort == "medium":
-            expected_out_tokens = min(max_tokens, 3600)
+            expected_out_tokens = min(max_tokens, 3200)
         elif safe_effort == "none":
-            expected_out_tokens = min(max_tokens, 1200)
+            expected_out_tokens = min(max_tokens, 1000)
         else:
-            expected_out_tokens = min(max_tokens, 2400)
+            expected_out_tokens = min(max_tokens, 2200)
         est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
 
         if scenario_budget_remaining_cny is not None and est_cost > scenario_budget_remaining_cny:
@@ -289,9 +302,17 @@ class OpenAICompatClient:
         }
 
         last_err = ""
+        should_cool_provider = False
         use_stream, use_stream_opts = self._model_stream_flags(model_key)
-        include_effort = True
+        with self._state_lock:
+            include_effort = model_key not in self._no_effort_models
+            unsup_efforts = set(self._unsupported_efforts.get(model_key, ()))
         cur_effort = safe_effort
+        if include_effort and cur_effort in unsup_efforts:
+            if cur_effort in {"medium", "high", "max"} and "low" not in unsup_efforts:
+                cur_effort = "low"
+            else:
+                include_effort = False
         retry_count = 0
         compat_switches = 0
         settled = False
@@ -361,6 +382,8 @@ class OpenAICompatClient:
                         empty_reason_cap = 10000
                     elif cur_effort == "low":
                         empty_reason_cap = max(12000, min(24000, int(max_tokens * 4.0)))
+                    elif cur_effort == "medium":
+                        empty_reason_cap = min(18000, int(max_tokens * 2.6))
                     else:
                         empty_reason_cap = max(24000, int(max_tokens * 5.2))
 
@@ -412,7 +435,8 @@ class OpenAICompatClient:
                         self._channel_fail_counts.pop(model_key, None)
                     self._reset_timeout_streak(model)
                     logger.info(
-                        "LLM ok: model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
+                        "LLM ok: role=%s model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
+                        role_tag,
                         model,
                         cur_effort,
                         prompt_tokens,
@@ -436,34 +460,14 @@ class OpenAICompatClient:
                     return CallOutcome(response=llm_resp, timed_out=False, charged_cny=cost_cny)
                 except urllib.error.HTTPError as err:
                     status = err.code
-                    detail = ""
+                    raw_detail = ""
                     try:
-                        detail = err.read(240).decode("utf-8", errors="replace").replace("\n", " ").strip()
+                        raw_detail = err.read(1024).decode("utf-8", errors="replace").replace("\n", " ").strip()
                     except Exception:
-                        detail = ""
+                        raw_detail = ""
+                    detail = raw_detail[:240]
                     last_err = f"HTTP {status}" + (f" ({detail})" if detail else "")
-                    detail_low = detail.lower()
-                    if use_stream and status in (400, 422) and ("stream" in detail_low or "include_usage" in detail_low):
-                        if use_stream_opts:
-                            use_stream_opts = False
-                            self._disable_stream_options(model_key)
-                        else:
-                            use_stream = False
-                            self._disable_stream_for_model(model_key)
-                        compat_switches += 1
-                        continue
-                    if include_effort and status in (400, 422) and not _is_unsupported_model_error(status, detail):
-                        if "reasoning_effort" in detail_low or "reasoning" in detail_low:
-                            if cur_effort in {"medium", "high", "max"}:
-                                cur_effort = "low"
-                            else:
-                                include_effort = False
-                            compat_switches += 1
-                            continue
-                        if cur_effort in {"medium", "high", "max"}:
-                            cur_effort = "low"
-                            compat_switches += 1
-                            continue
+                    detail_low = raw_detail.lower()
                     if status in (402, 422, 429) and (
                         "budget_exceeded" in detail_low
                         or "budget has been exceeded" in detail_low
@@ -475,8 +479,34 @@ class OpenAICompatClient:
                             last_err,
                         )
                         return CallOutcome(response=None, timed_out=False, error=last_err)
+                    if use_stream and status in (400, 422) and ("stream" in detail_low or "include_usage" in detail_low):
+                        if use_stream_opts:
+                            use_stream_opts = False
+                            self._disable_stream_options(model_key)
+                        else:
+                            use_stream = False
+                            self._disable_stream_for_model(model_key)
+                        compat_switches += 1
+                        continue
+                    if include_effort and status in (400, 422) and not _is_unsupported_model_error(status, raw_detail):
+                        if "reasoning_effort" in detail_low or "reasoning" in detail_low:
+                            self._record_unsupported_effort(model_key, cur_effort)
+                            if cur_effort in {"medium", "high", "max"}:
+                                cur_effort = "low"
+                            else:
+                                self._mark_no_effort_model(model_key)
+                                include_effort = False
+                            compat_switches += 1
+                            continue
+                        if status == 400 and cur_effort in {"medium", "high", "max"}:
+                            self._record_unsupported_effort(model_key, cur_effort)
+                            cur_effort = "low"
+                            compat_switches += 1
+                            continue
                     if status == 429 and "concurrent" in detail_low:
-                        self._shrink_inflight_limit(detail)
+                        self._shrink_inflight_limit(raw_detail)
+                    if status >= 500 or status == 429:
+                        should_cool_provider = True
                     if status >= 500 and (
                         "get_channel_failed" in detail_low
                         or "可用渠道不存在" in detail_low
@@ -486,18 +516,18 @@ class OpenAICompatClient:
                             ever_ok = model_key in self._model_succeeded
                             cnt = self._channel_fail_counts.get(model_key, 0) + 1
                             self._channel_fail_counts[model_key] = cnt
-                        if not ever_ok and cnt >= 2:
-                            self.mark_model_unavailable(model_key)
+                        if cnt >= 2:
+                            self._mark_provider_cooling(model, seconds=180.0)
                             logger.warning(
-                                "Marking model=%s unavailable for remainder of run (%s)",
+                                "Cooling model=%s for 180s after repeated channel failure (%s)",
                                 model,
                                 last_err,
                             )
                             return CallOutcome(response=None, timed_out=False, error=last_err)
                         if ever_ok:
-                            self._mark_provider_cooling(model, seconds=8.0)
+                            self._mark_provider_cooling(model, seconds=15.0)
                     if 400 <= status < 500 and status != 429:
-                        if _is_unsupported_model_error(status, detail):
+                        if _is_unsupported_model_error(status, raw_detail):
                             self.mark_model_unavailable(model_key)
                             logger.warning(
                                 "Marking model=%s unavailable for remainder of run (%s)",
@@ -525,7 +555,13 @@ class OpenAICompatClient:
                     )
                     settled = True
                     self._record_timeout_for_cooling(model, sse_empty_guard=(err.content_chars == 0))
-                    logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
+                    logger.warning(
+                        "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
+                        role_tag,
+                        model,
+                        charged,
+                        last_err,
+                    )
                     return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except TimeoutError as err:
                     last_err = f"{type(err).__name__}: {err}"
@@ -538,10 +574,18 @@ class OpenAICompatClient:
                     )
                     settled = True
                     self._record_timeout_for_cooling(model)
-                    logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
+                    logger.warning(
+                        "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
+                        role_tag,
+                        model,
+                        charged,
+                        last_err,
+                    )
                     return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 except (urllib.error.URLError, json.JSONDecodeError, OSError, http.client.HTTPException) as err:
                     last_err = f"{type(err).__name__}: {err}"
+                    if isinstance(err, (urllib.error.URLError, OSError, http.client.HTTPException)):
+                        should_cool_provider = True
                     if isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError):
                         charged = self.budget.settle(
                             reserved,
@@ -552,7 +596,13 @@ class OpenAICompatClient:
                         )
                         settled = True
                         self._record_timeout_for_cooling(model)
-                        logger.warning("LLM call timed out (model=%s, err=%s)", model, last_err)
+                        logger.warning(
+                            "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
+                            role_tag,
+                            model,
+                            charged,
+                            last_err,
+                        )
                         return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
                 finally:
                     self._release_inflight_slot()
@@ -570,7 +620,7 @@ class OpenAICompatClient:
                     time.sleep(backoff)
                 retry_count += 1
 
-            if last_err.startswith(("HTTP 5", "HTTP 429", "URLError", "OSError", "IncompleteRead", "RemoteDisconnected")):
+            if should_cool_provider:
                 self._mark_provider_cooling(model)
             logger.warning("LLM call failed after retries (model=%s, err=%s)", model, last_err)
             return CallOutcome(response=None, timed_out=False, error=last_err)
@@ -612,6 +662,20 @@ def _extract_delta_pieces(chunk: dict[str, Any]) -> tuple[str, int]:
     return text, r_len
 
 
+def _set_stream_socket_timeout(resp: Any, timeout_s: float) -> None:
+    sock = None
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None) if fp is not None else getattr(resp, "raw", None)
+    if raw is not None:
+        sock = getattr(raw, "_sock", None)
+    if sock is None:
+        sock = getattr(resp, "_sock", None)
+    settimeout = getattr(sock, "settimeout", None)
+    if callable(settimeout):
+        with contextlib.suppress(AttributeError, OSError, TypeError, ValueError):
+            settimeout(max(1.0, float(timeout_s)))
+
+
 def _parse_sse_text(raw_text: str) -> tuple[str, int, dict[str, Any]]:
     parts: list[str] = []
     reasoning_chars = 0
@@ -621,7 +685,9 @@ def _parse_sse_text(raw_text: str) -> tuple[str, int, dict[str, Any]]:
         if not line.startswith("data:"):
             continue
         payload_str = line[5:].strip()
-        if not payload_str or payload_str == "[DONE]":
+        if not payload_str:
+            continue
+        if payload_str == "[DONE]":
             break
         try:
             chunk = json.loads(payload_str)
@@ -648,6 +714,7 @@ def _read_sse_stream(
     reasoning_chars = 0
     content_chars = 0
     usage: dict[str, Any] = {}
+    _set_stream_socket_timeout(resp, deadline - time.monotonic())
     for raw_line in resp:
         now = time.monotonic()
         effective_deadline = deadline + content_grace_seconds if content_chars > 0 else deadline
@@ -657,11 +724,14 @@ def _read_sse_stream(
                 reasoning_chars=reasoning_chars,
                 content_chars=content_chars,
             )
+        _set_stream_socket_timeout(resp, effective_deadline - now)
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line.startswith("data:"):
             continue
         payload_str = line[5:].strip()
-        if not payload_str or payload_str == "[DONE]":
+        if not payload_str:
+            continue
+        if payload_str == "[DONE]":
             break
         try:
             chunk = json.loads(payload_str)
@@ -691,6 +761,8 @@ def _read_sse_stream(
                     reasoning_chars=reasoning_chars,
                     content_chars=content_chars,
                 )
+        next_deadline = deadline + content_grace_seconds if content_chars > 0 else deadline
+        _set_stream_socket_timeout(resp, next_deadline - time.monotonic())
     return "".join(parts), reasoning_chars, usage
 
 
@@ -721,6 +793,32 @@ def _try_parse_json_dict(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def _find_matching_brace(text: str, start: int) -> int:
+    depth = 0
+    in_str = False
+    escape = False
+    length = len(text)
+    for i in range(start, length):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
 def _scan_balanced_json_dicts(text: str) -> list[dict[str, Any]]:
     decoder = json.JSONDecoder(strict=False)
     found: list[dict[str, Any]] = []
@@ -738,6 +836,16 @@ def _scan_balanced_json_dicts(text: str) -> list[dict[str, Any]]:
                 continue
         except json.JSONDecodeError:
             pass
+        close_idx = _find_matching_brace(text, idx)
+        if close_idx != -1:
+            parsed = _try_parse_json_dict(text[idx : close_idx + 1])
+            if parsed is not None:
+                found.append(parsed)
+            pos = close_idx + 1
+            continue
+        tail = text[idx + 1 :].lstrip()
+        if _UNCLOSED_OBJ_START_RE.match(tail):
+            break
         pos = idx + 1
     return found
 
@@ -761,7 +869,13 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
         if parsed is not None and _has_expected_json_key(parsed):
             return parsed
 
-    for candidate_text in (stripped, _TRAILING_COMMA_RE.sub(r"\1", stripped)):
+    escaped_stripped = _INVALID_JSON_ESCAPE_RE.sub(r"\\\\", stripped)
+    for candidate_text in (
+        stripped,
+        _TRAILING_COMMA_RE.sub(r"\1", stripped),
+        escaped_stripped,
+        _TRAILING_COMMA_RE.sub(r"\1", escaped_stripped),
+    ):
         dicts = _scan_balanced_json_dicts(candidate_text)
         if dicts:
             for obj in reversed(dicts):

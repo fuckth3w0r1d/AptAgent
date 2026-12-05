@@ -8,6 +8,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from submission_agent.env.baseline import CrossScenarioBaseline
 from submission_agent.env.graph_builder import ScenarioEntityGraph
 from submission_agent.llm import BudgetTracker, OpenAICompatClient
 from submission_agent.orchestration import ScenarioRunContext, run_scenario_workflow
+from submission_agent.orchestration.nodes.build_env import emit_deterministic_prediction
 from submission_agent.parsers import load_valid_id_set
 from submission_agent.utils.logging_utils import get_logger
 from submission_agent.validation import sanitize_prediction, validate_prediction
@@ -91,7 +93,7 @@ def _fallback_deterministic(
         valid_ids=valid_ids,
         ta_evidence_limit=ta_limit,
     )
-    validate_prediction(cleaned, valid_ids=valid_ids)
+    validate_prediction(cleaned, valid_ids=valid_ids, ta_evidence_limit=ta_limit)
     return cleaned
 
 
@@ -188,6 +190,7 @@ def run_scenarios(
     )
 
     ta_limit = int(cfg.output.get("ta_evidence_limit", 3))
+    max_physical_ids = int(cfg.output.get("max_physical_ids", 260))
     scenario_workers = min(max(1, int(cfg.scenario_workers)), total)
 
     use_process_graphs = (
@@ -196,6 +199,7 @@ def run_scenarios(
         and any(idx_p.stat().st_size >= _PROCESS_GRAPH_MIN_INDEX_BYTES for _, idx_p, _ in scenarios)
     )
     graph_pool: ProcessPoolExecutor | None = None
+    graph_pool_broken = False
     if use_process_graphs:
         with contextlib.suppress(Exception):
             graph_pool = ProcessPoolExecutor(
@@ -206,7 +210,6 @@ def run_scenarios(
     state_lock = threading.Lock()
     remaining_counter = total
     unstarted_counter = total
-    completed_spent_cny = 0.0
     active_allocs: dict[str, float] = {}
     checkpoints: dict[str, dict[str, Any]] = {}
     failures = 0
@@ -216,7 +219,7 @@ def run_scenarios(
         if prebuilt is None:
             return 1.0
         if not prebuilt.clusters:
-            return 0.65
+            return 0.75
         strong = [
             c
             for c in prebuilt.clusters
@@ -224,7 +227,7 @@ def run_scenarios(
             and (c.max_rule_score >= 0.84 or (c.max_rule_score >= 0.78 and c.has_novel_image))
         ]
         if not strong:
-            return 0.85
+            return 0.90
         hosts = {
             h
             for c in strong[:8]
@@ -233,64 +236,102 @@ def run_scenarios(
         }
         top_core = sum(len(c.core_witness_ids or c.event_ids) for c in strong[:6])
         if len(hosts) >= 2 or len(strong) >= 4 or top_core >= 100:
-            return 1.20
+            return 1.15
         if len(strong) <= 2 and top_core <= 45 and len(hosts) <= 1:
             return 0.90
         return 1.0
 
     def _run_one(idx: int, name: str, index_path: Path, data_dir: Path) -> tuple[str, bool, dict[str, Any]]:
-        nonlocal remaining_counter, unstarted_counter, completed_spent_cny
+        nonlocal remaining_counter, unstarted_counter, graph_pool_broken
         target_dir = answer_root / name
         scenario_spent_reported = 0.0
         ctx: ScenarioRunContext | None = None
-        with state_lock:
-            remaining_preview = max(1, remaining_counter)
-        scenario_time_limit = budget.allocate_scenario_time_seconds(
-            remaining_preview,
-            scenario_workers=scenario_workers,
-        )
-        scenario_start = time.monotonic()
-        scenario_deadline = min(
-            budget.deadline_monotonic - 5.0,
-            scenario_start + scenario_time_limit,
-        )
-        prebuilt_graph: ScenarioEntityGraph | None = None
-        prebuilt_graph_s = 0.0
-        if (
-            graph_pool is not None
-            and index_path.is_file()
-            and index_path.stat().st_size >= _PROCESS_GRAPH_MIN_INDEX_BYTES
-        ):
-            rem_slice = max(0.0, scenario_deadline - time.monotonic())
-            graph_budget_s = max(15.0, min(rem_slice - 5.0, scenario_time_limit * 0.65))
-            try:
-                fut = graph_pool.submit(
-                    _build_graph_worker,
-                    (name, str(index_path), str(data_dir), baseline.slice_for_scenario(name), graph_budget_s),
-                )
-                prebuilt_graph, prebuilt_graph_s = fut.result()
-            except Exception as err:
-                logger.warning("[%s] 进程池构图失败，回退至线程内构图: %s", name, err)
-                prebuilt_graph = None
-                prebuilt_graph_s = 0.0
-        comp_weight = _estimate_graph_complexity_weight(prebuilt_graph)
-        with state_lock:
-            remaining = max(1, remaining_counter)
-            unstarted = max(1, unstarted_counter)
-            uncommitted_pool = max(
-                0.0,
-                budget.effective_budget_cny - completed_spent_cny - sum(active_allocs.values()),
-            )
-            scenario_budget = budget.allocate_scenario_budget(
-                unstarted,
-                default_per_scenario_cny=cfg.per_scenario_budget_cny,
-                available_pool_cny=uncommitted_pool,
-                scenario_workers=scenario_workers,
-                complexity_weight=comp_weight,
-            )
-            active_allocs[name] = scenario_budget
-            unstarted_counter = max(0, unstarted_counter - 1)
+        allocated = False
+        remaining = 1
+        pre_valid_ids: set[str] | None = None
         try:
+            with state_lock:
+                remaining_preview = max(1, remaining_counter)
+                pool_available = graph_pool is not None and not graph_pool_broken
+            remaining = remaining_preview
+            scenario_time_limit = budget.allocate_scenario_time_seconds(
+                remaining_preview,
+                scenario_workers=scenario_workers,
+            )
+            scenario_start = time.monotonic()
+            scenario_deadline = min(
+                budget.deadline_monotonic - 5.0,
+                scenario_start + scenario_time_limit,
+            )
+            prebuilt_graph: ScenarioEntityGraph | None = None
+            prebuilt_graph_s = 0.0
+            if (
+                pool_available
+                and graph_pool is not None
+                and index_path.is_file()
+                and index_path.stat().st_size >= _PROCESS_GRAPH_MIN_INDEX_BYTES
+            ):
+                rem_slice = max(0.0, scenario_deadline - time.monotonic())
+                graph_budget_s = max(15.0, min(rem_slice - 5.0, scenario_time_limit * 0.65))
+                fut: Any = None
+                try:
+                    fut = graph_pool.submit(
+                        _build_graph_worker,
+                        (name, str(index_path), str(data_dir), baseline.slice_for_scenario(name), graph_budget_s),
+                    )
+                    prebuilt_graph, prebuilt_graph_s = fut.result(timeout=graph_budget_s + 20.0)
+                except BrokenProcessPool as err:
+                    logger.warning("[%s] 进程池损坏，降级为线程内构图: %s", name, err)
+                    with state_lock:
+                        graph_pool_broken = True
+                    prebuilt_graph = None
+                    prebuilt_graph_s = 0.0
+                except Exception as err:
+                    if fut is not None:
+                        with contextlib.suppress(Exception):
+                            fut.cancel()
+                    logger.warning("[%s] 进程池构图失败，回退至线程内构图: %s", name, err)
+                    prebuilt_graph = None
+                    prebuilt_graph_s = 0.0
+
+            if llm_client is not None and prebuilt_graph is not None:
+                with contextlib.suppress(Exception):
+                    pre_pred = emit_deterministic_prediction(
+                        graph=prebuilt_graph,
+                        ta_limit=ta_limit,
+                        max_physical_ids=max_physical_ids,
+                    )
+                    pre_valid_ids = load_valid_id_set(index_path)
+                    pre_cleaned = sanitize_prediction(
+                        pre_pred.to_submission_dict(),
+                        valid_ids=pre_valid_ids,
+                        ta_evidence_limit=ta_limit,
+                    )
+                    validate_prediction(pre_cleaned, valid_ids=pre_valid_ids, ta_evidence_limit=ta_limit)
+                    write_prediction_atomic(target_dir / "predict.json", pre_cleaned)
+                    with state_lock:
+                        checkpoints[name] = pre_cleaned
+
+            comp_weight = _estimate_graph_complexity_weight(prebuilt_graph)
+            with state_lock:
+                remaining = max(1, remaining_counter)
+                unstarted = max(1, unstarted_counter)
+                uncommitted_pool = budget.compute_uncommitted_pool(
+                    active_allocs,
+                    unstarted_scenarios=unstarted,
+                    scenario_workers=scenario_workers,
+                )
+                scenario_budget = budget.allocate_scenario_budget(
+                    unstarted,
+                    default_per_scenario_cny=cfg.per_scenario_budget_cny,
+                    available_pool_cny=uncommitted_pool,
+                    scenario_workers=scenario_workers,
+                    complexity_weight=comp_weight,
+                )
+                active_allocs[name] = scenario_budget
+                unstarted_counter = max(0, unstarted_counter - 1)
+                allocated = True
+
             logger.info(
                 "[%d/%d] scenario=%s budget=%.4f CNY (w=%.2f) time_slice=%.0fs tier=%d",
                 idx + 1,
@@ -335,7 +376,7 @@ def run_scenarios(
                     "submitted_ta": 0,
                     "submitted_ids": 0,
                 }
-            valid_ids = load_valid_id_set(index_path)
+            valid_ids = pre_valid_ids if pre_valid_ids is not None else load_valid_id_set(index_path)
             cleaned = sanitize_prediction(
                 result.to_submission_dict(),
                 valid_ids=valid_ids,
@@ -356,7 +397,7 @@ def run_scenarios(
             fallback_pred: dict[str, Any] = {"ta_physical_ids": {}, "physical_id_set": []}
             if ctx is not None and ctx.checkpoint_prediction is not None:
                 with contextlib.suppress(Exception):
-                    valid_ids = load_valid_id_set(index_path)
+                    valid_ids = pre_valid_ids if pre_valid_ids is not None else load_valid_id_set(index_path)
                     cand = sanitize_prediction(
                         ctx.checkpoint_prediction.to_submission_dict(),
                         valid_ids=valid_ids,
@@ -388,21 +429,28 @@ def run_scenarios(
                 "fallback_ids": len(fallback_pred.get("physical_id_set", [])),
             }
         finally:
-            actual_spent = max(scenario_spent_reported, budget.scenario_spent_cny(name))
             with state_lock:
                 active_allocs.pop(name, None)
-                completed_spent_cny += actual_spent
+                if not allocated:
+                    unstarted_counter = max(0, unstarted_counter - 1)
                 remaining_counter = max(0, remaining_counter - 1)
 
     try:
         if scenario_workers > 1 and total > 1:
             with ThreadPoolExecutor(max_workers=scenario_workers) as pool:
-                futures = [
-                    pool.submit(_run_one, idx, name, index_path, data_dir)
+                future_to_name = {
+                    pool.submit(_run_one, idx, name, index_path, data_dir): name
                     for idx, (name, index_path, data_dir) in enumerate(scenarios)
-                ]
-                for fut in as_completed(futures):
-                    name, failed, meta = fut.result()
+                }
+                for fut in as_completed(future_to_name):
+                    sc_name = future_to_name[fut]
+                    try:
+                        name, failed, meta = fut.result()
+                    except Exception as err:
+                        logger.error("场景 %s 线程执行异常: %s", sc_name, err)
+                        failures += 1
+                        run_meta[sc_name] = {"error": True, "exception": f"{type(err).__name__}: {err}"}
+                        continue
                     if failed:
                         failures += 1
                     run_meta[name] = meta
@@ -414,7 +462,10 @@ def run_scenarios(
                 run_meta[s_name] = meta
     finally:
         if graph_pool is not None:
-            graph_pool.shutdown(wait=True, cancel_futures=False)
+            if budget.remaining_seconds < 15.0 or graph_pool_broken:
+                graph_pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                graph_pool.shutdown(wait=True, cancel_futures=False)
 
     verified_all = verify_and_repair_predictions(
         scenarios=scenarios,

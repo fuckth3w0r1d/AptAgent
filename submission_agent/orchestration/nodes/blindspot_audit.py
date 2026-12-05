@@ -66,12 +66,13 @@ def blindspot_audit_node(state: InvestigationState) -> InvestigationState:
         time.monotonic() + 75.0,
     )
 
-    for _ in range(max_tool_turns + 2):
+    forced_finalize_sent = False
+    for _ in range(max_tool_turns + 3):
         res = router.call_structured(
             role="blindspot_audit",
             messages=messages,
-            effort_override="low",
-            max_tokens_override=6144,
+            effort_override=None,
+            max_tokens_override=None,
             scenario_budget_remaining_cny=state.remaining_budget(),
             max_wait_seconds=55.0,
             deadline=stage_deadline,
@@ -88,23 +89,38 @@ def blindspot_audit_node(state: InvestigationState) -> InvestigationState:
         data = res.data
         action = str(data.get("action") or "").strip().lower()
         calls = data.get("calls")
-        if action == "query" and isinstance(calls, list) and calls and tool_turns < max_tool_turns:
-            batch = toolbox.execute_batch(
-                calls,
-                allowed_tools=_AUDIT_ALLOWED_TOOLS,
-                max_calls=4,
-                max_total_chars=10000,
-            )
-            tool_turns += 1
-            messages.append({"role": "assistant", "content": json.dumps(data, ensure_ascii=False)[:2400]})
-            rem = max_tool_turns - tool_turns
-            note = (
-                f'Remaining audit turns: {rem}. Verify baseline/cadence or submit action="finalize".'
-                if rem > 0
-                else 'Last audit turn complete. Submit action="finalize" with verdict "attack" (ONLY if unmistakable corroborated malice) or "benign".'
-            )
-            messages.append({"role": "user", "content": f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n{note}"})
-            continue
+        if action == "query" and isinstance(calls, list) and calls:
+            if tool_turns < max_tool_turns:
+                batch = toolbox.execute_batch(
+                    calls,
+                    allowed_tools=_AUDIT_ALLOWED_TOOLS,
+                    max_calls=4,
+                    max_total_chars=10000,
+                )
+                tool_turns += 1
+                messages.append({"role": "assistant", "content": json.dumps(data, ensure_ascii=False)[:2400]})
+                rem = max_tool_turns - tool_turns
+                note = (
+                    f'Remaining audit turns: {rem}. Verify baseline/cadence or submit action="finalize".'
+                    if rem > 0
+                    else 'Last audit turn complete. Submit action="finalize" with verdict "attack" (ONLY if unmistakable corroborated malice) or "benign".'
+                )
+                messages.append({"role": "user", "content": f"<TOOL_OUTPUT>\n{batch.rendered_text}\n</TOOL_OUTPUT>\n{note}"})
+                continue
+            if not forced_finalize_sent and state.remaining_seconds() >= 18.0 and state.remaining_budget() >= 0.01:
+                forced_finalize_sent = True
+                messages.append({"role": "assistant", "content": json.dumps(data, ensure_ascii=False)[:2400]})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            'Tool query budget exhausted. Do NOT issue further queries; submit your final JSON now with '
+                            'action="finalize" and verdict="attack" (ONLY if unmistakable corroborated malice) or "benign".'
+                        ),
+                    }
+                )
+                continue
+            break
 
         verdict = normalize_verdict(data.get("verdict"))
         if verdict == "attack":

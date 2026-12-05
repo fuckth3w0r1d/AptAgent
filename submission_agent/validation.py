@@ -98,15 +98,17 @@ def validate_prediction(
         values = raw_ids if isinstance(raw_ids, list) else [raw_ids]
         if not values:
             raise ValueError(f"{tactic} 至少需要一个证据 ID")
+        if len(values) > ta_evidence_limit:
+            raise ValueError(f"{tactic} 候选数 {len(values)} 超出上限 {ta_evidence_limit}")
         seen_ta_ids: set[str] = set()
         for value in values:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{tactic} 包含无效证据 ID: {value!r}")
             if valid_ids is not None and value not in valid_ids:
                 raise ValueError(f"{tactic} 引用了不存在于 Label_Index.json 的 ID: {value!r}")
+            if value in seen_ta_ids:
+                raise ValueError(f"{tactic} 包含重复证据 ID: {value!r}")
             seen_ta_ids.add(value)
-        if not (1 <= len(seen_ta_ids) <= ta_evidence_limit):
-            raise ValueError(f"{tactic} 去重后候选数 {len(seen_ta_ids)} 超出范围 1..{ta_evidence_limit}")
 
     for value in physical_ids:
         if not isinstance(value, str) or not value.strip():

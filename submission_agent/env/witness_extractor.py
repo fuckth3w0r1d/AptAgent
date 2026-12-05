@@ -35,6 +35,7 @@ _CORE_DIRECT_TYPES = frozenset(
         "WinSec:5140",
         "WinSec:5145",
         "WinSec:1102",
+        "WinDef:5001",
         "WinSys:7045",
         "WinPS:4104",
         "WinWMI:5861",
@@ -138,6 +139,7 @@ _NOISY_CACHE_MARKERS = (
     "/recent/customdestinations/",
     "/clr_v4.0/usagelogs/",
     "/wmi/rtbackup/",
+    "/temporary asp.net files/",
     "-sigs/",
     "mousocoreworker",
 )
@@ -159,7 +161,119 @@ _EXECUTABLE_DROP_EXTS = (
     ".scr",
     ".sh",
     ".py",
+    ".aspx",
+    ".ashx",
+    ".jsp",
+    ".jspx",
+    ".php",
+    ".war",
 )
+_HIGH_SIGNAL_DROP_EXTS = _EXECUTABLE_DROP_EXTS + (
+    ".zip",
+    ".7z",
+    ".rar",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".dmp",
+    ".dit",
+    ".pfx",
+    ".pem",
+    ".key",
+    ".elf",
+    ".so",
+    ".hiv",
+    ".save",
+    ".kirbi",
+    ".ccache",
+    ".sql",
+    ".db",
+    ".lnk",
+)
+_WEBROOT_PATH_MARKERS = (
+    "/wwwroot/",
+    "/var/www/",
+    "/htdocs/",
+    "/inetpub/",
+)
+_HIGH_SIGNAL_DROP_PATH_MARKERS = (
+    "/startup/",
+    "/etc/systemd/",
+    "/etc/cron",
+    "/.ssh/",
+    "/tmp/",
+    "/dev/shm/",
+    "/etc/sudoers",
+    "/etc/ld.so.preload",
+) + _WEBROOT_PATH_MARKERS
+_CONTAINER_DROP_IMAGES = frozenset(
+    {"w3wp.exe", "wsmprovhost.exe", "httpd", "httpd.exe", "nginx", "nginx.exe", "apache2"}
+)
+_CRED_DUMP_SYS_DLLS = frozenset(
+    {
+        "comsvcs.dll",
+        "dbghelp.dll",
+        "dbgcore.dll",
+        "vaultcli.dll",
+        "samlib.dll",
+    }
+)
+_DOTNET_CLR_DLLS = frozenset(
+    {
+        "mscoreei.dll",
+        "clr.dll",
+        "clrjit.dll",
+    }
+)
+_NATIVE_DOTNET_HOST_BASES = frozenset(
+    {
+        "powershell.exe",
+        "pwsh.exe",
+        "csc.exe",
+        "msbuild.exe",
+        "wsmprovhost.exe",
+        "aspnet_compiler.exe",
+        "installutil.exe",
+        "regasm.exe",
+        "regsvcs.exe",
+        "vbc.exe",
+        "cvtres.exe",
+        "sgen.exe",
+    }
+)
+_ROUTINE_PIPE_PREFIXES = (
+    "\\lsarpc",
+    "\\samr",
+    "\\wkssvc",
+    "\\srvsvc",
+    "\\winreg",
+    "\\epmapper",
+    "\\ntsvcs",
+    "\\mojo.",
+    "\\crashpad_",
+    "\\pshost.",
+    "\\winsock2\\",
+    "\\chrome.",
+    "\\edge.",
+    "\\local\\",
+    "\\netlogon",
+    "\\browser",
+    "\\spoolss",
+)
+
+
+def _fold_path(path: str) -> str:
+    s = norm_path(path)
+    if not s:
+        return ""
+    if s.startswith("//") and not s.startswith(("//usr/", "//lib/")):
+        rest = s[2:]
+        while "//" in rest:
+            rest = rest.replace("//", "/")
+        return "//" + rest
+    while "//" in s:
+        s = s.replace("//", "/")
+    return s
 
 
 def _is_same_vendor_bundle_path(image_path: str, target_path: str) -> bool:
@@ -224,7 +338,7 @@ def classify_process_events(
             seen.add(pid)
             ambient.append(pid)
 
-    img_norm = norm_path(node.image)
+    img_norm = _fold_path(node.image)
     img_base = img_norm.rsplit("/", 1)[-1] if img_norm else ""
     is_helper_noise = img_base in _HELPER_NOISE_IMAGES and not node.rule_hits
 
@@ -239,14 +353,21 @@ def classify_process_events(
         else:
             _add_core(tid)
 
-    seed_timestamps = [
+    anchor_timestamps = [
         graph.events[sid].timestamp
         for sid in node.seed_ids
-        if sid in graph.events and graph.events[sid].timestamp is not None
+        if sid in graph.rule_hits_by_id
+        and sid in graph.events
+        and graph.events[sid].timestamp is not None
     ]
-    if not seed_timestamps and node.create_ts is not None:
-        seed_timestamps = [node.create_ts]
+    if node.create_ts is not None:
+        anchor_timestamps.append(node.create_ts)
 
+    is_strong_non_container = not is_container and (
+        node.has_novel_image or any(h.score >= 0.80 for h in node.rule_hits)
+    )
+    container_drops: list[tuple[float, float, str]] = []
+    novel_ordinary_drops: list[tuple[float, float, str]] = []
     ordinary_actions: list[tuple[float, str]] = []
     for aid in node.action_ids:
         aev = graph.events.get(aid)
@@ -258,7 +379,19 @@ def classify_process_events(
         if is_helper_noise:
             _add_ambient(aid)
             continue
-        if aev.event_type in {"Sysmon:9", "Sysmon:10", "Sysmon:17", "Sysmon:18", "Sysmon:23", "eCAR:PROCESS:OPEN"}:
+        if aev.event_type in {"Sysmon:17", "Sysmon:18"}:
+            pipe_low = str(aev.extra.get("PipeName") or aev.target_path or "").strip().lower().replace("/", "\\")
+            if (
+                is_strong_non_container
+                and pipe_low
+                and not any(pipe_low.startswith(pfx) for pfx in _ROUTINE_PIPE_PREFIXES)
+                and aid in graph.novelty_scores
+            ):
+                _add_core(aid)
+            else:
+                _add_ambient(aid)
+            continue
+        if aev.event_type in {"Sysmon:9", "Sysmon:10", "Sysmon:23", "eCAR:PROCESS:OPEN"}:
             _add_ambient(aid)
             continue
         if aev.event_type in {"Sysmon:12", "Sysmon:13", "Sysmon:14"} or aev.event_type.startswith("eCAR:REGISTRY:"):
@@ -270,11 +403,10 @@ def classify_process_events(
         if aev.event_type in _CORE_DIRECT_TYPES:
             _add_core(aid)
             continue
-        if is_container:
-            _add_ambient(aid)
-            continue
+        npath = ""
+        is_file_drop_type = aev.event_type in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}
         if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY", "eCAR:FILE:DELETE", "eCAR:FILE:RENAME", "Sysmon:11"}:
-            npath = norm_path(aev.target_path)
+            npath = _fold_path(aev.target_path)
             is_self_or_sys_read = bool(
                 aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}
                 and npath
@@ -306,24 +438,85 @@ def classify_process_events(
             if is_noisy_cache:
                 _add_ambient(aid)
                 continue
+        if is_container:
+            is_js_non_webroot = bool(
+                npath
+                and npath.endswith((".js", ".jse"))
+                and not any(wm in npath for wm in _WEBROOT_PATH_MARKERS)
+            )
+            if (
+                aev.event_type in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE"}
+                and aid in graph.novelty_scores
+                and img_base in _CONTAINER_DROP_IMAGES
+                and npath
+                and npath.endswith(_EXECUTABLE_DROP_EXTS)
+                and not is_js_non_webroot
+            ):
+                container_drops.append(
+                    (
+                        -graph.novelty_scores.get(aid, 0.0),
+                        aev.timestamp if aev.timestamp is not None else 0.0,
+                        aid,
+                    )
+                )
+            else:
+                _add_ambient(aid)
+            continue
         if aid in graph.novelty_scores:
             if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"} and len(node.action_ids) > 8:
                 _add_ambient(aid)
-            else:
-                _add_core(aid)
+                continue
+            if is_file_drop_type:
+                is_high_drop = bool(
+                    npath
+                    and (
+                        npath.endswith(_HIGH_SIGNAL_DROP_EXTS)
+                        or any(m in npath for m in _HIGH_SIGNAL_DROP_PATH_MARKERS)
+                    )
+                )
+                if is_high_drop:
+                    _add_core(aid)
+                    continue
+                dist = (
+                    min(abs(aev.timestamp - ats) for ats in anchor_timestamps)
+                    if (aev.timestamp is not None and anchor_timestamps)
+                    else 1e9
+                )
+                novel_ordinary_drops.append((-graph.novelty_scores.get(aid, 0.0), dist, aid))
+                continue
+            _add_core(aid)
             continue
         if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"} and len(node.action_ids) > 8:
             _add_ambient(aid)
             continue
         dist = (
-            min(abs(aev.timestamp - sts) for sts in seed_timestamps)
-            if (aev.timestamp is not None and seed_timestamps)
+            min(abs(aev.timestamp - ats) for ats in anchor_timestamps)
+            if (aev.timestamp is not None and anchor_timestamps)
             else 1e9
         )
         ordinary_actions.append((dist, aid))
 
+    if container_drops:
+        container_drops.sort(key=lambda item: (item[0], item[1], item[2]))
+        for idx, (_, _, aid) in enumerate(container_drops):
+            if idx < 10:
+                _add_core(aid)
+            else:
+                _add_ambient(aid)
+
+    if len(novel_ordinary_drops) > 25:
+        novel_ordinary_drops.sort(key=lambda item: (item[0], item[1], item[2]))
+        for idx, (_, _, aid) in enumerate(novel_ordinary_drops):
+            if idx < 25:
+                _add_core(aid)
+            else:
+                _add_ambient(aid)
+    else:
+        for _, _, aid in novel_ordinary_drops:
+            _add_core(aid)
+
     ordinary_actions.sort(key=lambda item: (item[0], item[1]))
-    max_ord = 8 if len(node.action_ids) > 16 else 12
+    max_ord = 6 if len(node.action_ids) > 12 else 10
     for idx, (_, aid) in enumerate(ordinary_actions):
         if idx < max_ord:
             _add_core(aid)
@@ -346,25 +539,52 @@ def classify_process_events(
                 continue
         _add_core(xid)
 
+    folded_sysmon7_targets = {_fold_path(t) for t in node.sysmon7_targets}
+    has_non_sys_mod = any(
+        (mtgt := _fold_path(mev.target_path))
+        and mtgt != img_norm
+        and not mtgt.startswith(_SYS_LIB_PREFIXES)
+        and not _is_same_vendor_bundle_path(node.image, mtgt)
+        for mev in node.module_events
+    )
     sysmon7_sys_count = sum(
         1
         for mev in node.module_events
         if mev.source_type == "sysmon"
-        and (mtgt := norm_path(mev.target_path))
+        and (mtgt := _fold_path(mev.target_path))
         and mtgt.startswith(_SYS_LIB_PREFIXES)
     )
     total_sys_mods = sum(
         1
         for mev in node.module_events
-        if (mtgt := norm_path(mev.target_path)) and mtgt.startswith(_SYS_LIB_PREFIXES)
+        if (mtgt := _fold_path(mev.target_path)) and mtgt.startswith(_SYS_LIB_PREFIXES)
     )
-    selective_sysmon7 = 0 < sysmon7_sys_count <= 8 and total_sys_mods <= 12
+    is_non_std_image = bool(img_norm) and not img_norm.startswith(
+        (
+            "c:/windows/",
+            "c:/program files/",
+            "c:/program files (x86)/",
+            "c:/programdata/microsoft/",
+        )
+    )
+    has_cred_or_inj_rule = any(
+        h.rule_id.startswith(("CRED_", "EVASION_REMOTE_THREAD", "EVASION_PROCESS_"))
+        for h in node.rule_hits
+    )
+    selective_sysmon7 = (
+        has_non_sys_mod
+        and 0 < sysmon7_sys_count <= 8
+        and total_sys_mods <= 12
+    )
     startup_sys_mods: list[tuple[int, float, str]] = []
     for mev in node.module_events:
         if mev.physical_id in graph.rule_hits_by_id:
             _add_core(mev.physical_id)
             continue
-        tgt_norm = norm_path(mev.target_path)
+        tgt_norm = _fold_path(mev.target_path)
+        if tgt_norm and tgt_norm == img_norm:
+            _add_ambient(mev.physical_id)
+            continue
         is_sys_lib = bool(
             tgt_norm
             and (tgt_norm.startswith(_SYS_LIB_PREFIXES) or _is_same_vendor_bundle_path(node.image, tgt_norm))
@@ -372,8 +592,26 @@ def classify_process_events(
         if not is_sys_lib:
             _add_core(mev.physical_id)
             continue
-        if selective_sysmon7 and (mev.source_type == "sysmon" or tgt_norm in node.sysmon7_targets):
+        tgt_base = tgt_norm.rsplit("/", 1)[-1] if tgt_norm else ""
+        is_cred_sys_dll = (
+            not is_container
+            and tgt_base in _CRED_DUMP_SYS_DLLS
+            and (has_cred_or_inj_rule or (is_non_std_image and (node.has_novel_image or bool(node.rule_hits))))
+        )
+        is_dotnet_inject_dll = (
+            not is_container
+            and tgt_base in _DOTNET_CLR_DLLS
+            and img_base not in _NATIVE_DOTNET_HOST_BASES
+            and (has_cred_or_inj_rule or (is_non_std_image and node.has_novel_image and bool(node.rule_hits)))
+        )
+        if is_cred_sys_dll or is_dotnet_inject_dll:
             _add_core(mev.physical_id)
+            continue
+        if selective_sysmon7 and (mev.source_type == "sysmon" or tgt_norm in folded_sysmon7_targets):
+            _add_core(mev.physical_id)
+            continue
+        if not has_non_sys_mod:
+            _add_ambient(mev.physical_id)
             continue
         if total_sys_mods >= 10:
             _add_ambient(mev.physical_id)
@@ -384,7 +622,7 @@ def classify_process_events(
             and -1.0 <= (mev.timestamp - node.create_ts) <= 5.0
         )
         if near_create:
-            in_sysmon = 0 if (tgt_norm in node.sysmon7_targets or mev.source_type == "sysmon") else 1
+            in_sysmon = 0 if (tgt_norm in folded_sysmon7_targets or mev.source_type == "sysmon") else 1
             delta = abs((mev.timestamp or 0.0) - (node.create_ts or 0.0))
             startup_sys_mods.append((in_sysmon, delta, mev.physical_id))
         else:

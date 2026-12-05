@@ -6,10 +6,22 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from submission_agent.env.baseline import source_family
+from submission_agent.env.models import cluster_core_ids
 from submission_agent.schema import NormalizedEvent
 
 if TYPE_CHECKING:
     from submission_agent.env.graph_builder import ScenarioEntityGraph
+
+_CMD_LATERAL_RULES = frozenset(
+    {
+        "LATERAL_REMOTE_EXEC",
+        "LATERAL_WINRM_SESSION",
+        "LATERAL_SMB_ADMIN_SHARE",
+        "LATERAL_WMI_CHILD",
+        "LATERAL_DCOM_CHILD",
+        "LATERAL_DCERPC_REMOTE_EXEC",
+    }
+)
 
 
 def filter_host_cohesion(
@@ -133,10 +145,35 @@ def filter_host_cohesion(
                 link_pairs.add((ca, cb))
                 link_pairs.add((cb, ca))
 
+    candidates = set(host_events)
+    host_has_anchor = set(linked)
+    for h, evs in host_events.items():
+        if h in host_has_anchor:
+            continue
+        if strength.get(h, 0.0) >= 0.72 or any(ev.physical_id in graph.novel_image_ids for ev in evs):
+            host_has_anchor.add(h)
+
     for lk in graph.slow_causal_host_links:
         sh = graph.resolve_host_name(str(lk.get("src_host", "")))
         dh = graph.resolve_host_name(str(lk.get("dst_host", "")))
-        if sh and dh and sh != dh:
+        if (
+            not sh
+            or not dh
+            or sh == dh
+            or graph.is_sensor_host(sh)
+            or graph.is_sensor_host(dh)
+            or sh not in candidates
+            or dh not in candidates
+        ):
+            continue
+        both_anchored = sh in host_has_anchor and dh in host_has_anchor
+        win_overlap = (
+            sh in windows
+            and dh in windows
+            and windows[sh][0] <= windows[dh][1]
+            and windows[dh][0] <= windows[sh][1]
+        )
+        if both_anchored or win_overlap:
             link_pairs.add((sh, dh))
             link_pairs.add((dh, sh))
 
@@ -145,13 +182,24 @@ def filter_host_cohesion(
         b = graph.cluster_by_id.get(str(lk.get("dst", "")))
         if a is None or b is None:
             continue
-        for ha in a.hosts:
-            for hb in b.hosts:
+        if not (set(cluster_core_ids(a)) & pid_set) or not (set(cluster_core_ids(b)) & pid_set):
+            continue
+        hosts_a = [
+            ca
+            for raw_ha in a.hosts
+            if (ca := graph.resolve_host_name(raw_ha)) and not graph.is_sensor_host(ca)
+        ]
+        hosts_b = [
+            cb
+            for raw_hb in b.hosts
+            if (cb := graph.resolve_host_name(raw_hb)) and not graph.is_sensor_host(cb)
+        ]
+        for ha in hosts_a:
+            for hb in hosts_b:
                 if ha != hb:
                     link_pairs.add((ha, hb))
                     link_pairs.add((hb, ha))
 
-    candidates = set(host_events)
     cand_word_pats = [
         (eh, re.compile(rf"(?<![a-z0-9_-]){re.escape(eh)}(?![a-z0-9_-])"))
         for eh in candidates
@@ -168,7 +216,7 @@ def filter_host_cohesion(
             and ev.host in candidates
             and ev.command_line
             and any(
-                h.rule_id in {"LATERAL_REMOTE_EXEC", "LATERAL_WINRM_SESSION", "LATERAL_SMB_ADMIN_SHARE"}
+                h.rule_id in _CMD_LATERAL_RULES
                 for h in graph.rule_hits_by_id.get(pid, ())
             )
         ):

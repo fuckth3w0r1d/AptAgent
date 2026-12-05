@@ -88,6 +88,20 @@ class InvestigationLedger:
             pairs.add((lk.dst_host, lk.src_host))
         return pairs
 
+    def render_objective_summary(self, *, max_items: int = 8) -> str:
+        lines: list[str] = []
+        if self.causal_links:
+            lines.append("Verified cross-host causal links:")
+            for lk in self.causal_links[-max_items:]:
+                lines.append(
+                    f"  - {lk.src_host} -> {lk.dst_host} ({lk.link_type}: {lk.indicator}) [{lk.evidence_alias or '-'}]"
+                )
+        if self.entity_baselines:
+            lines.append("Observed entity baselines:")
+            for key, summary in list(self.entity_baselines.items())[-max_items:]:
+                lines.append(f"  - {key}: {summary[:200]}")
+        return "\n".join(lines)
+
     def render_compact_summary(self, *, max_items: int = 12) -> str:
         lines: list[str] = []
         if self.hypotheses:

@@ -94,8 +94,6 @@ def safe_reasoning_effort(model_name: str, desired: str) -> str:
         return val
     if val == "none":
         return "low"
-    if val == "medium":
-        return "low" if "low" in spec.safe_efforts else spec.default_effort
     return spec.default_effort
 
 

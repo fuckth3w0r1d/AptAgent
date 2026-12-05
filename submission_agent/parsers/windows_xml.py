@@ -12,7 +12,7 @@ from submission_agent.parsers.common import (
     parse_iso_timestamp,
     unescape_xml_text,
 )
-from submission_agent.schema import IndexedRef, NormalizedEvent
+from submission_agent.schema import IndexedRef, NormalizedEvent, ip_class, normalize_logon_id
 
 _EVENT_ID_RE = re.compile(r"<EventID[^>]*>(\d+)</EventID>")
 _SYSTEM_TIME_RE = re.compile(r"""SystemTime=['"]([^'"]+)['"]""")
@@ -135,6 +135,8 @@ def parse_windows_xml_record(
         or data.get("SubjectUserName")
         or data.get("AccountName")
         or data.get("TargetUser")
+        or data.get("Detection User")
+        or data.get("DetectionUser")
         or data.get("Param1")
     )
     image_path = clean_str(
@@ -142,6 +144,7 @@ def parse_windows_xml_record(
         or data.get("NewProcessName")
         or data.get("SourceImage")
         or data.get("ProcessName")
+        or data.get("Process Name")
         or data.get("Application")
     )
     if not image_path and prefix == "WinPS":
@@ -177,20 +180,44 @@ def parse_windows_xml_record(
         if m_up:
             unnamed_target = m_up.group(0)
             break
+    threat_name = clean_str(data.get("ThreatName") or data.get("Threat Name"))
+    old_val = clean_str(data.get("Old Value") or data.get("OldValue"))
+    new_val = clean_str(data.get("New Value") or data.get("NewValue"))
+    defender_target = clean_str(data.get("Path") or new_val or old_val) if prefix == "WinDef" else ""
+    fw_setting = (
+        f"{data.get('SettingType', '')}={data.get('SettingValue', '')}".strip("=")
+        if (data.get("SettingType") or data.get("SettingValue"))
+        else ""
+    )
+    fw_target = (
+        clean_str(
+            data.get("RuleName")
+            or data.get("ApplicationPath")
+            or fw_setting
+            or data.get("RuleId")
+        )
+        if prefix == "WinSec" and event_id in {"4946", "4947", "4948", "4950"}
+        else ""
+    )
     target_path = clean_str(
         data.get("TargetFilename")
         or data.get("TargetObject")
         or data.get("TargetImage")
         or data.get("ImageLoaded")
         or data.get("ObjectName")
+        or data.get("ObjectDN")
         or data.get("ServiceFileName")
         or data.get("ImagePath")
         or data.get("TaskName")
         or data.get("ServiceName")
+        or data.get("PipeName")
+        or data.get("Configuration")
         or data.get("PossibleCause")
         or data.get("Consumer")
         or data.get("Destination")
         or data.get("name")
+        or defender_target
+        or fw_target
         or share_target
         or unnamed_target
     )
@@ -210,30 +237,43 @@ def parse_windows_xml_record(
         data.get("QueryName") or data.get("DestinationHostname") or data.get("TargetServerName")
     )
     if url and (not dst_ip or not domain):
-        parsed_url = urlsplit(url)
-        uhost = (parsed_url.hostname or "").strip()
-        if uhost:
-            ip_cand = normalize_ip(uhost)
-            if ip_cand:
-                if not dst_ip:
-                    dst_ip = ip_cand
-                if not dst_port and parsed_url.port:
-                    dst_port = str(parsed_url.port)
-            elif not domain and "." in uhost:
-                domain = uhost
+        try:
+            parsed_url = urlsplit(url)
+        except ValueError:
+            parsed_url = None
+        if parsed_url is not None:
+            uhost = (parsed_url.hostname or "").strip()
+            if uhost:
+                uport = ""
+                try:
+                    if parsed_url.port:
+                        uport = str(parsed_url.port)
+                except ValueError:
+                    uport = ""
+                if ip_class(uhost) in {"int", "ext", "local"}:
+                    if not dst_ip:
+                        dst_ip = normalize_ip(uhost)
+                    if not dst_port and uport:
+                        dst_port = uport
+                else:
+                    if not domain and "." in uhost:
+                        domain = uhost
+                    if not dst_port and uport:
+                        dst_port = uport
 
     object_id = clean_str(
         data.get("ProcessGuid") or data.get("SourceProcessGuid") or data.get("SourceProcessGUID")
     ).lower()
     actor_id = clean_str(data.get("ParentProcessGuid")).lower()
     if resolved_source == "win_security" and event_id == "4624":
-        logon_id = clean_str(data.get("TargetLogonId") or data.get("SubjectLogonId")).lower()
+        logon_id = normalize_logon_id(data.get("TargetLogonId") or data.get("SubjectLogonId") or "")
     else:
-        logon_id = clean_str(
+        logon_id = normalize_logon_id(
             data.get("LogonId")
             or data.get("SubjectLogonId")
             or data.get("TargetLogonId")
-        ).lower()
+            or ""
+        )
     session_id = clean_str(data.get("SessionID"))
     uid = object_id or logon_id or clean_str(data.get("LogonGuid")).lower()
 
@@ -288,6 +328,13 @@ def parse_windows_xml_record(
         "ObjectType",
         "QueryResults",
         "RuleName",
+        "RuleId",
+        "ApplicationPath",
+        "SettingType",
+        "SettingValue",
+        "State",
+        "Configuration",
+        "ConfigurationFileHash",
         "ScriptBlockText",
         "ScriptBlockId",
         "MessageNumber",
@@ -315,13 +362,29 @@ def parse_windows_xml_record(
         "AccessList",
         "AttributeLDAPDisplayName",
         "AttributeValue",
+        "ObjectDN",
+        "OperationType",
         "MemberName",
         "MemberSid",
         "TransmittedServices",
         "ThreatName",
+        "Path",
     ):
         if key in data:
             extra[key] = data[key]
+    if threat_name:
+        extra["ThreatName"] = threat_name
+    if old_val:
+        extra["Old Value"] = old_val
+    if new_val:
+        extra["New Value"] = new_val
+    for lid_key in ("TargetLogonId", "TargetLinkedLogonId", "SubjectLogonId"):
+        if lid_key in extra:
+            norm_lid = normalize_logon_id(str(extra[lid_key]))
+            if norm_lid:
+                extra[lid_key] = norm_lid
+            else:
+                del extra[lid_key]
     if "Contents" in data:
         extra["Contents"] = data["Contents"][:500]
 
@@ -332,6 +395,15 @@ def parse_windows_xml_record(
     meta_hints = [
         h
         for h in (
+            f"State={data['State']}" if "State" in data else "",
+            f"threat={threat_name}" if threat_name else "",
+            f"new={new_val[:120]}" if new_val and new_val != target_path else "",
+            f"old={old_val[:120]}" if old_val and old_val != target_path else "",
+            f"cfg_hash={data['ConfigurationFileHash']}" if "ConfigurationFileHash" in data else "",
+            f"op={data['OperationType']}" if "OperationType" in data else "",
+            f"attr={data['AttributeLDAPDisplayName']}" if "AttributeLDAPDisplayName" in data else "",
+            f"setting={fw_setting}" if fw_setting and fw_setting != target_path else "",
+            f"app={data['ApplicationPath']}" if "ApplicationPath" in data and data["ApplicationPath"] != target_path else "",
             f"logon_type={data['LogonType']}" if "LogonType" in data else "",
             f"access={data['GrantedAccess']}" if "GrantedAccess" in data else "",
             f"enc={data['TicketEncryptionType']}" if "TicketEncryptionType" in data else "",

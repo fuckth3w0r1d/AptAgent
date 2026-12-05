@@ -9,9 +9,7 @@ from typing import Any
 from submission_agent.tools.basket import EvidenceBasket
 
 _SHOWN_ALIAS_RE = re.compile(r"(?:\[E(\d+)\]|(?:^|\n)\s*E(\d+)\s*\|)")
-_SHOWN_CLUSTER_RE = re.compile(
-    r"(?:\[C0*(\d+)\]|inspect_cluster\(C0*(\d+)\b|\[GRAPH_LINK\]\s*C0*(\d+)<->C0*(\d+)|clusters=[A-Z0-9,]*\bC0*(\d+)\b)"
-)
+_SHOWN_CLUSTER_RE = re.compile(r"\bC0*(\d+)\b")
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,9 +117,11 @@ class ToolRegistry:
             prev_insp_c = set(self.basket.inspected_cluster_ids)
             prev_pids = set(self.basket.pid_to_alias.keys())
 
+            handler_failed = False
             try:
                 out_text, _, _ = spec.handler(raw_args)
             except Exception as err:
+                handler_failed = True
                 out_text = f"{tool_name} error: {err}"
                 errors.append(out_text)
 
@@ -141,12 +141,10 @@ class ToolRegistry:
                     if a in self.basket.alias_to_pid
                 }
                 shown_cids: set[str] = set()
-                for groups in _SHOWN_CLUSTER_RE.findall(shown_prefix):
-                    for g in groups:
-                        if g:
-                            cand_cid = f"C{int(g):03d}"
-                            if cand_cid in self.basket.graph.cluster_by_id:
-                                shown_cids.add(cand_cid)
+                for g in _SHOWN_CLUSTER_RE.findall(shown_prefix):
+                    cand_cid = f"C{int(g):03d}"
+                    if cand_cid in self.basket.graph.cluster_by_id:
+                        shown_cids.add(cand_cid)
                 for pid in list(self.basket.pid_to_alias.keys()):
                     if pid not in prev_pids and pid not in shown_pids:
                         alias = self.basket.pid_to_alias.pop(pid, None)
@@ -171,7 +169,7 @@ class ToolRegistry:
                     if c_obj.event_ids and shown_cnt < min_needed:
                         self.basket.inspected_cluster_ids.discard(cid)
                 out_text = shown_prefix + "\n  ... [truncated at batch char limit]"
-            else:
+            elif not handler_failed:
                 cache[cache_key] = out_text
 
             blocks.append(f"[Call {idx}]\n{out_text}")

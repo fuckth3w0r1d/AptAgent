@@ -93,6 +93,14 @@ def _select_initial_clusters_and_strong(
             )
         )
     ]
+    strong_signal.sort(
+        key=lambda c: (
+            0 if c.max_rule_score >= 0.90 else 1,
+            -c.max_rule_score,
+            -c.score,
+            c.cluster_id,
+        )
+    )
     if not is_compact and strong_signal:
         init_id_set = {c.cluster_id for c in initial_clusters}
         strong_id_set = {c.cluster_id for c in strong_signal}
@@ -146,7 +154,7 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
     )
 
     rem_s = ctx.budget.remaining_seconds
-    if rem_s <= max(5.0, 2.0 * max(1, ctx.remaining_scenarios)):
+    if ctx.prebuilt_graph is None and rem_s <= max(5.0, 2.0 * max(1, ctx.remaining_scenarios)):
         state.mode = "time_guard_empty"
         state.final_prediction = ScenarioPrediction(
             ta_physical_ids={},
@@ -156,7 +164,7 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
         return state
 
     baseline = ctx.cross_scenario_baseline
-    if baseline is None:
+    if baseline is None and ctx.prebuilt_graph is None:
         use_prior = bool(ctx.config.detectors.get("use_a_board_prior", True))
         baseline = CrossScenarioBaseline.build(
             [(ctx.scenario_name, ctx.index_path, ctx.data_dir)],

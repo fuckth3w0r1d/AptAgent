@@ -1,6 +1,6 @@
 {
   "profile_name": "default",
-  "analyzer": "aptagent_v17",
+  "analyzer": "aptagent_v19",
   "enable_llm": true,
   "max_budget_cny": 3.0,
   "per_scenario_budget_cny": 1.0,
@@ -12,8 +12,8 @@
     "use_a_board_prior": true
   },
   "harness": {
-    "max_clusters_in_prompt": 75,
-    "max_events_in_adjudicator": 180
+    "max_clusters_in_prompt": 45,
+    "max_events_in_adjudicator": 120
   },
   "llm": {
     "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"],
@@ -26,27 +26,22 @@
     "temperature": 0.0,
     "roles": {
       "triage": {
-        "models": ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash", "glm-5.3"],
+        "models": ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash"],
         "reasoning_effort": "low",
         "model_reasoning_effort": {
           "deepseek-v4.1-flash": "none"
         },
-        "max_tokens": 6144
+        "max_tokens": 3072
       },
       "blindspot_audit": {
-        "models": ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3", "glm-5.3-flash"],
+        "models": ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash"],
         "reasoning_effort": "low",
-        "max_tokens": 6144
+        "max_tokens": 3072
       },
       "investigator": {
-        "models": ["deepseek-v4.1-flash", "glm-5.3", "hy4", "glm-5.3-flash", "hy4-flash"],
+        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
         "reasoning_effort": "low",
-        "max_tokens": 6144
-      },
-      "challenge": {
-        "models": ["glm-5.3", "hy4", "deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"],
-        "reasoning_effort": "low",
-        "max_tokens": 6144
+        "max_tokens": 4096
       },
       "adjudicator": {
         "models": ["deepseek-v4.1-flash", "glm-5.3", "hy4", "glm-5.3-flash", "hy4-flash"],

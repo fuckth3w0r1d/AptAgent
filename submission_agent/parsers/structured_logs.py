@@ -27,8 +27,25 @@ _NGINX_ERR_RE = re.compile(
     r"^(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+\[(\w+)\]\s+(\d+)#\d+:\s*(.*)$"
 )
 _CLF_WEB_RE = re.compile(
-    r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(\S+)\s+[^"]*"\s+(\d{3})\s+'
+    r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(.+?)(?:\s+HTTP/\d(?:\.\d)?)?"\s+(\d{3})\s+'
 )
+_MITRE_TACTIC_NAME_TO_ID = {
+    "reconnaissance": "TA0043",
+    "resource development": "TA0042",
+    "initial access": "TA0001",
+    "execution": "TA0002",
+    "persistence": "TA0003",
+    "privilege escalation": "TA0004",
+    "defense evasion": "TA0005",
+    "credential access": "TA0006",
+    "discovery": "TA0007",
+    "lateral movement": "TA0008",
+    "collection": "TA0009",
+    "command and control": "TA0011",
+    "exfiltration": "TA0010",
+    "impact": "TA0040",
+    "impair defenses": "TA0112",
+}
 _SYSLOG_PREFIX_RE = re.compile(
     r"^(?:<\d+>\d*\s+)?(?:\d{4}-\d{2}-\d{2}T\S+|[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+\S+\s+"
 )
@@ -249,8 +266,39 @@ def parse_wazuh_json_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
         extra["rule_id"] = rule_id
     if rule.get("level") is not None:
         extra["rule_level"] = rule.get("level")
-    if isinstance(rule.get("mitre"), dict):
-        extra["mitre"] = rule["mitre"]
+    raw_mitre = rule.get("mitre")
+    if isinstance(raw_mitre, dict):
+        extra["mitre"] = raw_mitre
+        tactics_out: list[str] = []
+        ids_out: list[str] = []
+        raw_t = raw_mitre.get("tactic")
+        raw_t_items = raw_t if isinstance(raw_t, list) else ([raw_t] if raw_t else [])
+        for item in raw_t_items:
+            s_val = str(item or "").strip()
+            if not s_val:
+                continue
+            mapped = _MITRE_TACTIC_NAME_TO_ID.get(s_val.lower())
+            if mapped and mapped not in tactics_out:
+                tactics_out.append(mapped)
+            else:
+                for tok in re.findall(r"TA\d{4}", s_val.upper()):
+                    if tok not in tactics_out:
+                        tactics_out.append(tok)
+        raw_ids = raw_mitre.get("id")
+        raw_id_items = raw_ids if isinstance(raw_ids, list) else ([raw_ids] if raw_ids else [])
+        for item in raw_id_items:
+            s_val = str(item or "").strip().upper()
+            if s_val and s_val not in ids_out:
+                ids_out.append(s_val)
+            for tok in re.findall(r"TA\d{4}", s_val):
+                if tok not in tactics_out:
+                    tactics_out.append(tok)
+        if tactics_out:
+            extra["mitre_tactics"] = tactics_out
+        if ids_out:
+            extra["mitre_ids"] = ids_out
+    elif isinstance(raw_mitre, (list, str)):
+        extra["mitre"] = raw_mitre
     if full_log:
         extra["full_log"] = full_log[:600]
     summary = f"wazuh[{rule_id or '-'}] {rule_desc}" + (f" | {full_log[:180]}" if full_log else "")

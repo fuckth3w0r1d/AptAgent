@@ -4,11 +4,13 @@ import time
 from typing import Any
 
 from submission_agent.context.assembler import build_ta_specialist_messages
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, model_family
 from submission_agent.orchestration.cluster_selection import run_parallel_slots
 from submission_agent.orchestration.state import InvestigationState
 from submission_agent.orchestration.ta_calibrator import (
     aggregate_voted_tactics,
-    calibrate_llm_tactics,
+    build_deterministic_tactics,
+    needs_ta_tiebreak,
 )
 from submission_agent.utils.logging_utils import get_logger
 
@@ -29,100 +31,80 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
     min_unanch = float(out_cfg.get("min_unanchored_ta_confidence", 0.80))
 
     attack_summary = state.proposal.attack_summary if state.proposal is not None else ""
-    draft_tactics = state.proposal.draft_tactics if state.proposal is not None else []
     confirmed_ids = state.final_confirmed_ids
 
     rem_s = state.remaining_seconds()
     rem_b = state.remaining_budget()
     if router is None or not state.can_use_llm:
-        t_count = 0
-    elif rem_s > 60.0 and rem_b >= 0.10:
-        t_count = 5
-    elif rem_s > 35.0 and rem_b >= 0.05:
-        t_count = 3
+        primary_count = 0
+    elif rem_s > 40.0 and rem_b >= 0.04:
+        primary_count = 2
     elif rem_s >= 20.0 and rem_b >= 0.012:
-        t_count = 1
+        primary_count = 1
     else:
-        t_count = 0
+        primary_count = 0
 
     sample_outputs: list[Any] = []
-    if t_count >= 1 and router is not None:
-        ledger_sum = state.ledger.render_compact_summary()
-        msgs_with_draft = build_ta_specialist_messages(
+    sample_families: list[str] = []
+    tiebreak_ran = False
+
+    if primary_count >= 1 and router is not None:
+        objective_context = state.ledger.render_objective_summary()
+        ta_msgs = build_ta_specialist_messages(
             graph=graph,
             basket=basket,
             confirmed_ids=confirmed_ids,
             attack_summary=attack_summary,
-            draft_tactics=draft_tactics,
             pid_to_clusters=toolbox.pid_to_clusters,
-            ledger_summary=ledger_sum,
-            max_events=160,
-            include_draft=True,
+            ledger_summary=objective_context,
+            max_events=64,
         )
-        if t_count == 1:
-            batches = [msgs_with_draft]
-        else:
-            msgs_no_draft = build_ta_specialist_messages(
-                graph=graph,
-                basket=basket,
-                confirmed_ids=confirmed_ids,
-                attack_summary=attack_summary,
-                draft_tactics=draft_tactics,
-                pid_to_clusters=toolbox.pid_to_clusters,
-                ledger_summary=ledger_sum,
-                max_events=160,
-                include_draft=False,
-            )
-            if t_count == 5:
-                batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft, msgs_with_draft, msgs_no_draft]
-            else:
-                batches = [msgs_no_draft, msgs_with_draft, msgs_no_draft]
 
-        use_strong_glm = state.tier == 1 and rem_b >= 0.16 and rem_s >= 50.0
-        use_dual_glm = use_strong_glm and rem_b >= 0.36 and len(confirmed_ids) <= 85
-        glm_slot = ("glm-5.3", "hy4", "glm-5.3-flash") if use_strong_glm else ("hy4", "glm-5.3-flash", "deepseek-v4.1-flash")
-        hy4_slot = ("hy4", "deepseek-v4.1-flash", "glm-5.3") if use_strong_glm else ("deepseek-v4.1-flash", "hy4", "glm-5.3-flash")
-        fifth_slot = (
-            ("glm-5.3", "hy4", "deepseek-v4.1-flash")
-            if use_dual_glm
-            else ("hy4", "deepseek-v4.1-flash", "glm-5.3-flash")
-        )
-        slot_prefs = [
-            ("deepseek-v4.1-flash",),
-            glm_slot,
-            hy4_slot,
-            ("deepseek-v4.1-flash",),
-            fifth_slot,
-        ]
-        panel = router.pick_diverse_panel(
+        use_strong = state.tier == 1 and rem_b >= 0.24 and rem_s >= 50.0
+        primary_panel = router.pick_diverse_panel(
             "ta_specialist",
-            count=t_count,
-            strong_tier=use_strong_glm,
-            slot_preferences=slot_prefs,
+            count=primary_count,
+            strong_tier=use_strong,
+            family_sequence=[FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4],
         )
         stage_deadline = min(
             state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
             time.monotonic() + 100.0,
         )
 
-        def _ta_slot(idx: int) -> Any:
-            mdl = panel[idx] if idx < len(panel) else None
-            slot_reserve = state.reserve_scenario_budget(
-                0.055 if (mdl and "glm-5.3" in mdl.lower() and "flash" not in mdl.lower()) else 0.02
-            )
+        def _run_ta_call(
+            mdl: str | None,
+            *,
+            eff_override: str | None,
+            log_role: str,
+            call_deadline: float,
+            exclude_families: set[str] | None = None,
+        ) -> tuple[Any, str]:
+            if mdl:
+                eff_val, max_toks = router.resolve_effort_and_tokens(
+                    "ta_specialist",
+                    mdl,
+                    effort_override=eff_override,
+                )
+                est_c = router.estimate_call_cost(mdl, ta_msgs, effort=eff_val, max_tokens=max_toks)
+            else:
+                est_c = 0.03
+            slot_reserve = state.reserve_up_to(est_c)
             try:
                 res = router.call_structured(
                     role="ta_specialist",
-                    messages=batches[idx],
+                    log_role=log_role,
+                    messages=ta_msgs,
                     model=mdl,
-                    effort_override="low",
-                    max_tokens_override=6144,
+                    effort_override=eff_override,
+                    max_tokens_override=None,
                     scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
                     max_wait_seconds=65.0,
-                    deadline=stage_deadline,
+                    deadline=call_deadline,
                     scenario_name=graph.scenario_name,
                     allow_fallback=True,
                     allow_repair=True,
+                    exclude_families=exclude_families,
                 )
                 state.record_llm_usage(
                     res.cost_cny,
@@ -130,14 +112,86 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                     released_reservation=slot_reserve,
                 )
                 if res.ok and isinstance(res.data, dict) and res.data.get("tactics") is not None:
-                    return res.data.get("tactics")
-                return None
+                    used_fam = model_family(res.model or mdl or "")
+                    return res.data.get("tactics"), used_fam
+                return None, ""
             except Exception:
                 state.release_scenario_budget(slot_reserve)
                 raise
 
-        raw_outs = run_parallel_slots(len(batches), _ta_slot, default_on_error=None)
-        sample_outputs.extend(val for val in raw_outs if val is not None)
+        def _primary_slot(idx: int) -> tuple[Any, str]:
+            mdl = primary_panel[idx] if idx < len(primary_panel) else None
+            my_fam = model_family(mdl or "") if mdl else ""
+            other_fams = {
+                model_family(m)
+                for i, m in enumerate(primary_panel)
+                if i != idx and m and model_family(m) != "other" and model_family(m) != my_fam
+            }
+            return _run_ta_call(
+                mdl,
+                eff_override=None,
+                log_role="ta_specialist",
+                call_deadline=stage_deadline,
+                exclude_families=other_fams or None,
+            )
+
+        raw_outs = run_parallel_slots(primary_count, _primary_slot, default_on_error=(None, ""))
+        for val, fam in raw_outs:
+            if val is not None:
+                sample_outputs.append(val)
+                sample_families.append(fam)
+
+        need_tiebreak = primary_count >= 2 and needs_ta_tiebreak(
+            sample_outputs,
+            sample_families=sample_families,
+            alias_to_pid=basket.alias_to_pid,
+            confirmed_ids=confirmed_ids,
+            events_by_id=graph.events,
+            rule_hits_by_id=graph.rule_hits_by_id,
+            min_high_prior_conf=min_hp,
+            min_general_conf=min_gen,
+            min_unanchored_conf=min_unanch,
+        )
+
+        if need_tiebreak and state.remaining_seconds() >= 25.0 and state.remaining_budget() >= 0.02:
+            used_ta_fams = {f for f in sample_families if f and f != "other"}
+            base_tb_seq = [FAMILY_HY4, FAMILY_GLM, FAMILY_DEEPSEEK]
+            tb_fam_seq = [f for f in base_tb_seq if f not in used_ta_fams] + [
+                f for f in base_tb_seq if f in used_ta_fams
+            ]
+            tb_excl_fams = used_ta_fams if len(used_ta_fams) < 3 else None
+            tb_panel = router.pick_diverse_panel(
+                "ta_specialist",
+                count=1,
+                strong_tier=use_strong,
+                family_sequence=tb_fam_seq,
+                exclude_families=tb_excl_fams,
+            )
+            if not tb_panel:
+                tb_panel = router.pick_diverse_panel(
+                    "ta_specialist",
+                    count=1,
+                    strong_tier=use_strong,
+                    family_sequence=tb_fam_seq,
+                )
+            tb_model = tb_panel[0] if tb_panel else None
+            if tb_model:
+                tb_deadline = (
+                    min(state.scenario_deadline, time.monotonic() + 65.0)
+                    if state.scenario_deadline is not None
+                    else time.monotonic() + 65.0
+                )
+                tb_val, tb_fam = _run_ta_call(
+                    tb_model,
+                    eff_override=None,
+                    log_role="ta_tiebreak",
+                    call_deadline=tb_deadline,
+                    exclude_families=tb_excl_fams,
+                )
+                tiebreak_ran = True
+                if tb_val is not None:
+                    sample_outputs.append(tb_val)
+                    sample_families.append(tb_fam)
 
     pid_to_cluster = {
         pid: cids[0]
@@ -156,28 +210,24 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             min_general_conf=min_gen,
             min_unanchored_conf=min_unanch,
             pid_to_cluster=pid_to_cluster,
+            sample_families=sample_families,
         )
-        ta_source = f"specialist_vote_{len(sample_outputs)}of{t_count}"
+        ta_source = f"cascade_{len(sample_outputs)}of{primary_count + (1 if tiebreak_ran else 0)}"
     else:
-        ta_map = calibrate_llm_tactics(
-            draft_tactics,
-            alias_to_pid=basket.alias_to_pid,
-            confirmed_ids=confirmed_ids,
+        ta_map = build_deterministic_tactics(
+            confirmed_ids,
             events_by_id=graph.events,
             rule_hits_by_id=graph.rule_hits_by_id,
             ta_evidence_limit=state.ta_limit,
-            min_high_prior_conf=min_hp,
-            min_general_conf=min_gen,
-            min_unanchored_conf=min_unanch,
             pid_to_cluster=pid_to_cluster,
         )
-        ta_source = "draft_fallback"
+        ta_source = "deterministic_fallback"
 
     final_set = set(confirmed_ids)
     ta_map = {ta: [pid for pid in pids if pid in final_set] for ta, pids in ta_map.items()}
     ta_map = {ta: pids for ta, pids in ta_map.items() if pids}
 
     state.ta_map = ta_map
-    state.ta_meta = {"ta_source": ta_source}
+    state.ta_meta = {"ta_source": ta_source, "ta_tiebreak": tiebreak_ran}
     logger.info("[%s] TAAttribute source=%s tactics=%s", graph.scenario_name, ta_source, sorted(ta_map))
     return state

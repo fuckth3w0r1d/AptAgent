@@ -30,7 +30,6 @@ from submission_agent.orchestration.nodes import (
     adjudicate_node,
     blindspot_audit_node,
     build_env_node,
-    challenge_node,
     select_deterministic_clusters,
 )
 from submission_agent.schema import CandidateHit, NormalizedEvent
@@ -314,8 +313,8 @@ class TestOrchestrationAndTA(unittest.TestCase):
             self.assertEqual(state_disp.final_confirmed_ids, [])
             self.assertEqual(state_disp.mode, "adjudicator_benign")
 
-    def test_challenge_node_runs_conditionally_with_baseline(self) -> None:
-        graph = ScenarioEntityGraph("chal-test")
+    def test_adjudicate_zero_anchor_blind_mode_with_baseline(self) -> None:
+        graph = ScenarioEntityGraph("blind-adj-test")
         graph.events["p1"] = NormalizedEvent(
             physical_id="p1",
             filepath="data/H1/ecar.json",
@@ -338,7 +337,12 @@ class TestOrchestrationAndTA(unittest.TestCase):
             max_rule_score=0.0,
         )
         state = _make_mock_state(graph=graph, clusters=[c1])
-        state.proposal = InvestigationProposal(verdict="attack", confirmed_clusters=[c1], confidence=0.8)
+        state.proposal = InvestigationProposal(
+            verdict="attack",
+            confirmed_clusters=[c1],
+            attack_summary="Investigator speculated malicious admin tool",
+            confidence=0.8,
+        )
         dummy_resp = LLMResponse(content="{}", model="glm-5.3", reasoning_effort="low", prompt_tokens=10, completion_tokens=10, cost_cny=0.001)
         captured: list[str] = []
 
@@ -348,17 +352,19 @@ class TestOrchestrationAndTA(unittest.TestCase):
                 captured.append(str(msgs[1].get("content", "")))
             return StructuredCallResult(
                 ok=True,
-                data={"verdict": "benign", "objections": ["routine admin tool"]},
+                data={"action": "verdict", "verdict": "benign", "objections": ["routine admin tool"]},
                 response=dummy_resp,
                 model="glm-5.3",
                 cost_cny=0.001,
             )
 
         with mock.patch.object(state.router, "call_structured", side_effect=_fake_call):
-            challenge_node(state)
-            self.assertTrue(state.challenge.ran)
-            self.assertTrue(state.challenge.conflict)
+            adjudicate_node(state)
+            self.assertEqual(state.mode, "adjudicator_benign")
+            self.assertTrue(captured)
             self.assertIn("<BASELINE_STATS>", captured[0])
+            self.assertIn("ZERO-ANCHOR BLIND AUDIT", captured[0])
+            self.assertNotIn("Investigator speculated malicious admin tool", captured[0])
 
     def test_ta_primary_secondary_split_and_borda_diversity(self) -> None:
         events = {
