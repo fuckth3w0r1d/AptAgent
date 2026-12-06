@@ -92,7 +92,7 @@ def _make_state(
 
 class TestV16Features(unittest.TestCase):
     def test_disputed_benign_context_passthrough(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
+        self.assertEqual(PipelineConfig.load(environ={}).analyzer, DEFAULT_ANALYZER)
         graph = ScenarioEntityGraph("v16-dispute-pass")
         ev = NormalizedEvent(
             physical_id="p1",
@@ -286,7 +286,8 @@ class TestV16Features(unittest.TestCase):
         large.per_scenario_images["s1"] = {img_h}
         large.per_scenario_image_counts["s1"] = {img_h: 1}
         large.online_image_df[img_h] = 1
-        self.assertTrue(large.is_novel_image("s1", img_h, source_family="sysmon"))
+        self.assertFalse(large.is_novel_image("s1", img_h, source_family="sysmon"))
+        self.assertTrue(large.is_novel_image("s1", img_h, source_family="sysmon", image_path="/tmp/new-tool"))
 
         large.online_image_df[img_h] = 2
         self.assertFalse(large.is_novel_image("s1", img_h, source_family="sysmon"))
@@ -354,7 +355,8 @@ class TestV16Features(unittest.TestCase):
         m_full = _capture_ta_models(five_models, rem_budget=0.50)
         self.assertEqual(len(m_full), 5)
         self.assertEqual(set(m_full), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
-        self.assertEqual(m_full.count("deepseek-v4.1-flash"), 2)
+        self.assertEqual(m_full.count("deepseek-v4.1-flash"), 3)
+        self.assertEqual(m_full.count("glm-5.3"), 1)
 
         local_models = ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash"]
         m_local = _capture_ta_models(local_models, rem_budget=0.50)
@@ -363,8 +365,8 @@ class TestV16Features(unittest.TestCase):
 
         m_tight = _capture_ta_models(five_models, rem_budget=0.10)
         self.assertEqual(len(m_tight), 3)
-        self.assertNotIn("glm-5.3", m_tight)
-        self.assertNotIn("hy4", m_tight)
+        self.assertIn("deepseek-v4.1-flash", m_tight)
+        self.assertTrue(any(model.startswith("hy4") for model in m_tight))
 
     def test_ta_160_event_fingerprint_dedup(self) -> None:
         graph = ScenarioEntityGraph("v16-ta-dedup")
@@ -666,7 +668,7 @@ class TestV16Features(unittest.TestCase):
         self.assertIn("[GRAPH_LINK] C001<->C002", lead_body)
         self.assertIn("C001", basket.inspected_cluster_ids)
         self.assertNotIn("C002", basket.inspected_cluster_ids)
-        self.assertIn("priority sample 10/25 core events", lead_body)
+        self.assertIn("priority sample 8/25 core events", lead_body)
         self.assertIn("offset=0", lead_body)
 
         local_models = ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash"]
@@ -779,8 +781,8 @@ class TestV16Features(unittest.TestCase):
         self.assertEqual(simple_models[-1], "deepseek-v4.1-flash")
 
     def test_deterministic_graph_lineage_store_and_max_tokens(self) -> None:
-        self.assertEqual(calibrate_max_tokens("low", 3072), 3072)
-        self.assertEqual(calibrate_max_tokens("low", 2048), 3072)
+        self.assertEqual(calibrate_max_tokens("low", 3072), 4096)
+        self.assertEqual(calibrate_max_tokens("low", 2048), 4096)
         self.assertEqual(calibrate_max_tokens("low", 4096), 4096)
         self.assertEqual(calibrate_max_tokens("medium", 3072), 6144)
 

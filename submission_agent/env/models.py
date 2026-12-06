@@ -74,7 +74,6 @@ OS_SERVICE_CONTAINERS = frozenset(
         "php-fpm",
         "php-fpm7.4",
         "php-fpm8.1",
-        "java",
         "dockerd",
         "containerd",
     }

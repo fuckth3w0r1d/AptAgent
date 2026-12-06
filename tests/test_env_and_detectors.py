@@ -14,14 +14,20 @@ from submission_agent.detectors.sequence_detectors import (
 from submission_agent.detectors.universal_rules import evaluate_universal_rules
 from submission_agent.env import (
     CrossScenarioBaseline,
+    EntityCluster,
+    ProcessNode,
     ScenarioEntityGraph,
     build_entity_key,
     build_template_key,
     cap_physical_ids,
     classify_cadence,
+    classify_process_events,
     hash_template,
 )
-from submission_agent.schema import NormalizedEvent
+from submission_agent.env.causal_bridges import apply_smb_ad_and_slow_session_bridges
+from submission_agent.env.cohesion_guard import filter_host_cohesion
+from submission_agent.env.models import CONTAINER_BASENAMES, DisjointSet
+from submission_agent.schema import CandidateHit, NormalizedEvent, path_basename
 
 
 class TestEnvAndDetectors(unittest.TestCase):
@@ -648,6 +654,199 @@ class TestEnvAndDetectors(unittest.TestCase):
             self.assertNotIn("s3", c_list[0].core_witness_ids)
             self.assertIn("s2", c_list[0].ambient_ids)
             self.assertIn("s3", c_list[0].ambient_ids)
+
+
+class TestV23Environment(unittest.TestCase):
+    def setUp(self) -> None:
+        self.graph = ScenarioEntityGraph("synthetic")
+
+    def record(
+        self, pid: str, event_type: str, source: str = "ecar", host: str = "workstation",
+        ts: float = 1000.0, **fields,
+    ) -> NormalizedEvent:
+        ev = NormalizedEvent(
+            physical_id=pid, filepath="synthetic.log", linenumber=len(self.graph.events) + 1,
+            source_type=source, host=host, timestamp=ts, event_type=event_type, **fields,
+        )
+        self.graph.events[pid] = ev
+        return ev
+
+    def test_linked_java_child_keeps_nearest_actions_and_all_novel_drops(self) -> None:
+        node = ProcessNode(key="child", host="workstation", image="/usr/bin/java", create_ts=800.0, is_create_seed=True)
+        drops = []
+        for i in range(15):
+            ev = self.record(f"drop-{i}", "eCAR:FILE:WRITE", target_path=f"/srv/staging/part{i}.bin")
+            drops.append(ev.physical_id)
+            self.graph.novelty_scores[ev.physical_id] = 0.2
+        node.seed_ids = [drops[0]]
+        ordinary = [
+            self.record(f"rename-{i}", "eCAR:FILE:RENAME", ts=900.0 + i, target_path=f"/srv/inbox/{i}.txt").physical_id
+            for i in range(17)
+        ]
+        self.record("routine-read", "eCAR:FILE:READ", ts=999.0, target_path="/srv/inbox/routine.txt")
+        self.record("novel-read", "eCAR:FILE:READ", ts=999.0, target_path="/srv/inbox/uncommon.txt")
+        self.graph.novelty_scores["novel-read"] = 0.78
+        for drop_count, count, cap, reads in ((1, 7, 6, []), (15, 17, 4, ["routine-read", "novel-read"])):
+            with self.subTest(drop_count=drop_count, ordinary_count=count):
+                node.action_ids = drops[:drop_count] + ordinary[:count] + reads
+                core, ambient = classify_process_events(
+                    self.graph, node, is_container=path_basename(node.image) in CONTAINER_BASENAMES,
+                )
+                expected_core = set(drops[:drop_count] + ordinary[count - cap : count])
+                expected_ambient = set(ordinary[: count - cap])
+                if reads:
+                    expected_core.add("novel-read")
+                    expected_ambient.add("routine-read")
+                self.assertEqual(set(core), expected_core)
+                self.assertEqual(set(ambient), expected_ambient)
+
+    def test_dns_background_filter_for_children_daemons_and_helpers(self) -> None:
+        domain = "shared.example.test"
+        self.graph.ext_dom_total_hits[domain] = 150
+        self.record("query", "Sysmon:22", "sysmon", domain=domain)
+        self.record("infra", "Sysmon:22", "sysmon", domain="updates.microsoft.com.")
+        self.record("rare", "Sysmon:22", "sysmon", domain="rare.example.test")
+        for image in ("worker.exe", "svchost.exe", "conhost.exe"):
+            with self.subTest(image=image):
+                node = ProcessNode(key="p", host="workstation", image=image, action_ids=["query", "infra", "rare"])
+                core, ambient = classify_process_events(self.graph, node, is_container=image in CONTAINER_BASENAMES)
+                expected_core = ["rare"] if image == "worker.exe" else []
+                self.assertEqual(core, expected_core)
+                self.assertEqual(set(ambient), {"query", "infra", "rare"} - set(expected_core))
+
+    def test_low_volume_flows_and_lifecycle_modules(self) -> None:
+        image = "C:/Users/Alice/worker.exe"
+        node = ProcessNode(key="p", host="workstation", image=image, create_ts=1000.0)
+        node.module_events = [
+            self.record("self", "eCAR:MODULE:LOAD", target_path=image),
+            self.record("late", "Sysmon:7", "sysmon", ts=1700.0, target_path="C:/Windows/System32/rpcrt4.dll"),
+            self.record("startup", "eCAR:MODULE:LOAD", ts=1005.0, target_path="C:/Windows/System32/user32.dll"),
+            self.record("after-startup", "eCAR:MODULE:LOAD", ts=1006.0, target_path="C:/Windows/System32/kernel32.dll"),
+        ]
+        node.flow_events = [
+            self.record(pid, "eCAR:FLOW:CONNECT", dst_ip="10.1.2.3", dst_port="8080")
+            for pid in ("novel-flow", "routine-flow")
+        ]
+        self.graph.novelty_scores["novel-flow"] = 0.15
+        core, ambient = classify_process_events(self.graph, node, is_container=False)
+        self.assertEqual(set(core), {"self", "late", "startup", "novel-flow"})
+        self.assertEqual(set(ambient), {"after-startup", "routine-flow"})
+        node.has_novel_image = True
+        core, _ = classify_process_events(self.graph, node, is_container=False)
+        self.assertIn("routine-flow", core)
+
+    def test_container_zeek_cap_counts_uids_and_keeps_novel_connections(self) -> None:
+        node = ProcessNode(key="p", host="workstation", image="/usr/sbin/sshd")
+        node.flow_events = [
+            self.record(f"flow-{i}", "eCAR:FLOW:CONNECT", dst_ip="10.1.2.3", dst_port="8080")
+            for i in range(7)
+        ]
+        for i in range(41):
+            uid = f"uid-{i:02d}"
+            ev = self.record(f"conn-{i}", "zeek:conn", "zeek_conn", uid=uid, dst_ip="10.1.2.3",
+                             dst_port="8080" if i == 0 else "445")
+            node.zeek_uids.add(uid)
+            self.graph.zeek_by_uid[uid].append(ev.physical_id)
+        self.graph.novelty_scores["conn-0"] = 0.2
+        self.record("http", "zeek:http", "zeek_http", uid="uid-00")
+        self.graph.zeek_by_uid["uid-00"].append("http")
+        node.zeek_uids.add("ordinary")
+        self.record("ordinary", "zeek:conn", "zeek_conn", uid="ordinary", dst_ip="10.1.2.3", dst_port="8080")
+        self.graph.zeek_by_uid["ordinary"].append("ordinary")
+        core, ambient = classify_process_events(self.graph, node, is_container=True)
+        self.assertEqual(set(core), {f"conn-{i}" for i in range(6)} | {"http"})
+        self.assertIn("ordinary", ambient)
+
+    def bridge(self) -> tuple[DisjointSet, set[str], list[dict[str, str]]]:
+        dsu = DisjointSet()
+        claimed: set[str] = set()
+        links = apply_smb_ad_and_slow_session_bridges(
+            self.graph, dsu=dsu, seed_proc_keys=set(self.graph.procs),
+            seed_procs_ts_by_host={}, claimed_event_ids=claimed,
+        )
+        return dsu, claimed, links
+
+    def test_ad_actor_bridge_without_source_ip(self) -> None:
+        for key, user in (("client", "alice"), ("system", "SYSTEM"), ("machine", "dc01$")):
+            self.graph.procs[key] = ProcessNode(
+                key=key, host="workstation", user=user, create_ts=1000.0, has_novel_image=True,
+            )
+        codes = ("4662", "4720", "4728", "4732", "4756", "1102")
+        for code in codes:
+            self.record(code, f"WinSec:{code}", "win_security", "dc", 4600.0,
+                        user="target", extra={"subject_user": "ALICE@example.test"})
+        self.record("early", "WinSec:4662", "win_security", "dc", 940.0, user="alice")
+        self.record("local", "WinSec:1102", "win_security", "WORKSTATION.example.test", 5000.0, user="alice")
+        self.record("too-early", "WinSec:4662", "win_security", "dc", 939.0, user="alice")
+        self.record("late", "WinSec:4662", "win_security", "dc", 4601.0, user="alice")
+        self.record("system", "WinSec:4662", "win_security", "dc", 1001.0, user="SYSTEM")
+        self.record("machine", "WinSec:4662", "win_security", "dc", 1001.0, user="dc01$")
+        self.record("wrong-ip", "WinSec:4662", "win_security", "dc", 1001.0, user="alice", src_ip="10.0.0.9")
+        self.graph.ip_to_host["10.0.0.9"] = "unrelated"
+        self.graph.novelty_scores.update(dict.fromkeys(self.graph.events, 0.6))
+        dsu, claimed, links = self.bridge()
+        self.assertEqual(claimed, {*codes, "early", "local"})
+        for pid in claimed:
+            self.assertEqual(dsu.find(f"E:{pid}"), dsu.find("P:client"))
+        self.assertTrue(any(link["src_host"] == "workstation" and link["dst_host"] == "dc" for link in links))
+
+    def test_slow_login_unions_only_inside_1800_second_window(self) -> None:
+        self.graph.ip_to_host["10.0.0.2"] = "workstation"
+        self.record("login", "WinSec:4624", "win_security", "server", 2800.0, src_ip="10.0.0.2", user="alice")
+        self.graph.logins_by_host_src_ip[("server", "10.0.0.2")].append("login")
+        for lag, merged in ((1800.0, True), (1801.0, False)):
+            with self.subTest(lag=lag):
+                for host, ts in (("workstation", 2800.0 - lag), ("server", 4600.0)):
+                    self.graph.procs[host] = ProcessNode(key=host, host=host, user="alice", create_ts=ts,
+                                                         has_novel_image=True)
+                dsu, _, links = self.bridge()
+                self.assertEqual(dsu.find("P:workstation") == dsu.find("P:server"), merged)
+                self.assertEqual("login" in self.graph.procs["server"].aux_ids, merged)
+                self.assertTrue(any(link["type"] == "slow_session_lateral" for link in links))
+
+    def test_secondary_host_corroboration_and_rare_lateral_window(self) -> None:
+        for host, sources in (
+            ("main", ("sysmon",)),
+            ("windows", ("sysmon", "win_security", "ecar", "win_xml")),
+            ("linux", ("auditd", "bash_history", "syslog")),
+            ("cross", ("sysmon", "zeek_conn")),
+            ("rare", ("sysmon",)),
+            ("rules", ("sysmon", "sysmon")),
+            ("duplicate", ("sysmon", "sysmon")),
+            ("weak", ("sysmon", "zeek_conn")),
+            ("victim", ("ecar",)),
+            ("stale", ("ecar",)),
+        ):
+            for i, source in enumerate(sources):
+                pid = self.record(f"{host}-{i}", "synthetic", source, host, 10000.0).physical_id
+                if host not in {"victim", "stale"}:
+                    score = {"main": 0.91, "windows": 0.80, "weak": 0.74}.get(host, 0.75)
+                    rule = f"rule-{i}" if host == "rules" else "rule"
+                    self.graph.rule_hits_by_id[pid] = [CandidateHit(pid, "test", rule, score)]
+        self.graph.events["rare-0"].dst_ip = "203.0.113.17"
+        self.graph._lateral_pair_timestamps = {("rules", "victim"): [2800.0], ("rules", "stale"): [2799.0]}
+        kept, pruned = filter_host_cohesion(self.graph, list(self.graph.events), window_before_s=0)
+        self.assertEqual(pruned, {"windows", "linux", "duplicate", "weak", "stale"})
+        self.assertEqual(set(kept), {pid for pid, ev in self.graph.events.items() if ev.host not in pruned})
+
+    def test_cap_prefers_the_termination_of_a_selected_action_process(self) -> None:
+        self.record("other-term", "Sysmon:5", "sysmon")
+        self.record("action", "eCAR:FILE:WRITE")
+        self.record("matched-term", "Sysmon:5", "sysmon")
+        self.graph.procs["child"] = ProcessNode(
+            key="child", host="workstation", create_ids=["outside-selection"], action_ids=["action"],
+            term_ids=["matched-term"],
+        )
+        self.graph.rule_hits_by_id["action"] = [CandidateHit("action", "test", "RULE", 0.82)]
+        cluster = EntityCluster(
+            cluster_id="C1", hosts=["workstation"], start_ts=1000, end_ts=1000, score=2.0,
+            process_keys=["child"], core_witness_ids=list(self.graph.events),
+        )
+        selected = cap_physical_ids(
+            graph=self.graph, clusters=[cluster], excluded_pids=set(), extra_ids=[], must_keep_ids=[],
+            max_physical_ids=2,
+        )
+        self.assertEqual(selected, ["action", "matched-term"])
 
 
 if __name__ == "__main__":

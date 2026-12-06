@@ -38,20 +38,22 @@ def emit_deterministic_prediction(
         for pid in cluster_core_ids(c):
             if pid not in pid_to_cluster:
                 pid_to_cluster[pid] = c.cluster_id
+    supported, _ = graph.host_cohesion_filter([pid for pid in pid_to_cluster if pid in graph.events])
     final_ids = cap_physical_ids(
         graph=graph,
         clusters=chosen,
-        excluded_pids=set(),
+        excluded_pids=pid_to_cluster.keys() - set(supported),
         extra_ids=[],
         must_keep_ids=[],
         max_physical_ids=max_physical_ids,
         use_core_witness_only=True,
+        apply_cohesion=False,
     )
     ta_map = build_deterministic_tactics(
-        final_ids,
+        supported if final_ids else [],
         events_by_id=graph.events,
         rule_hits_by_id=graph.rule_hits_by_id,
-        ta_evidence_limit=ta_limit,
+        ta_evidence_limit=min(3, ta_limit),
         pid_to_cluster=pid_to_cluster,
     )
     return ScenarioPrediction(
@@ -138,10 +140,11 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
     ctx = state.ctx
     t0 = time.monotonic()
     out_cfg = ctx.config.output
-    state.ta_limit = int(out_cfg.get("ta_evidence_limit", 3))
+    state.ta_limit = min(3, int(out_cfg.get("ta_evidence_limit", 3)))
     state.max_physical_ids = int(out_cfg.get("max_physical_ids", 260))
     state.max_clusters = int(ctx.config.harness.get("max_clusters_in_prompt", 75))
-    state.max_events = int(ctx.config.harness.get("max_events_in_adjudicator", 180))
+    state.max_events = min(140, int(ctx.config.harness.get("max_events_in_adjudicator", 140)))
+    state.checkpoint_prediction = ctx.checkpoint_prediction
     state.rem_budget = max(0.0, float(ctx.scenario_budget_cny))
     state.scenario_deadline = (
         float(ctx.scenario_deadline)
@@ -156,11 +159,8 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
     rem_s = ctx.budget.remaining_seconds
     if ctx.prebuilt_graph is None and rem_s <= max(5.0, 2.0 * max(1, ctx.remaining_scenarios)):
         state.mode = "time_guard_empty"
-        state.final_prediction = ScenarioPrediction(
-            ta_physical_ids={},
-            physical_id_set=[],
-            metadata={"mode": "time_guard_empty"},
-        )
+        state.node_outcomes["build_env"] = "timed_out"
+        state.final_prediction = state.checkpoint_prediction
         return state
 
     baseline = ctx.cross_scenario_baseline
@@ -190,11 +190,8 @@ def build_env_node(state: InvestigationState) -> InvestigationState:
         state.graph_failed = True
         state.graph_error = f"{type(err).__name__}: {err}"
         state.mode = "graph_build_failed"
-        state.final_prediction = ScenarioPrediction(
-            ta_physical_ids={},
-            physical_id_set=[],
-            metadata={"mode": "graph_build_failed", "error": state.graph_error},
-        )
+        state.node_outcomes["build_env"] = "timed_out" if isinstance(err, TimeoutError) else "unsupported"
+        state.final_prediction = state.checkpoint_prediction
         return state
 
     state.graph = graph

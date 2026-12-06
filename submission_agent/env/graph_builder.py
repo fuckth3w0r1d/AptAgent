@@ -56,6 +56,7 @@ from submission_agent.env.templates import (
     hash_template,
 )
 from submission_agent.parsers import iter_normalized_events
+from submission_agent.parsers.common import normalize_guid, normalize_ip
 from submission_agent.schema import (
     LATERAL_PORTS,
     CandidateHit,
@@ -67,6 +68,16 @@ from submission_agent.schema import (
 )
 
 __all__ = ["DisjointSet", "EntityCluster", "ProcessNode", "ScenarioEntityGraph"]
+
+# Structured endpoint fields carried by Windows, Zeek and endpoint collectors.
+_ENDPOINT_FIELD_RE = re.compile(
+    r"(?:(?:remote|peer|src|source|dst|dest|destination|client|server|target)"
+    r"(?:host(?:name)?|ip(?:address)?|addr(?:ess)?|computername)"
+    r"|ipaddress|networkaddress|workstationname|targetservername|clientmachine"
+    r"|serverdnscomputername|rhost|id\.(?:orig|resp)h)"
+)
+
+_FILE_SUFFIX_PATTERN = r"csv|log|txt|json|xml|exe|dll|ps1|sh|py|zip|tar"
 
 _COMPACT_RETAIN_TYPES = frozenset(
     {
@@ -392,6 +403,16 @@ class ScenarioEntityGraph:
             self.events[pid] = ev
         return ev
 
+    def template_evidence_stats(self, physical_id: str) -> dict[str, Any]:
+        if self.baseline is None:
+            return {}
+        ev = self.events.get(physical_id) or self.store.hydrate_events((physical_id,)).get(physical_id)
+        if ev is None or (template := build_template_key(ev, host_pattern=self.host_pattern)) is None:
+            return {}
+        return self.baseline.template_evidence_stats(
+            self.scenario_name, hash_template(template), source_family=source_family(ev.source_type),
+        )
+
     def _observe_ext_ip_bare_access(
         self,
         ev: NormalizedEvent,
@@ -604,6 +625,65 @@ class ScenarioEntityGraph:
                         if h and not self.is_sensor_host(h):
                             hosts.add(h)
         return hosts
+
+    def grounded_causal_host_pair(
+        self, ev: NormalizedEvent, src_host: str, dst_host: str,
+    ) -> tuple[str, str] | None:
+        """Return the claimed endpoints in claim order if this citation connects them."""
+
+        def resolve_endpoint(raw: str) -> str:
+            value = normalize_ip((raw or "").strip().lstrip("\\"))
+            if ip_class(value) != "other":
+                value = self.resolve_ip_host(value, ev.timestamp)
+            return self.resolve_host_name(value)
+
+        src, dst = resolve_endpoint(src_host), resolve_endpoint(dst_host)
+        if not src or not dst or src == dst or self.is_sensor_host(src) or self.is_sensor_host(dst):
+            return None
+        claimed = {src, dst}
+        lateral = self._event_lateral_pair(ev)
+        if lateral and claimed == {self.resolve_host_name(h) for h in lateral}:
+            return src, dst
+        if claimed <= {self.resolve_host_name(h) for h in self._sensor_event_endpoint_hosts(ev)}:
+            return src, dst
+
+        reporter = resolve_endpoint(ev.host)
+        observed = {
+            self.resolve_host_name(self.resolve_ip_host(normalize_ip(ip), ev.timestamp))
+            for ip in (ev.src_ip, ev.dst_ip) if ip
+        }
+        if reporter and not self.is_sensor_host(reporter):
+            observed.add(reporter)
+        observed.update(
+            resolve_endpoint(value) for key, value in ev.extra.items()
+            if isinstance(value, str) and _ENDPOINT_FIELD_RE.fullmatch(key.lower().replace("_", ""))
+        )
+        if claimed <= observed:
+            return src, dst
+
+        if reporter not in claimed:
+            return None
+        peer = dst if reporter == src else src
+        text = "\n".join((ev.command_line, ev.target_path, ev.url, ev.domain, ev.summary)).lower()
+        if (
+            len(peer) >= 4 and ip_class(peer) == "other"
+            and re.search(
+                # Slash-delimited mentions count only at a UNC or URL authority.
+                rf"(?<![\w./\\-])(?:\\\\|[a-z][a-z0-9+.-]*://)?{re.escape(peer)}"
+                rf"(?![\w-]|(?:\.[\w-]+)*\.(?:{_FILE_SUFFIX_PATTERN})\b)",
+                text,
+            )
+        ):
+            return src, dst
+        for ip in self.ip_to_host:
+            address = ip.lower()
+            if address not in text or resolve_endpoint(ip) != peer:
+                continue
+            # A colon delimits an IPv4 port, but can continue a longer IPv6 address.
+            colon = ":" if ":" in address else ""
+            if re.search(rf"(?<![\w.{colon}-]){re.escape(address)}(?![\w{colon}-]|\.\w)", text):
+                return src, dst
+        return None
 
     def host_cohesion_filter(
         self,
@@ -1701,7 +1781,9 @@ class ScenarioEntityGraph:
             if ev.action != "1":
                 others.append(ev)
                 continue
-            pkey = self.proc_by_sysmon_guid.get((ev.host, ev.object_id)) if ev.object_id else None
+            process_guid = normalize_guid(ev.object_id)
+            parent_guid = normalize_guid(ev.actor_id)
+            pkey = self.proc_by_sysmon_guid.get((ev.host, process_guid)) if process_guid else None
             if pkey is None and ev.pid:
                 cand = self._match_proc_by_pid_time(
                     ev.host,
@@ -1713,24 +1795,24 @@ class ScenarioEntityGraph:
                 )
                 if cand is not None:
                     cand_node = self.procs[cand]
-                    if not (cand_node.sysmon_guid and ev.object_id and cand_node.sysmon_guid != ev.object_id):
+                    if not (cand_node.sysmon_guid and process_guid and normalize_guid(cand_node.sysmon_guid) != process_guid):
                         pkey = cand
             if pkey is not None:
                 node = self.procs[pkey]
                 node.create_ids.append(ev.physical_id)
-                if ev.object_id:
-                    node.sysmon_guid = ev.object_id
-                    self.proc_by_sysmon_guid[(ev.host, ev.object_id)] = pkey
-                if ev.actor_id and not node.parent_sysmon_guid:
-                    node.parent_sysmon_guid = ev.actor_id
+                if process_guid:
+                    node.sysmon_guid = process_guid
+                    self.proc_by_sysmon_guid[(ev.host, process_guid)] = pkey
+                if parent_guid and not node.parent_sysmon_guid:
+                    node.parent_sysmon_guid = parent_guid
             else:
-                guid = ev.object_id or f"pid:{ev.pid}:{ev.linenumber}"
+                guid = process_guid or f"pid:{ev.pid}:{ev.linenumber}"
                 pkey = f"{ev.host}:sys:{guid}"
                 node = ProcessNode(
                     key=pkey,
                     host=ev.host,
-                    sysmon_guid=ev.object_id,
-                    parent_sysmon_guid=ev.actor_id,
+                    sysmon_guid=process_guid,
+                    parent_sysmon_guid=parent_guid,
                     pid=ev.pid,
                     ppid=ev.ppid,
                     user=ev.user,
@@ -1742,13 +1824,14 @@ class ScenarioEntityGraph:
                     create_ids=[ev.physical_id],
                 )
                 self.procs[pkey] = node
-                if ev.object_id:
-                    self.proc_by_sysmon_guid[(ev.host, ev.object_id)] = pkey
+                if process_guid:
+                    self.proc_by_sysmon_guid[(ev.host, process_guid)] = pkey
                 if ev.pid:
                     self.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
 
         for ev in others:
-            pkey = self.proc_by_sysmon_guid.get((ev.host, ev.object_id)) if ev.object_id else None
+            process_guid = normalize_guid(ev.object_id)
+            pkey = self.proc_by_sysmon_guid.get((ev.host, process_guid)) if process_guid else None
             if pkey is None and ev.pid:
                 cand = self._match_proc_by_pid_time(
                     ev.host,
@@ -1758,25 +1841,25 @@ class ScenarioEntityGraph:
                 )
                 if cand is not None:
                     cand_node = self.procs[cand]
-                    if not (cand_node.sysmon_guid and ev.object_id and cand_node.sysmon_guid != ev.object_id):
+                    if not (cand_node.sysmon_guid and process_guid and normalize_guid(cand_node.sysmon_guid) != process_guid):
                         pkey = cand
             if pkey is None:
                 if ev.physical_id in self.novelty_scores or ev.physical_id in self.rule_hits_by_id:
-                    guid = ev.object_id or f"anon:{ev.pid}:{ev.linenumber}"
+                    guid = process_guid or f"anon:{ev.pid}:{ev.linenumber}"
                     pkey = f"{ev.host}:sys:{guid}"
                     if pkey not in self.procs:
                         node = ProcessNode(
                             key=pkey,
                             host=ev.host,
-                            sysmon_guid=ev.object_id,
+                            sysmon_guid=process_guid,
                             pid=ev.pid,
                             user=ev.user,
                             image=ev.image_path,
                             create_ts=ev.timestamp,
                         )
                         self.procs[pkey] = node
-                        if ev.object_id:
-                            self.proc_by_sysmon_guid[(ev.host, ev.object_id)] = pkey
+                        if process_guid:
+                            self.proc_by_sysmon_guid[(ev.host, process_guid)] = pkey
                         if ev.pid:
                             self.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
                 else:
@@ -1798,7 +1881,7 @@ class ScenarioEntityGraph:
                     ev.action == "10"
                     and self._is_high_risk_process_open(ev)
                 ):
-                    tguid = str(ev.extra.get("TargetProcessGuid") or ev.extra.get("TargetProcessGUID") or "").strip().lower()
+                    tguid = normalize_guid(ev.extra.get("TargetProcessGuid") or ev.extra.get("TargetProcessGUID"))
                     tgt_key = self.proc_by_sysmon_guid.get((ev.host, tguid)) if tguid else None
                     if tgt_key is None:
                         tpid = str(ev.extra.get("target_pid") or "").strip()
@@ -1897,7 +1980,7 @@ class ScenarioEntityGraph:
             if node.parent_ecar_oid:
                 parent_key = self.proc_by_ecar_oid.get((node.host, node.parent_ecar_oid), "")
             if not parent_key and node.parent_sysmon_guid:
-                parent_key = self.proc_by_sysmon_guid.get((node.host, node.parent_sysmon_guid), "")
+                parent_key = self.proc_by_sysmon_guid.get((node.host, normalize_guid(node.parent_sysmon_guid)), "")
             if not parent_key and node.ppid and node.create_ts is not None:
                 cand_parent = self._match_proc_by_pid_time(
                     node.host,

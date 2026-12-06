@@ -123,6 +123,9 @@ def parse_windows_xml_record(
 
     exec_pid_m = _EXEC_PID_RE.search(xml_text)
     exec_pid = exec_pid_m.group(1) if exec_pid_m and exec_pid_m.group(1) != "0" else ""
+    fallback_exec_pid = (
+        exec_pid if resolved_source not in {"sysmon", "win_security"} and prefix not in {"Sysmon", "WinSec"} else ""
+    )
 
     if resolved_source == "win_security" and event_id == "4688":
         pid = normalize_pid(data.get("NewProcessId", ""))
@@ -134,7 +137,7 @@ def parse_windows_xml_record(
             or data.get("SourceProcessId")
             or data.get("ClientProcessId")
             or data.get("processId")
-            or (exec_pid if event_id == "4104" else "")
+            or fallback_exec_pid
             or ""
         )
         ppid = normalize_pid(data.get("ParentProcessId") or "")
@@ -277,9 +280,9 @@ def parse_windows_xml_record(
                         dst_port = uport
 
     object_id = normalize_guid(
-        data.get("ProcessGuid") or data.get("SourceProcessGuid") or data.get("SourceProcessGUID")
+        data.get("ProcessGuid") or data.get("ProcessGUID") or data.get("SourceProcessGuid") or data.get("SourceProcessGUID")
     )
-    actor_id = normalize_guid(data.get("ParentProcessGuid"))
+    actor_id = normalize_guid(data.get("ParentProcessGuid") or data.get("ParentProcessGUID"))
     if resolved_source == "win_security" and event_id == "4624":
         logon_id = normalize_logon_id(data.get("TargetLogonId") or data.get("SubjectLogonId") or "")
     else:
@@ -321,8 +324,6 @@ def parse_windows_xml_record(
         "TargetLogonId",
         "TargetLinkedLogonId",
         "SubjectLogonId",
-        "TargetProcessGuid",
-        "TargetProcessGUID",
         "NetworkAddress",
         "NetworkPort",
         "ShareName",
@@ -391,6 +392,9 @@ def parse_windows_xml_record(
     ):
         if key in data:
             extra[key] = data[key]
+    for key in ("TargetProcessGuid", "TargetProcessGUID"):
+        if guid := normalize_guid(data.get(key)):
+            extra[key] = guid
     if threat_name:
         extra["ThreatName"] = threat_name
     if old_val:

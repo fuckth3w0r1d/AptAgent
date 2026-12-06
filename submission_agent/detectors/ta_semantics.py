@@ -17,7 +17,7 @@ from submission_agent.validation import VALID_ATTACK_V19_TACTICS
 
 EXFIL_CONN_LARGE_BYTES = 5_000_000
 EXFIL_CONN_ASYM_MIN_BYTES = 1_000_000
-EXFIL_HTTP_POST_MIN_BYTES = 100_000
+EXFIL_HTTP_POST_MIN_BYTES = 500_000
 
 PRIV_GROUP_TOKENS = (
     "domain admins",
@@ -124,6 +124,41 @@ _LOLBIN_PROXY_BASES = frozenset(
     }
 )
 _LOLBIN_PROXY_CMDS = ("mshta ", "rundll32 ", "regsvr32 ", "certutil ", "bitsadmin ", "installutil ", "cmstp ")
+_EXEC_EVENT_TYPES = frozenset(
+    {
+        "eCAR:PROCESS:CREATE",
+        "Sysmon:1",
+        "WinSec:4688",
+        "WinPS:4104",
+        "bash_history",
+        "auditd:SYSCALL",
+        "auditd:EXECVE",
+    }
+)
+_EXEC_INTERPRETER_BASES = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "ash",
+        "ksh",
+        "csh",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "python",
+        "python2",
+        "python3",
+        "python.exe",
+        "perl",
+        "ruby",
+        "php",
+        "expect",
+    }
+)
 _EXEC_SCRIPT_OR_DROP_TOKENS = (
     "powershell",
     "pwsh",
@@ -193,10 +228,6 @@ _DISCOVERY_CMD_TOKENS = (
     "ip addr",
     "ldapsearch",
     "find / -perm",
-    "find /",
-    "find .",
-    "dir /s",
-    "tree ",
     "sudo -l",
 )
 _LATERAL_CMD_TOKENS = (
@@ -588,6 +619,7 @@ def _classify_event_tactics(
     *,
     is_multi_host: bool,
     rule_hits: list[CandidateHit] | None = None,
+    has_novel_image: bool = False,
 ) -> list[str]:
     tactics: list[str] = []
     et = ev.event_type
@@ -612,17 +644,27 @@ def _classify_event_tactics(
 
     if (
         (has_rule_hit and any(h.primary_tactic == "TA0002" or "TA0002" in h.tactics for h in rule_hits or ()))
-        or et in {"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688", "WinPS:4104", "bash_history", "auditd:SYSCALL", "auditd:EXECVE"}
+        or (
+            et in _EXEC_EVENT_TYPES
+            and (
+                has_novel_image
+                or any(tok in cmd_low for tok in _EXEC_SCRIPT_OR_DROP_TOKENS)
+                or img_base in _LOLBIN_PROXY_BASES
+                or img_base in _EXEC_INTERPRETER_BASES
+                or decode_ps_encoded_command(ev.command_line or "") != ""
+            )
+        )
     ):
         tactics.append("TA0002")
 
     if (
         (src in {"web_access", "zeek_http"} and ip_class(ev.src_ip) == "ext" and ev.url and _WEB_EXPLOIT_URI_RE.search(ev.url))
-        or src == "zeek_smtp"
+        or (src == "zeek_smtp" and ip_class(ev.src_ip) == "ext")
         or (
             src == "zeek_files"
             and str(ev.extra.get("source") or "").strip().lower() == "smtp"
             and ip_class(ev.src_ip) == "ext"
+            and has_rule_hit
         )
         or (
             et == "WinSec:4624"
@@ -777,14 +819,10 @@ def _classify_event_tactics(
     is_cred_file = et in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"} and any(
         tok in tgt_low.replace("\\", "/") for tok in ("/etc/shadow", "/.ssh/id_rsa", "/.ssh/id_ed25519", "/.aws/credentials")
     )
-    is_auth_brute = et == "WinSec:4625" or (
-        src == "syslog" and ev.action.lower() == "sshd" and ev.extra.get("auth_outcome") == "failed"
-    )
     if (
         is_kerb_cred
         or is_lsass_cred
         or is_cred_file
-        or is_auth_brute
         or (src == "zeek_dce_rpc" and ("drsuapi" in str(ev.extra.get("endpoint") or "").lower() or "drsgetncchanges" in str(ev.extra.get("operation") or "").lower()))
         or any(tok in cmd_low for tok in _CRED_CMD_TOKENS)
     ):
@@ -801,22 +839,32 @@ def _classify_event_tactics(
         ev, (decode_ps_encoded_command(ev.command_line or "") or "").lower()
     )
     is_remote_exec_parent = pimg_base in {"wmiprvse.exe", "psexesvc.exe", "winrshost.exe"}
+    share_name = str(ev.extra.get("ShareName") or "").replace("/", "\\").lower()
+    share_blob = f"{tgt_low} {share_name}"
+    is_admin_share = any(sh in share_blob for sh in ("\\admin$", "\\c$", "\\ipc$"))
+    dce_ep = str(ev.extra.get("endpoint") or "").lower()
+    dce_op = str(ev.extra.get("operation") or "").lower()
+    is_dcerpc_lateral = src == "zeek_dce_rpc" and (
+        ("svcctl" in dce_ep and any(tok in dce_op for tok in ("createservice", "startservice", "changeserviceconfig")))
+        or (("atsvc" in dce_ep or "itaskschedulerservice" in dce_ep) and any(tok in dce_op for tok in ("registertask", "jobadd")))
+        or ("winreg" in dce_ep and any(tok in dce_op for tok in ("createkey", "setvalue", "deletekey", "deletevalue")))
+    )
     if (
         is_non_ops_wsmprov
         or is_remote_exec_parent
         or is_lateral_pipe
+        or is_dcerpc_lateral
         or (et == "WinTS:1149" and ip_class(ev.src_ip) == "int")
-        or (et == "WinSec:5145" and any(sh in tgt_low for sh in ("\\admin$", "\\c$")))
+        or (et in {"WinSec:5140", "WinSec:5145"} and is_admin_share)
+        or (src in {"zeek_smb_files", "zeek_smb_mapping"} and (is_admin_share or has_rule_hit))
         or (
             is_multi_host
             and (
                 (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS)
-                or (src == "zeek_conn" and ip_class(ev.src_ip) == "int" and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS)
-                or src in {"zeek_smb_files", "zeek_smb_mapping", "zeek_dce_rpc"}
-                or et == "WinSec:5140"
-                or (et == "WinSec:4624" and str(ev.extra.get("LogonType") or "") in {"3", "10"} and ip_class(ev.src_ip) == "int")
-                or (et == "eCAR:USER_SESSION:LOGIN" and ip_class(ev.src_ip) == "int")
-                or (src == "syslog" and ev.action.lower() == "sshd" and ip_class(ev.src_ip) == "int")
+                or (src == "zeek_conn" and ip_class(ev.src_ip) == "int" and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS and has_rule_hit)
+                or (et == "WinSec:4624" and str(ev.extra.get("LogonType") or "") in {"3", "10"} and ip_class(ev.src_ip) == "int" and has_rule_hit)
+                or (et == "eCAR:USER_SESSION:LOGIN" and ip_class(ev.src_ip) == "int" and has_rule_hit)
+                or (src == "syslog" and ev.action.lower() == "sshd" and ip_class(ev.src_ip) == "int" and has_rule_hit)
             )
         )
         or any(tok in cmd_low for tok in _LATERAL_CMD_TOKENS)
@@ -828,11 +876,17 @@ def _classify_event_tactics(
 
     orig_b = safe_int(ev.extra.get("orig_bytes")) or safe_int(ev.extra.get("orig_ip_bytes"))
     resp_b = safe_int(ev.extra.get("resp_bytes")) or safe_int(ev.extra.get("resp_ip_bytes"))
+    bytes_sent = safe_int(ev.extra.get("bytes_sent"))
+    bytes_recv = safe_int(ev.extra.get("bytes_received"))
     is_infra_dom = bool(ev.domain and is_benign_infra_domain(ev.domain))
     is_big_ext_upload = not is_infra_dom and (
         (src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and (orig_b >= EXFIL_CONN_LARGE_BYTES or (orig_b >= EXFIL_CONN_ASYM_MIN_BYTES and orig_b >= 5 * max(resp_b, 1))))
         or (src == "zeek_http" and ev.action.upper() in {"POST", "PUT"} and ip_class(ev.dst_ip) == "ext" and safe_int(ev.extra.get("request_body_len")) >= EXFIL_HTTP_POST_MIN_BYTES)
-        or (et == "eCAR:FLOW:CONNECT" and ip_class(ev.dst_ip) == "ext" and safe_int(ev.extra.get("bytes_sent")) >= EXFIL_CONN_LARGE_BYTES)
+        or (
+            et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}
+            and ip_class(ev.dst_ip) == "ext"
+            and (bytes_sent >= EXFIL_CONN_LARGE_BYTES or (bytes_sent >= EXFIL_CONN_ASYM_MIN_BYTES and bytes_sent >= 5 * max(bytes_recv, 1)))
+        )
     )
     raw_cmd = ev.command_line or ""
     is_scp_ext = bool((m_scp := _SCP_EXT_IP_RE.search(raw_cmd)) is not None and ip_class(m_scp.group(1)) == "ext")
@@ -857,6 +911,7 @@ def _classify_event_tactics(
         (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or src in {"zeek_conn", "zeek_http", "zeek_ssl"})
         and ip_class(ev.dst_ip) == "ext"
         and not is_infra_dom
+        and not is_big_ext_upload
         and img_base not in _BROWSER_OR_PKG_PROCS
     )
     if (
@@ -926,7 +981,9 @@ def build_semantic_ta_pool(
     *,
     events_by_id: dict[str, NormalizedEvent],
     rule_hits_by_id: dict[str, list[CandidateHit]],
+    novel_image_ids: set[str] | None = None,
 ) -> dict[str, list[str]]:
+    grounded_ids = [pid for pid in dict.fromkeys(confirmed_ids) if pid in events_by_id]
     pool: dict[str, list[str]] = defaultdict(list)
     seen: dict[str, set[str]] = defaultdict(set)
 
@@ -935,7 +992,7 @@ def build_semantic_ta_pool(
             seen[ta].add(pid)
             pool[ta].append(pid)
 
-    for pid in confirmed_ids:
+    for pid in grounded_ids:
         for hit in rule_hits_by_id.get(pid, ()):
             prim, secs = hit_primary_and_secondary(hit)
             if prim:
@@ -945,20 +1002,25 @@ def build_semantic_ta_pool(
 
     endpoint_hosts = {
         ev.host.lower()
-        for pid in confirmed_ids
-        if (ev := events_by_id.get(pid)) is not None and ev.host and not ev.source_type.startswith("zeek_")
+        for pid in grounded_ids
+        if (ev := events_by_id[pid]).host and not ev.source_type.startswith("zeek_")
     }
     is_multi_host = len(endpoint_hosts) >= 2
 
-    for pid in confirmed_ids:
-        ev = events_by_id.get(pid)
-        if ev is None:
-            continue
+    for pid in grounded_ids:
+        ev = events_by_id[pid]
         for ta in _classify_event_tactics(
             ev,
             is_multi_host=is_multi_host,
             rule_hits=rule_hits_by_id.get(pid),
+            has_novel_image=novel_image_ids is not None and pid in novel_image_ids,
         ):
             _add(ta, pid)
+
+    # A confirmed execution can still support the tactic when no stronger signal exists.
+    if not pool.get("TA0002"):
+        for pid in grounded_ids:
+            if events_by_id[pid].event_type in _EXEC_EVENT_TYPES:
+                _add("TA0002", pid)
 
     return pool

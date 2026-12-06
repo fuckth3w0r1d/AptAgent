@@ -3,9 +3,16 @@ from __future__ import annotations
 import base64
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from submission_agent.config import DEFAULT_ANALYZER, PipelineConfig, RuntimeEnv
-from submission_agent.context.assembler import build_adjudicator_bundle
+from submission_agent.context.assembler import (
+    build_adjudicator_bundle,
+    build_blindspot_audit_messages,
+    build_investigator_initial_messages,
+    build_ta_specialist_messages,
+    render_evidence_bundle,
+)
 from submission_agent.context.skills import select_skills_for_scenario
 from submission_agent.detectors.ta_semantics import build_semantic_ta_pool
 from submission_agent.detectors.universal_rules import evaluate_universal_rules
@@ -32,6 +39,7 @@ from submission_agent.orchestration.state import (
 from submission_agent.schema import CandidateHit, NormalizedEvent
 from submission_agent.tools.basket import EvidenceBasket
 from submission_agent.tools.forensic_tools import ForensicToolbox
+from submission_agent.tools.protocol import ToolRegistry, ToolSpec
 
 
 def _b64_utf16le(script: str) -> str:
@@ -40,9 +48,135 @@ def _b64_utf16le(script: str) -> str:
 
 class TestV13Features(unittest.TestCase):
     def test_v13_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
-        cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v22")
+        self.assertEqual(PipelineConfig.load(environ={}).analyzer, DEFAULT_ANALYZER)
+
+    def test_bundle_shares_one_cap_with_raw_leads_and_ta_views_share_a_timeline(self) -> None:
+        graph = ScenarioEntityGraph("compact")
+        for i in range(6):
+            pid = f"row-{i}"
+            graph.events[pid] = NormalizedEvent(
+                physical_id=pid, filepath="host.log", linenumber=i + 1, host="host",
+                source_type="sysmon", event_type="Sysmon:1", timestamp=10.0 + i,
+                command_line="long command " * 30,
+            )
+        first = EntityCluster("C001", ["host"], 10.0, 13.0, 1.0, event_ids=["row-0", "row-1", "row-2"])
+        second = EntityCluster("C002", ["host"], 13.0, 14.0, 1.0, event_ids=["row-0", "row-3"])
+        basket = EvidenceBasket(graph)
+        hidden = basket.register_event("row-5")
+        shown: set[str] = set()
+        bundle = render_evidence_bundle(
+            graph=graph, basket=basket, confirmed_clusters=[first, second],
+            extra_pids=["row-2", "row-4", "row-4", "row-5", "unknown"],
+            excluded_pids={"row-5"}, pid_to_clusters={}, max_events=3, max_line_len=90,
+            shown_aliases=shown,
+        )
+        self.assertEqual({basket.alias_to_pid[a] for a in shown}, {"row-0", "row-3", "row-4"})
+        rows = [line for line in bundle.splitlines() if line.startswith("E")]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(len(row) <= 90 for row in rows))
+        self.assertNotRegex(bundle, r"\bP\d+\b")
+        graph.events["row-2"].event_type = "WinSec:4624"
+        render_evidence_bundle(
+            graph=graph, basket=basket, confirmed_clusters=[first], extra_pids=[], excluded_pids=set(),
+            pid_to_clusters={}, max_events=2, shown_aliases=shown,
+        )
+        self.assertEqual({basket.alias_to_pid[a] for a in shown}, {"row-0", "row-2"})
+
+        anchor = basket.pid_to_alias["row-0"]
+        draft = [{"ta": "TA0002", "evidence_aliases": [anchor, hidden]}]
+        views = []
+        for include in (False, True):
+            messages = build_ta_specialist_messages(
+                graph=graph, basket=basket, confirmed_ids=["row-4", "row-0", "row-0"],
+                attack_summary="Observed activity", pid_to_clusters={}, draft_tactics=draft,
+                include_draft=include, shown_aliases=shown,
+            )
+            views.append(messages[1]["content"])
+            self.assertEqual({basket.alias_to_pid[a] for a in shown}, {"row-0", "row-4"})
+        self.assertEqual(views[0], views[1].split("\nDraft tactics")[0])
+        self.assertNotIn("Draft tactics", views[0])
+        self.assertIn(f"TA0002 {anchor}", views[1])
+        self.assertNotIn(f"{hidden} |", views[1])
+        self.assertNotIn(hidden, views[1].split("\nDraft tactics")[1])
+
+        for event in graph.events.values():
+            event.event_type = "Sysmon:5"
+            event.command_line = ""
+        build_ta_specialist_messages(
+            graph=graph, basket=basket, confirmed_ids=list(graph.events), attack_summary="Verified lifecycle",
+            pid_to_clusters={}, max_events=2, shown_aliases=shown,
+        )
+        self.assertEqual(len(shown), 2)
+
+    def test_truncated_tool_output_only_authorizes_structured_cluster_references(self) -> None:
+        graph = ScenarioEntityGraph("tool-visibility")
+        ids = [f"C{i:03d}" for i in range(1, 11)]
+        graph.cluster_by_id = {cid: EntityCluster(cid, ["host"], 0, 1, 0) for cid in ids}
+        basket = EvidenceBasket(graph)
+        registry = ToolRegistry(basket)
+        present = basket.register_event("present")
+        hidden = basket.register_event("hidden")
+
+        def handler(_args: dict[str, object]) -> tuple[str, int, int]:
+            basket.register_visible_clusters(ids)
+            return (
+                "inspect_cluster(  c2, offset=0)\n  [c3 arbitrary card details] card\n"
+                f"  {present} | process | cmd=echo C01 C10 {hidden} | cluster: c4\n"
+                "group cid C5\n  [GRAPH_LINK] c6<->C7 (login)\n"
+                "expand_event_context(E1) | clusters=C8,C9 | details\n" + "padding\n" * 120
+                + f"{hidden} | hidden\n",
+                len(ids), 0,
+            )
+
+        registry.register(ToolSpec("list_visible", "list_visible()", "test", handler))
+        result = registry.execute_batch([{"tool": "list_visible"}], max_total_chars=350)
+        self.assertIn("truncated", result.rendered_text)
+        self.assertEqual(basket.visible_cluster_ids, set(ids[1:9]))
+        self.assertEqual(result.shown_aliases, {present})
+
+        graph.events["present"] = NormalizedEvent("present", "host.log", 1, "sysmon", image_path="example.exe")
+        with patch.object(graph.store, "get_top_rare_entities", return_value={"rare_images": [{"pid": "present"}]}):
+            initial = {hidden}
+            build_blindspot_audit_messages(graph=graph, basket=basket, pid_to_clusters={}, shown_aliases=initial)
+            self.assertEqual(initial, {present})
+        toolbox = ForensicToolbox(graph, basket)
+        detail_call = [{"tool": "read_event_detail", "args": {"alias": f"[{present.lower()}]"}}]
+        with patch.object(graph.store, "read_raw_record", return_value=f"{hidden} | raw record text"):
+            self.assertEqual(toolbox.execute_batch(detail_call).shown_aliases, {present})
+            self.assertFalse(toolbox.execute_batch(detail_call).shown_aliases)
+
+    def test_investigator_keeps_all_cards_and_bounds_optional_leads(self) -> None:
+        graph = ScenarioEntityGraph("cards")
+        for i in range(75):
+            pid = f"row-{i}"
+            cid = f"C{i + 1:03d}"
+            graph.events[pid] = NormalizedEvent(pid, "host.log", i + 1, "sysmon", event_type="Sysmon:1")
+            graph.clusters.append(EntityCluster(
+                cid, ["host"], 1.0, 2.0, 1.0, event_ids=[pid],
+                card_summary=f"[{cid}] " + "same detail " * 80,
+            ))
+        graph.cluster_by_id = {c.cluster_id: c for c in graph.clusters}
+        graph.clusters[0].event_ids = list(graph.events)[:30]
+        basket = EvidenceBasket(graph)
+
+        def messages(cluster_count: int) -> str:
+            return build_investigator_initial_messages(
+                graph=graph, basket=basket, initial_clusters=graph.clusters[:cluster_count],
+                is_compact=False, pid_to_clusters={}, preexpand_clusters=graph.clusters[:1],
+                preexpand_pids=list(graph.events)[30:], max_preexpand_events=56,
+            )[1]["content"]
+
+        large = messages(75)
+        cards = large.split("<TELEMETRY_DATA>\n")[1].split("\n</TELEMETRY_DATA>")[0].splitlines()
+        self.assertEqual(len(cards), 75)
+        self.assertTrue(cards[-1].startswith("[C075]"))
+        self.assertLessEqual(sum(map(len, cards)), 22_500)
+        self.assertNotIn("<INITIAL_LEAD_EVIDENCE>", large)
+        self.assertFalse(basket.alias_to_pid)
+        small = messages(2)
+        self.assertIn("priority sample 8/30", small)
+        self.assertIn("BLINDSPOT LEAD RAW EVENTS (4)", small)
+        self.assertEqual(len(basket.alias_to_pid), 12)
 
     def test_v13_core_witness_recall_and_container_isolation(self) -> None:
         graph = ScenarioEntityGraph("v13-witness")
@@ -469,7 +603,8 @@ class TestV13Features(unittest.TestCase):
             pid_to_clusters={},
         )
         bundle_txt = msgs_pt[1]["content"]
-        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", bundle_txt)
+        self.assertIn("CLUSTER C001 [PROPOSED]", bundle_txt)
+        self.assertIn("RULE:EXEC_TEMP_SHM_BINARY", bundle_txt)
         self.assertIn("sensor-net", bundle_txt)
 
         val = validate_role_output(

@@ -8,6 +8,7 @@ from submission_agent.context.assembler import (
     build_investigator_initial_messages,
     build_ta_specialist_messages,
     build_triage_messages,
+    render_evidence_bundle,
 )
 from submission_agent.context.compactor import compact_messages
 from submission_agent.context.prompts import (
@@ -44,6 +45,7 @@ __all__ = [
     "build_ta_specialist_messages",
     "build_triage_messages",
     "compact_messages",
+    "render_evidence_bundle",
     "render_skills_block",
     "select_skills_for_scenario",
 ]

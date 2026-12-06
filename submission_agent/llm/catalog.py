@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +47,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         output_cny_per_million=18.0,
         safe_efforts=("none", "low", "medium", "high", "max"),
         supports_none_off=True,
-        default_effort="none",
+        default_effort="low",
     ),
     "glm-5.3": ModelSpec(
         name="glm-5.3",
@@ -69,6 +71,7 @@ _FALLBACK_SPEC = ModelSpec(
 
 _LOCAL_COMPAT_ALIASES: dict[str, str] = {
     "deepseek-flash": "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
 }
 
 
@@ -94,6 +97,8 @@ def safe_reasoning_effort(model_name: str, desired: str) -> str:
         return val
     if val == "none":
         return "low"
+    if val == "medium":
+        return "low" if "low" in spec.safe_efforts else spec.default_effort
     return spec.default_effort
 
 
@@ -102,6 +107,21 @@ def estimate_cost_cny(model_name: str, prompt_tokens: int, completion_tokens: in
     in_cost = (max(0, prompt_tokens) / 1_000_000.0) * spec.input_cny_per_million
     out_cost = (max(0, completion_tokens) / 1_000_000.0) * spec.output_cny_per_million
     return in_cost + out_cost
+
+
+def estimate_request_cost_cny(
+    model_name: str,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    reasoning_effort: str = "low",
+    max_tokens: int = 2400,
+) -> tuple[int, int, float]:
+    utf8_bytes = sum(len(str(message.get("content", "")).encode("utf-8")) for message in messages)
+    approx_in_tokens = math.ceil(utf8_bytes / 3.0) + 64
+    effort = safe_reasoning_effort(model_name, reasoning_effort)
+    limit = max(0, max_tokens)
+    expected_out_tokens = min(limit, {"none": 1000, "low": 2200, "medium": 3200}.get(effort, limit))
+    return approx_in_tokens, expected_out_tokens, estimate_cost_cny(model_name, approx_in_tokens, expected_out_tokens)
 
 
 def select_available_model(

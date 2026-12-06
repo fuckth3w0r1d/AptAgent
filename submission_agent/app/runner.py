@@ -23,6 +23,7 @@ from submission_agent.config import PipelineConfig, RuntimeEnv
 from submission_agent.env.baseline import CrossScenarioBaseline
 from submission_agent.env.graph_builder import ScenarioEntityGraph
 from submission_agent.llm import BudgetTracker, OpenAICompatClient
+from submission_agent.llm.budget import DEFAULT_TAIL_RESERVE_PER_SCENARIO
 from submission_agent.orchestration import ScenarioRunContext, run_scenario_workflow
 from submission_agent.orchestration.nodes.build_env import emit_deterministic_prediction
 from submission_agent.parsers import load_valid_id_set
@@ -232,7 +233,7 @@ def run_scenarios(
             and (c.max_rule_score >= 0.84 or (c.max_rule_score >= 0.78 and c.has_novel_image))
         ]
         if not strong:
-            return 0.90
+            return 0.95
         hosts = {
             h
             for c in strong[:8]
@@ -243,7 +244,7 @@ def run_scenarios(
         if len(hosts) >= 2 or len(strong) >= 4 or top_core >= 100:
             return 1.15
         if len(strong) <= 2 and top_core <= 45 and len(hosts) <= 1:
-            return 0.90
+            return 0.95
         return 1.0
 
     def _run_one(idx: int, name: str, index_path: Path, data_dir: Path) -> tuple[str, bool, dict[str, Any]]:
@@ -336,18 +337,13 @@ def run_scenarios(
             with state_lock:
                 remaining = max(1, remaining_counter)
                 unstarted = max(1, unstarted_counter)
-                uncommitted_pool = budget.compute_uncommitted_pool(
-                    active_allocs,
-                    unstarted_scenarios=unstarted,
-                    scenario_workers=scenario_workers,
-                )
                 scenario_budget = budget.allocate_scenario_budget(
                     unstarted,
                     default_per_scenario_cny=cfg.per_scenario_budget_cny,
-                    tail_reserve_per_scenario=float(cfg.budget.get("tail_reserve_per_scenario", 0.55)),
-                    available_pool_cny=uncommitted_pool,
+                    tail_reserve_per_scenario=float(cfg.budget.get("tail_reserve_per_scenario", DEFAULT_TAIL_RESERVE_PER_SCENARIO)),
                     scenario_workers=scenario_workers,
                     complexity_weight=comp_weight,
+                    active_allocs=active_allocs,
                 )
                 active_allocs[name] = scenario_budget
                 unstarted_counter = max(0, unstarted_counter - 1)

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 
 from submission_agent.context.assembler import (
     build_auto_baseline_summary,
     build_challenge_messages,
 )
+from submission_agent.env.models import cluster_core_ids
 from submission_agent.orchestration.ledger import CounterEvidence
-from submission_agent.orchestration.state import ChallengeOutcome, InvestigationState
+from submission_agent.orchestration.state import ChallengeOutcome, InvestigationState, call_failure_status
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.orchestration.challenge")
@@ -18,15 +20,9 @@ def _has_unlinked_multi_host(state: InvestigationState) -> bool:
     prop = state.proposal
     if graph is None or prop is None:
         return False
-    hosts = sorted(
-        {
-            graph.resolve_host_name(h)
-            for c in prop.confirmed_clusters
-            for h in c.hosts
-            if h and not graph.is_sensor_host(h)
-        }
-        - {""}
-    )
+    raw_hosts = {h for c in prop.confirmed_clusters for h in c.hosts}
+    raw_hosts.update(graph.events[pid].host for pid in prop.extra_pids if pid in graph.events)
+    hosts = sorted({graph.resolve_host_name(h) for h in raw_hosts if h and not graph.is_sensor_host(h)} - {""})
     if len(hosts) < 2:
         return False
     host_set = set(hosts)
@@ -62,8 +58,25 @@ def _has_unlinked_multi_host(state: InvestigationState) -> bool:
                 if chb in host_set and cha != chb:
                     adj[cha].add(chb)
                     adj[chb].add(cha)
-    visited = {hosts[0]}
-    stack = [hosts[0]]
+    anchored: set[str] = set()
+    sources: dict[str, set[str]] = defaultdict(set)
+    rules: dict[str, set[str]] = defaultdict(set)
+    for cluster in prop.confirmed_clusters:
+        if len(cluster.hosts) == 1 and cluster.max_rule_score >= 0.85:
+            anchored.add(graph.resolve_host_name(cluster.hosts[0]))
+        for pid in cluster_core_ids(cluster):
+            ev = graph.events.get(pid)
+            if ev is None:
+                continue
+            host = graph.resolve_host_name(ev.host)
+            for hit in graph.rule_hits_by_id.get(pid, ()):
+                if hit.score >= 0.75:
+                    sources[host].add(ev.source_type)
+                    rules[host].add(hit.rule_id)
+                    if hit.score >= 0.85 or len(sources[host]) >= 2 or len(rules[host]) >= 2:
+                        anchored.add(host)
+    visited = (anchored & host_set) or {hosts[0]}
+    stack = list(visited)
     while stack:
         cur = stack.pop()
         for nxt in adj[cur]:
@@ -74,6 +87,7 @@ def _has_unlinked_multi_host(state: InvestigationState) -> bool:
 
 
 def challenge_node(state: InvestigationState) -> InvestigationState:
+    state.node_outcomes["challenge"] = "unsupported"
     state.refresh_tier()
     graph = state.graph
     basket = state.basket
@@ -88,33 +102,31 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         or prop is None
         or not state.can_use_llm
         or prop.verdict != "attack"
-        or not prop.confirmed_clusters
+        or not (prop.confirmed_clusters or prop.extra_pids)
     ):
         return state
 
     rem_b = state.remaining_budget()
     rem_s = state.remaining_seconds()
-    if state.tier >= 3 or rem_b < 0.06 or rem_s < 90.0:
+    if state.tier >= 3 or rem_b < 0.55 or rem_s < 90.0:
         return state
 
-    zero_strong_anchor = not any(
-        c.max_rule_score >= 0.85 or c.has_novel_image for c in prop.confirmed_clusters
-    )
-    triage_dissent = state.triage.benign_votes >= 1
-    periodic_or_repeat = any(
-        c.cadence_tag == "PERIODIC_BG" or c.repeat_count >= 4 for c in prop.confirmed_clusters
-    )
-    unlinked_multi_host = _has_unlinked_multi_host(state)
-
-    triggers: list[str] = []
-    if zero_strong_anchor:
-        triggers.append("zero_strong_anchor")
-    if triage_dissent:
-        triggers.append("triage_dissent")
-    if periodic_or_repeat:
-        triggers.append("periodic_or_repeat")
-    if unlinked_multi_host:
-        triggers.append("unlinked_multi_host")
+    triggers = []
+    if state.blindspot_escalated:
+        triggers.append("blindspot_escalated")
+    if state.triage.benign_votes:
+        triggers.append("disputed_triage")
+    cluster_rule = max((c.max_rule_score for c in prop.confirmed_clusters), default=0.0)
+    extra_rule = max((h.score for pid in prop.extra_pids for h in graph.rule_hits_by_id.get(pid, ())), default=0.0)
+    if max(cluster_rule, extra_rule) < 0.78:
+        triggers.append("zero_strong_rule_attack")
+    if _has_unlinked_multi_host(state):
+        triggers.append("multi_host_low_anchor")
+    if any(c.cadence_tag == "PERIODIC_BG" for c in prop.confirmed_clusters) or (
+        sum(len(c.ambient_ids) for c in prop.confirmed_clusters)
+        > sum(len(cluster_core_ids(c)) for c in prop.confirmed_clusters)
+    ):
+        triggers.append("high_ambient_ratio")
     if not triggers:
         return state
 
@@ -125,6 +137,7 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         extra_pids=prop.extra_pids,
         max_entities=8,
     )
+    shown_aliases: set[str] = set()
     msgs = build_challenge_messages(
         graph=graph,
         basket=basket,
@@ -135,9 +148,10 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         pid_to_clusters=toolbox.pid_to_clusters,
         ledger_summary=state.ledger.render_compact_summary(),
         baseline_stats=baseline_stats,
+        shown_aliases=shown_aliases,
     )
 
-    use_strong = state.tier == 1 and rem_b >= 0.25 and rem_s >= 150.0
+    use_strong = state.tier == 1 and rem_s >= 150.0
     prefs = (
         [["glm-5.3", "hy4", "glm-5.3-flash"]]
         if use_strong
@@ -153,45 +167,43 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     if not mdl:
         return state
 
-    eff_val, max_toks = router.resolve_effort_and_tokens("challenge", mdl)
-    est_c = router.estimate_call_cost(mdl, msgs, effort=eff_val, max_tokens=max_toks)
-    slot_reserve = state.reserve_up_to(est_c)
-    stage_deadline = (
-        min(state.scenario_deadline, time.monotonic() + 55.0)
-        if state.scenario_deadline is not None
-        else time.monotonic() + 55.0
+    allowance = state.budget_before_decision()
+    effort, max_tokens = router.resolve_effort_and_tokens("challenge", mdl, effort_override="low")
+    if router.estimate_call_cost(mdl, msgs, effort=effort, max_tokens=max_tokens) > allowance:
+        return state
+    stage_deadline = min(state.scenario_deadline or float("inf"), time.monotonic() + 55.0)
+    res = state.call_model(
+        role="challenge",
+        messages=msgs,
+        model=mdl,
+        effort_override="low",
+        scenario_budget_remaining_cny=allowance,
+        max_wait_seconds=50.0,
+        deadline=stage_deadline,
+        scenario_name=graph.scenario_name,
+        valid_clusters={c.cluster_id for c in prop.confirmed_clusters},
+        valid_aliases=shown_aliases,
+        allow_fallback=True,
+        allow_repair=True,
+        strong_tier=use_strong,
     )
-    try:
-        res = router.call_structured(
-            role="challenge",
-            messages=msgs,
-            model=mdl,
-            effort_override=None,
-            max_tokens_override=None,
-            scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
-            max_wait_seconds=50.0,
-            deadline=stage_deadline,
-            scenario_name=graph.scenario_name,
-            valid_clusters={c.cluster_id for c in prop.confirmed_clusters},
-            allow_fallback=True,
-            allow_repair=True,
-            strong_tier=use_strong,
-        )
-        state.record_llm_usage(
-            res.cost_cny,
-            calls=1 if res.response is not None else 0,
-            released_reservation=slot_reserve,
-        )
-    except Exception:
-        state.release_scenario_budget(slot_reserve)
-        raise
-
-    if not res.ok or not isinstance(res.data, dict):
+    if not res.ok:
+        state.node_outcomes["challenge"] = call_failure_status(res)
         return state
 
     verdict = str(res.data.get("verdict") or "uphold").strip().lower()
     risk = str(res.data.get("risk_level") or "low").strip().lower()
-    susp_c = [str(c).upper() for c in (res.data.get("suspect_benign_clusters") or []) if c]
+    suspects, _ = basket.resolve_clusters(
+        res.data.get("suspect_benign_clusters"), allowed_ids={c.cluster_id for c in prop.confirmed_clusters},
+    )
+    susp_c = [c.cluster_id for c in suspects]
+    excluded = {
+        pid for pid in basket.resolve_aliases(res.data.get("exclude_event_aliases"))
+        if basket.pid_to_alias[pid] in shown_aliases
+    }
+    aliases = sorted(basket.pid_to_alias[pid] for pid in excluded)
+    conflict = verdict in {"downgrade_benign", "prune"} or res.data.get("conflict") is True
+    state.node_outcomes["challenge"] = "unsupported" if conflict else "attack"
     raw_objs = res.data.get("objections")
     objs = [str(o).strip() for o in (raw_objs if isinstance(raw_objs, list) else []) if str(o).strip()][:5]
     try:
@@ -207,14 +219,17 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         suspect_benign_clusters=susp_c,
         confidence=conf,
         model=res.model or mdl,
+        exclude_event_aliases=aliases,
+        exclude_pids=excluded,
+        conflict=conflict,
     )
-    if verdict != "uphold" and (objs or susp_c):
+    if conflict or aliases or susp_c:
         state.ledger.add_counter_evidence(
             CounterEvidence(
                 target=",".join(susp_c[:4]) or "proposal",
                 verdict=verdict,
                 reason="; ".join(objs[:2])[:220],
-                exclude_aliases=[],
+                exclude_aliases=aliases,
             )
         )
     logger.info(

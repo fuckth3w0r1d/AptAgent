@@ -3,18 +3,19 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
-import math
+import logging
 import random
 import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from submission_agent.llm.budget import BudgetTracker
-from submission_agent.llm.catalog import estimate_cost_cny, safe_reasoning_effort
+from submission_agent.llm.budget import BUDGET_EPSILON_CNY, BudgetTracker
+from submission_agent.llm.catalog import estimate_request_cost_cny, get_model_spec, safe_reasoning_effort
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.llm")
@@ -48,10 +49,23 @@ _UNSUPPORTED_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 _CONCURRENT_LIMIT_RE = re.compile(r"limit\s+of\s+(\d+)\s+concurrent", re.IGNORECASE)
+_RATE_LIMIT_RE = re.compile(
+    r"concurren|rate[\s_-]*limit|too[\s_-]+many[\s_-]+requests|(?:requests|tokens) per (?:second|minute)|\b(?:rpm|tpm)\b",
+    re.IGNORECASE,
+)
 
 
-def _model_provider_group(model_name: str) -> str:
-    return model_name.strip().lower().rsplit("/", 1)[-1]
+def _http_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        default_port = {"http": 80, "https": 443}.get(parts.scheme)
+        host = parts.hostname
+        if default_port is None or not host:
+            return None
+        port = parts.port
+        return parts.scheme, host.lower(), default_port if port is None else port
+    except ValueError:
+        return None
 
 
 class _PreservePostRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -64,6 +78,9 @@ class _PreservePostRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
+        origin = _http_origin(req.full_url)
+        if origin is None or origin != _http_origin(newurl):
+            raise urllib.error.HTTPError(newurl, code, "Blocked cross-origin redirect with credentials", headers, fp)
         if code in {301, 302, 307, 308} and req.get_method() == "POST":
             new_headers = {
                 k: v
@@ -109,6 +126,12 @@ class CallOutcome:
     timed_out: bool = False
     error: str = ""
     charged_cny: float = 0.0
+
+
+@dataclass(slots=True)
+class _ResponseProgress:
+    content_chars: int = 0
+    reasoning_chars: int = 0
 
 
 class _SSEDeadlineError(TimeoutError):
@@ -182,7 +205,7 @@ class OpenAICompatClient:
     def _record_inflight_success(self) -> None:
         with self._inflight_cond:
             self._inflight_success_streak += 1
-            if self._inflight_success_streak >= 10:
+            if self._inflight_success_streak >= 4:
                 self._inflight_success_streak = 0
                 if self._max_inflight < self._initial_max_inflight:
                     prev = self._max_inflight
@@ -201,17 +224,17 @@ class OpenAICompatClient:
             self.unavailable_models.add(key)
 
     def is_provider_cooling(self, model_name: str) -> bool:
-        grp = _model_provider_group(model_name)
+        key = model_name.strip().lower()
         with self._state_lock:
-            until = self._provider_cooldown_until.get(grp, 0.0)
+            until = self._provider_cooldown_until.get(key, 0.0)
         return time.monotonic() < until
 
     def _mark_provider_cooling(self, model_name: str, seconds: float = 20.0) -> None:
-        grp = _model_provider_group(model_name)
+        key = model_name.strip().lower()
         until = time.monotonic() + seconds
         with self._state_lock:
-            if until > self._provider_cooldown_until.get(grp, 0.0):
-                self._provider_cooldown_until[grp] = until
+            if until > self._provider_cooldown_until.get(key, 0.0):
+                self._provider_cooldown_until[key] = until
 
     def _record_unsupported_effort(self, model_key: str, effort: str) -> None:
         with self._state_lock:
@@ -221,20 +244,38 @@ class OpenAICompatClient:
         with self._state_lock:
             self._no_effort_models.add(model_key)
 
-    def _record_timeout_for_cooling(self, model_name: str, *, sse_empty_guard: bool = False) -> None:
-        grp = _model_provider_group(model_name)
+    def _request_effort(self, model_name: str, desired: str) -> tuple[str, bool]:
+        key = model_name.strip().lower()
+        effort = safe_reasoning_effort(model_name, desired)
         with self._state_lock:
-            streak = self._model_timeout_streak.get(grp, 0) + 1
-            self._model_timeout_streak[grp] = streak
-            if streak >= 2 or (sse_empty_guard and "glm-5.3-flash" in grp):
-                cooldown_s = min(90.0, 25.0 * streak)
-                self._provider_cooldown_until[grp] = time.monotonic() + cooldown_s
+            omit = key in self._no_effort_models
+            unsupported = self._unsupported_efforts.get(key, ())
+            if not omit and effort in unsupported:
+                if effort != "low" and "low" not in unsupported:
+                    return "low", True
+                omit = True
+        return (get_model_spec(model_name).default_effort, False) if omit else (effort, True)
+
+    def effective_reasoning_effort(self, model_name: str, desired: str) -> str:
+        """Resolve the effort that can be sent with the provider capabilities seen so far."""
+        return self._request_effort(model_name, desired)[0]
+
+    def _record_timeout_for_cooling(self, model_name: str) -> None:
+        key = model_name.strip().lower()
+        with self._state_lock:
+            streak = self._model_timeout_streak.get(key, 0) + 1
+            if streak >= 2:
+                self._provider_cooldown_until[key] = max(
+                    self._provider_cooldown_until.get(key, 0.0), time.monotonic() + 20.0,
+                )
+                self._model_timeout_streak.pop(key, None)
+            else:
+                self._model_timeout_streak[key] = streak
 
     def _reset_timeout_streak(self, model_name: str) -> None:
-        grp = _model_provider_group(model_name)
+        key = model_name.strip().lower()
         with self._state_lock:
-            if grp in self._model_timeout_streak:
-                self._model_timeout_streak[grp] = 0
+            self._model_timeout_streak.pop(key, None)
 
     def _model_stream_flags(self, model_key: str) -> tuple[bool, bool]:
         with self._state_lock:
@@ -271,40 +312,44 @@ class OpenAICompatClient:
         role: str = "",
     ) -> CallOutcome:
         model_key = model.strip().lower()
-        if self.is_model_unavailable(model_key):
-            return CallOutcome(response=None, timed_out=False, error="model_unavailable")
-        safe_effort = safe_reasoning_effort(model, reasoning_effort)
         role_tag = (role or "unknown").strip() or "unknown"
+        scenario_tag = scenario_name or "-"
+        if scenario_name and (scenario_name == "-" or scenario_name.startswith('"') or any(c.isspace() for c in scenario_name)):
+            scenario_tag = json.dumps(scenario_name)
+        started_s = self.budget.elapsed_seconds
+        cur_effort, include_effort = self._request_effort(model, reasoning_effort)
+        approx_in_tokens = 0
 
-        utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
-        approx_in_tokens = max(100, math.ceil(utf8_bytes / 3.2) + 64)
-        if safe_effort in {"high", "max"}:
-            expected_out_tokens = max_tokens
-        elif safe_effort == "medium":
-            expected_out_tokens = min(max_tokens, 3200)
-        elif safe_effort == "none":
-            expected_out_tokens = min(max_tokens, 1000)
-        else:
-            expected_out_tokens = min(max_tokens, 2200)
-        est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
-
-        if scenario_budget_remaining_cny is not None and est_cost > scenario_budget_remaining_cny:
-            logger.warning(
-                "Skipping LLM call: estimated cost %.4f CNY exceeds scenario budget %.4f CNY",
-                est_cost,
-                scenario_budget_remaining_cny,
+        def log_outcome(
+            status: str,
+            *,
+            prompt_tokens: int = 0,
+            completion_tokens: int = 0,
+            reasoning_chars: int = 0,
+            content_chars: int = 0,
+            latency_s: float = 0.0,
+            cost_cny: float = 0.0,
+            error: str = "",
+        ) -> None:
+            logger.log(
+                logging.INFO if status == "ok" else logging.WARNING,
+                "LLM %s: scen=%s role=%s model=%s effort=%s requested_effort=%s max_tokens=%d est_pt=%d "
+                "pt=%d ct=%d r_chars=%d c_chars=%d dt=%.3fs cost=%.9f start=%.3f end=%.3f err=%s",
+                status, scenario_tag, role_tag, model, cur_effort, reasoning_effort or "-", max_tokens, approx_in_tokens,
+                prompt_tokens, completion_tokens, reasoning_chars, content_chars, latency_s, cost_cny,
+                started_s, self.budget.elapsed_seconds, " ".join(error.splitlines()) or "-",
             )
-            return CallOutcome(response=None, timed_out=False, error="scenario_budget_exhausted")
 
-        reserved = self.budget.reserve(est_cost)
-        if reserved is None:
-            logger.warning(
-                "Skipping LLM call: global budget/time exhausted (spent=%.4f reserved=%.4f CNY, rem_s=%.1f)",
-                self.budget.spent_cny,
-                self.budget.reserved_cny,
-                self.budget.remaining_seconds,
-            )
-            return CallOutcome(response=None, timed_out=False, error="global_budget_exhausted")
+        def skipped(reason: str, detail: str = "") -> CallOutcome:
+            log_outcome("skip", error=f"{reason} ({detail})" if detail else reason)
+            return CallOutcome(response=None, error=reason)
+
+        def failed(error: str) -> CallOutcome:
+            log_outcome("error", error=error)
+            return CallOutcome(response=None, error=error)
+
+        if self.is_model_unavailable(model_key):
+            return skipped("model_unavailable")
 
         hard_ceiling = self.budget.deadline_monotonic - 5.0
         if deadline is not None:
@@ -321,25 +366,33 @@ class OpenAICompatClient:
         last_err = ""
         should_cool_provider = False
         use_stream, use_stream_opts = self._model_stream_flags(model_key)
-        with self._state_lock:
-            include_effort = model_key not in self._no_effort_models
-            unsup_efforts = set(self._unsupported_efforts.get(model_key, ()))
-        cur_effort = safe_effort
-        if include_effort and cur_effort in unsup_efforts:
-            if cur_effort in {"none", "medium", "high", "max"} and "low" not in unsup_efforts:
-                cur_effort = "low"
-            else:
-                include_effort = False
         retry_count = 0
         compat_switches = 0
+        reserved: float | None = None
+        priced_effort = ""
         settled = False
 
         try:
             while retry_count <= self.max_retries and compat_switches <= 3:
+                if priced_effort != cur_effort or reserved is None:
+                    approx_in_tokens, expected_out_tokens, est_cost = estimate_request_cost_cny(
+                        model, messages, reasoning_effort=cur_effort, max_tokens=max_tokens,
+                    )
+                    if (
+                        scenario_budget_remaining_cny is not None
+                        and est_cost > scenario_budget_remaining_cny + BUDGET_EPSILON_CNY
+                    ):
+                        return skipped("scenario_budget_exhausted", f"estimate={est_cost:.6f} allowance={scenario_budget_remaining_cny:.6f}")
+                    new_reservation = self.budget.reserve(
+                        est_cost, scenario_name=scenario_name, replacing_cny=reserved or 0.0,
+                    )
+                    if new_reservation is None:
+                        return skipped("global_budget_exhausted", f"estimate={est_cost:.6f} remaining={self.budget.remaining_cny:.6f}")
+                    reserved = new_reservation
+                    priced_effort = cur_effort
                 pre_rem = min(call_deadline, self.budget.deadline_monotonic - 5.0) - time.monotonic()
                 if pre_rem <= 5.0:
-                    logger.warning("Skipping LLM call: insufficient remaining time (%.1fs).", pre_rem)
-                    return CallOutcome(response=None, timed_out=False, error="insufficient_time")
+                    return skipped("insufficient_time", f"remaining={pre_rem:.1f}s")
 
                 req_payload: dict[str, Any] = {
                     "model": model,
@@ -365,9 +418,11 @@ class OpenAICompatClient:
 
                 sem_wait = max(1.0, pre_rem - 5.0)
                 if not self._acquire_inflight_slot(sem_wait):
-                    logger.warning("Skipping LLM call: inflight slot wait exceeded %.1fs.", sem_wait)
-                    return CallOutcome(response=None, timed_out=False, error="semaphore_timeout")
+                    return skipped("semaphore_timeout", f"wait_limit={sem_wait:.1f}s")
 
+                req_start = time.monotonic()
+                progress = _ResponseProgress()
+                read_sse = False
                 try:
                     effective_ceiling = min(hard_ceiling, self.budget.deadline_monotonic - 5.0)
                     effective_call_deadline = min(call_deadline, effective_ceiling)
@@ -379,18 +434,13 @@ class OpenAICompatClient:
                     )
                     req_timeout = min(base_timeout, remaining_after_queue)
                     if req_timeout <= 5.0:
-                        logger.warning(
-                            "Skipping LLM call after queue wait: insufficient remaining time (%.1fs).",
-                            req_timeout,
-                        )
-                        return CallOutcome(response=None, timed_out=False, error="insufficient_time")
+                        return skipped("insufficient_time", f"after_queue={req_timeout:.1f}s")
 
                     if use_stream:
                         sock_cap = 165.0 if cur_effort in {"high", "max"} else (110.0 if cur_effort == "medium" else 75.0)
                         sock_timeout = min(sock_cap, req_timeout)
                     else:
                         sock_timeout = req_timeout
-                    req_start = time.monotonic()
                     req_deadline = min(effective_call_deadline, req_start + req_timeout)
                     content_grace = min(15.0, max(0.0, effective_ceiling - req_deadline))
                     if cur_effort == "none":
@@ -409,16 +459,18 @@ class OpenAICompatClient:
                         if hasattr(resp, "headers") and resp.headers is not None:
                             ctype = str(resp.headers.get("Content-Type") or "").lower()
                         reasoning_chars = 0
-                        if use_stream and "text/event-stream" in ctype:
+                        read_sse = use_stream and "text/event-stream" in ctype
+                        if read_sse:
                             content, reasoning_chars, usage = _read_sse_stream(
                                 resp,
                                 deadline=req_deadline,
                                 content_grace_seconds=content_grace,
                                 max_empty_reasoning_chars=empty_reason_cap,
                                 empty_deadline_reserve_seconds=4.0,
+                                progress=progress,
                             )
                         else:
-                            raw_text = resp.read().decode("utf-8", errors="replace")
+                            raw_text = _read_response_text(resp, deadline=req_deadline, progress=progress)
                             if raw_text.lstrip().startswith("data:"):
                                 content, reasoning_chars, usage = _parse_sse_text(raw_text)
                             else:
@@ -452,17 +504,9 @@ class OpenAICompatClient:
                         self._channel_fail_counts.pop(model_key, None)
                     self._reset_timeout_streak(model)
                     self._record_inflight_success()
-                    logger.info(
-                        "LLM ok: role=%s model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
-                        role_tag,
-                        model,
-                        cur_effort,
-                        prompt_tokens,
-                        completion_tokens,
-                        reasoning_chars,
-                        len(content),
-                        latency_s,
-                        cost_cny,
+                    log_outcome(
+                        "ok", prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                        reasoning_chars=reasoning_chars, content_chars=len(content), latency_s=latency_s, cost_cny=cost_cny,
                     )
                     llm_resp = LLMResponse(
                         content=content,
@@ -477,6 +521,7 @@ class OpenAICompatClient:
                     )
                     return CallOutcome(response=llm_resp, timed_out=False, charged_cny=cost_cny)
                 except urllib.error.HTTPError as err:
+                    self._reset_timeout_streak(model)
                     status = err.code
                     raw_detail = ""
                     try:
@@ -504,19 +549,10 @@ class OpenAICompatClient:
                     )
                     if is_remote_budget_fuse:
                         self.budget.mark_remote_budget_exhausted()
-                        logger.warning(
-                            "Remote API budget exhausted (%s); fusing remaining LLM calls.",
-                            last_err,
-                        )
-                        return CallOutcome(response=None, timed_out=False, error=last_err)
+                        return failed(last_err)
                     if status == 429 and ("insufficient_quota" in detail_low or "quota_exceeded" in detail_low):
                         self._mark_provider_cooling(model, seconds=60.0)
-                        logger.warning(
-                            "Cooling model=%s for 60s after single-channel 429 quota error (%s)",
-                            model,
-                            last_err,
-                        )
-                        return CallOutcome(response=None, timed_out=False, error=last_err)
+                        return failed(last_err)
                     if use_stream and status in (400, 422) and ("stream" in detail_low or "include_usage" in detail_low):
                         if use_stream_opts:
                             use_stream_opts = False
@@ -529,13 +565,9 @@ class OpenAICompatClient:
                     if include_effort and status in (400, 422) and not _is_unsupported_model_error(status, raw_detail):
                         if "reasoning_effort" in detail_low or "reasoning" in detail_low:
                             self._record_unsupported_effort(model_key, cur_effort)
-                            with self._state_lock:
-                                unsup_now = set(self._unsupported_efforts.get(model_key, ()))
-                            if cur_effort in {"none", "medium", "high", "max"} and "low" not in unsup_now:
-                                cur_effort = "low"
-                            else:
+                            cur_effort, include_effort = self._request_effort(model, reasoning_effort)
+                            if not include_effort:
                                 self._mark_no_effort_model(model_key)
-                                include_effort = False
                             compat_switches += 1
                             continue
                         if status == 400 and cur_effort in {"medium", "high", "max"}:
@@ -543,7 +575,7 @@ class OpenAICompatClient:
                             cur_effort = "low"
                             compat_switches += 1
                             continue
-                    if status == 429:
+                    if status == 429 and _RATE_LIMIT_RE.search(raw_detail):
                         self._shrink_inflight_limit(raw_detail)
                     if status >= 500 or status == 429:
                         should_cool_provider = True
@@ -558,116 +590,69 @@ class OpenAICompatClient:
                             self._channel_fail_counts[model_key] = cnt
                         if cnt >= 2:
                             self._mark_provider_cooling(model, seconds=180.0)
-                            logger.warning(
-                                "Cooling model=%s for 180s after repeated channel failure (%s)",
-                                model,
-                                last_err,
-                            )
-                            return CallOutcome(response=None, timed_out=False, error=last_err)
+                            return failed(last_err)
                         if ever_ok:
                             self._mark_provider_cooling(model, seconds=15.0)
                     if 400 <= status < 500 and status != 429:
                         if _is_unsupported_model_error(status, raw_detail):
                             self.mark_model_unavailable(model_key)
-                            logger.warning(
-                                "Marking model=%s unavailable for remainder of run (%s)",
-                                model,
-                                last_err,
-                            )
+                        return failed(last_err)
+                except (OSError, ValueError, http.client.HTTPException) as err:
+                    last_err = f"{type(err).__name__}: {err}"
+                    read_err = err.reason if isinstance(err, urllib.error.URLError) else err
+                    timed_out = isinstance(read_err, TimeoutError)
+                    incomplete = isinstance(read_err, http.client.IncompleteRead)
+                    r_chars, c_chars = progress.reasoning_chars, progress.content_chars
+                    if isinstance(read_err, _SSEDeadlineError):
+                        r_chars, c_chars = read_err.reasoning_chars, read_err.content_chars
+                        last_err = f"TimeoutError: {read_err} (r_chars={r_chars}, c_chars={c_chars})"
+                    elif read_sse and incomplete and read_err.partial:
+                        partial_content, partial_reasoning, _ = _parse_sse_text(read_err.partial.decode("utf-8", errors="replace"))
+                        c_chars += len(partial_content)
+                        r_chars += partial_reasoning
+                    if timed_out or incomplete or r_chars or c_chars:
+                        obs_tokens = (r_chars + c_chars) // 3
+                        if timed_out:
+                            charged_out = max(400, obs_tokens) if obs_tokens else expected_out_tokens
+                            self._record_timeout_for_cooling(model)
                         else:
-                            logger.warning(
-                                "LLM request failed with non-retryable %s (model=%s, effort=%s)",
-                                last_err,
-                                model,
-                                cur_effort,
-                            )
-                        return CallOutcome(response=None, timed_out=False, error=last_err)
-                except _SSEDeadlineError as err:
-                    last_err = f"TimeoutError: {err} (r_chars={err.reasoning_chars}, c_chars={err.content_chars})"
-                    obs_tokens = (err.reasoning_chars + err.content_chars) // 3
-                    charged_out = max(400, obs_tokens) if obs_tokens > 0 else expected_out_tokens
-                    charged = self.budget.settle(
-                        reserved,
-                        model,
-                        approx_in_tokens,
-                        charged_out,
-                        scenario_name=scenario_name,
-                    )
-                    settled = True
-                    if "empty reasoning cap" not in str(err).lower():
-                        self._record_timeout_for_cooling(model, sse_empty_guard=(err.content_chars == 0))
-                    logger.warning(
-                        "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
-                        role_tag,
-                        model,
-                        charged,
-                        last_err,
-                    )
-                    return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
-                except TimeoutError as err:
-                    last_err = f"{type(err).__name__}: {err}"
-                    charged = self.budget.settle(
-                        reserved,
-                        model,
-                        approx_in_tokens,
-                        expected_out_tokens,
-                        scenario_name=scenario_name,
-                    )
-                    settled = True
-                    self._record_timeout_for_cooling(model)
-                    logger.warning(
-                        "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
-                        role_tag,
-                        model,
-                        charged,
-                        last_err,
-                    )
-                    return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
-                except (urllib.error.URLError, json.JSONDecodeError, OSError, http.client.HTTPException) as err:
-                    last_err = f"{type(err).__name__}: {err}"
-                    if isinstance(err, (urllib.error.URLError, OSError, http.client.HTTPException)):
-                        should_cool_provider = True
-                    if isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError):
+                            charged_out = max(1, obs_tokens)
+                            self._reset_timeout_streak(model)
+                            if isinstance(read_err, (OSError, http.client.HTTPException)):
+                                self._mark_provider_cooling(model)
                         charged = self.budget.settle(
-                            reserved,
-                            model,
-                            approx_in_tokens,
-                            expected_out_tokens,
-                            scenario_name=scenario_name,
+                            reserved, model, approx_in_tokens, charged_out, scenario_name=scenario_name,
                         )
                         settled = True
-                        self._record_timeout_for_cooling(model)
-                        logger.warning(
-                            "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
-                            role_tag,
-                            model,
-                            charged,
-                            last_err,
+                        log_outcome(
+                            "timeout" if timed_out else "error", prompt_tokens=approx_in_tokens, completion_tokens=charged_out,
+                            reasoning_chars=r_chars, content_chars=c_chars, latency_s=time.monotonic() - req_start,
+                            cost_cny=charged, error=last_err,
                         )
-                        return CallOutcome(response=None, timed_out=True, error=last_err, charged_cny=charged)
+                        return CallOutcome(response=None, timed_out=timed_out, error=last_err, charged_cny=charged)
+                    self._reset_timeout_streak(model)
+                    if isinstance(err, (OSError, http.client.HTTPException)):
+                        should_cool_provider = True
                 finally:
                     self._release_inflight_slot()
 
                 if retry_count < self.max_retries:
                     if self.budget.is_hard_fused():
-                        logger.warning("Aborting LLM retry: global hard fuse reached.")
                         break
                     backoff = min(12.0, 1.8 * (2**retry_count) + random.uniform(0.2, 1.1))
                     rem_before_sleep = min(call_deadline, self.budget.deadline_monotonic - 5.0) - time.monotonic()
                     if rem_before_sleep <= backoff + 6.0:
-                        logger.warning("Aborting LLM retry: insufficient remaining time (%.1fs).", rem_before_sleep)
                         break
-                    logger.info("Retrying LLM call (%d/%d) after %s", retry_count + 1, self.max_retries, last_err)
+                    logger.info("LLM retry: scen=%s role=%s model=%s attempt=%d/%d", scenario_tag, role_tag, model, retry_count + 1, self.max_retries)
                     time.sleep(backoff)
                 retry_count += 1
 
             if should_cool_provider:
                 self._mark_provider_cooling(model)
-            logger.warning("LLM call failed after retries (model=%s, err=%s)", model, last_err)
-            return CallOutcome(response=None, timed_out=False, error=last_err)
+            return failed(last_err)
         finally:
-            if not settled:
-                self.budget.release(reserved)
+            if not settled and reserved is not None:
+                self.budget.release(reserved, scenario_name=scenario_name)
 
 
 def _resolve_completion_tokens(
@@ -714,7 +699,44 @@ def _set_stream_socket_timeout(resp: Any, timeout_s: float) -> None:
     settimeout = getattr(sock, "settimeout", None)
     if callable(settimeout):
         with contextlib.suppress(AttributeError, OSError, TypeError, ValueError):
-            settimeout(max(1.0, float(timeout_s)))
+            settimeout(max(0.001, float(timeout_s)))
+
+
+def _read_response_text(resp: Any, *, deadline: float, progress: _ResponseProgress) -> str:
+    # HTTPResponse.read1 returns after at most one underlying read instead of waiting to fill the buffer.
+    read_chunk = getattr(resp, "read1", resp.read)
+    body = bytearray()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Response body exceeded request deadline")
+            _set_stream_socket_timeout(resp, remaining)
+            try:
+                chunk = read_chunk(65536)
+            except TypeError:
+                chunk = read_chunk()
+                body.extend(chunk)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Response body exceeded request deadline")
+                break
+            body.extend(chunk)
+            if time.monotonic() > deadline:
+                raise TimeoutError("Response body exceeded request deadline")
+            if not chunk:
+                # Bounded HTTPResponse reads can return EOF without raising for a short Content-Length.
+                missing = getattr(resp, "length", None)
+                if isinstance(missing, int) and missing > 0:
+                    raise http.client.IncompleteRead(b"", missing)
+                break
+    except http.client.IncompleteRead as err:
+        body.extend(err.partial)
+        raise
+    finally:
+        text = body.decode("utf-8", errors="replace")
+        # Until the JSON is complete, the received character count is a conservative usage proxy.
+        progress.content_chars = len(text)
+    return text
 
 
 def _parse_sse_text(raw_text: str) -> tuple[str, int, dict[str, Any]]:
@@ -734,6 +756,8 @@ def _parse_sse_text(raw_text: str) -> tuple[str, int, dict[str, Any]]:
             chunk = json.loads(payload_str)
         except json.JSONDecodeError:
             continue
+        if not isinstance(chunk, dict):
+            continue
         if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
             usage = chunk["usage"]
         text, r_len = _extract_delta_pieces(chunk)
@@ -750,22 +774,23 @@ def _read_sse_stream(
     content_grace_seconds: float = 30.0,
     max_empty_reasoning_chars: int | None = None,
     empty_deadline_reserve_seconds: float = 0.0,
+    progress: _ResponseProgress | None = None,
 ) -> tuple[str, int, dict[str, Any]]:
     parts: list[str] = []
-    reasoning_chars = 0
-    content_chars = 0
+    if progress is None:
+        progress = _ResponseProgress()
     usage: dict[str, Any] = {}
     _set_stream_socket_timeout(resp, deadline - time.monotonic())
     last_sock_update = time.monotonic()
     last_had_content = False
     for raw_line in resp:
         now = time.monotonic()
-        effective_deadline = deadline + content_grace_seconds if content_chars > 0 else deadline
+        effective_deadline = deadline + content_grace_seconds if progress.content_chars > 0 else deadline
         if now > effective_deadline:
             raise _SSEDeadlineError(
                 "SSE stream exceeded request deadline",
-                reasoning_chars=reasoning_chars,
-                content_chars=content_chars,
+                reasoning_chars=progress.reasoning_chars,
+                content_chars=progress.content_chars,
             )
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line.startswith("data:"):
@@ -779,38 +804,40 @@ def _read_sse_stream(
             chunk = json.loads(payload_str)
         except json.JSONDecodeError:
             continue
+        if not isinstance(chunk, dict):
+            continue
         if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
             usage = chunk["usage"]
         text, r_len = _extract_delta_pieces(chunk)
         if text:
             parts.append(text)
-            content_chars += len(text)
-        reasoning_chars += r_len
-        if content_chars == 0:
-            if max_empty_reasoning_chars is not None and reasoning_chars >= max_empty_reasoning_chars:
+            progress.content_chars += len(text)
+        progress.reasoning_chars += r_len
+        if progress.content_chars == 0:
+            if max_empty_reasoning_chars is not None and progress.reasoning_chars >= max_empty_reasoning_chars:
                 raise _SSEDeadlineError(
                     "SSE stream exceeded empty reasoning cap",
-                    reasoning_chars=reasoning_chars,
-                    content_chars=content_chars,
+                    reasoning_chars=progress.reasoning_chars,
+                    content_chars=progress.content_chars,
                 )
             if (
                 empty_deadline_reserve_seconds > 0.0
-                and reasoning_chars >= 6000
+                and progress.reasoning_chars >= 6000
                 and (deadline - time.monotonic()) < empty_deadline_reserve_seconds
             ):
                 raise _SSEDeadlineError(
                     "SSE stream reached empty-content deadline guard",
-                    reasoning_chars=reasoning_chars,
-                    content_chars=content_chars,
+                    reasoning_chars=progress.reasoning_chars,
+                    content_chars=progress.content_chars,
                 )
-        has_content_now = content_chars > 0
+        has_content_now = progress.content_chars > 0
         now_after = time.monotonic()
         if (has_content_now and not last_had_content) or (now_after - last_sock_update >= 3.0):
             next_deadline = deadline + content_grace_seconds if has_content_now else deadline
             _set_stream_socket_timeout(resp, next_deadline - now_after)
             last_sock_update = now_after
             last_had_content = has_content_now
-    return "".join(parts), reasoning_chars, usage
+    return "".join(parts), progress.reasoning_chars, usage
 
 
 def strip_thinking_tags(text: str) -> str:

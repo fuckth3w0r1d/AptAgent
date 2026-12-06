@@ -1,277 +1,302 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from collections.abc import Iterable
+from copy import copy
+from dataclasses import replace
 
 from submission_agent.context.assembler import build_ta_specialist_messages
-from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, model_family
+from submission_agent.env.models import cluster_core_ids
+from submission_agent.llm.catalog import get_model_spec
+from submission_agent.llm.router import FAMILY_DEEPSEEK, FAMILY_GLM, FAMILY_HY4, StructuredCallResult, model_family
 from submission_agent.orchestration.cluster_selection import run_parallel_slots
-from submission_agent.orchestration.state import InvestigationState
-from submission_agent.orchestration.ta_calibrator import (
-    aggregate_voted_tactics,
-    build_deterministic_tactics,
-    needs_ta_tiebreak,
-)
+from submission_agent.orchestration.state import InvestigationState, call_failure_status
+from submission_agent.orchestration.ta_calibrator import aggregate_voted_tactics, needs_ta_tiebreak
+from submission_agent.parsers.index_loader import load_valid_id_set
+from submission_agent.schema import normalize_cluster_id
 from submission_agent.utils.logging_utils import get_logger
+from submission_agent.validation import DEFAULT_TA_EVIDENCE_LIMIT, VALID_ATTACK_V19_TACTICS
 
 logger = get_logger("aptagent.orchestration.ta_attribute")
+
+_DS_SLOT = ("deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash", "hy4")
+_STRONG_GLM_SLOT = ("glm-5.3", "hy4", "deepseek-v4.1-flash")
+_TA_SLOTS = (_DS_SLOT, _STRONG_GLM_SLOT, ("hy4", "hy4-flash"), _DS_SLOT, _DS_SLOT)
+
+
+def grounded_ta_ids(state: InvestigationState, candidates: Iterable[str]) -> list[str]:
+    """Validate physical IDs against the scenario index and hydrate their events."""
+    graph = state.graph
+    if graph is None:
+        return []
+    # A standalone, in-memory graph has no file-backed index. At runtime the
+    # scenario index is authoritative, including when a prebuilt graph is used.
+    index_path = state.ctx.index_path if state.ctx.index_path.is_file() else graph.index_path
+    indexed: set[str] | None = None
+    if index_path is not None:
+        try:
+            indexed = load_valid_id_set(index_path)
+        except (OSError, ValueError) as err:
+            logger.warning("[%s] Unable to validate TA evidence against the scenario index: %s", graph.scenario_name, err)
+            return []
+    eligible = [pid for pid in candidates if pid and (indexed is None or pid in indexed)]
+    missing = [pid for pid in eligible if pid not in graph.events and graph.store.has_pid(pid)]
+    if missing:
+        graph.events.update(graph.store.hydrate_events(missing))
+    return [pid for pid in eligible if (ev := graph.events.get(pid)) is not None and ev.physical_id == pid]
+
+
+def build_ta_candidate_pool(state: InvestigationState) -> list[str]:
+    """Collect adjudicated episode witnesses before the physical submission cap."""
+    graph = state.graph
+    if (
+        graph is None
+        or not state.final_confirmed_ids
+        or state.node_outcomes.get("adjudicate") == "verified_benign"
+        or (state.final_prediction is not None and not state.final_prediction.physical_id_set)
+    ):
+        return []
+
+    clusters = [
+        c for selected in state.final_clusters
+        if (c := graph.get_cluster(selected.cluster_id)) is not None
+    ]
+    accepted_cids = {c.cluster_id for c in clusters}
+    cited_pids: set[str] = set()
+    if state.basket is not None:
+        citations = [
+            alias for hypothesis in state.ledger.hypotheses
+            if any(normalize_cluster_id(cid) in accepted_cids for cid in hypothesis.cluster_ids)
+            for alias in hypothesis.core_aliases
+        ]
+        citations.extend(link.evidence_alias for link in state.ledger.causal_links)
+        cited_pids = {pid for alias in citations if (pid := state.basket.resolve_alias(alias))}
+
+    ordered = dict.fromkeys(state.final_confirmed_ids + state.expanded_extra)
+    for cluster in clusters:
+        ordered.update(dict.fromkeys(cluster_core_ids(cluster)))
+        ambient = set(cluster.ambient_ids)
+        for pid in cluster.event_ids:
+            if (
+                pid not in ambient
+                or pid in cited_pids
+                or any(hit.score >= 0.88 and hit.primary_tactic for hit in graph.rule_hits_by_id.get(pid, ()))
+            ):
+                ordered[pid] = None
+
+    eligible = grounded_ta_ids(state, (pid for pid in ordered if pid not in state.excluded_pids))
+    pruned_hosts = {graph.resolve_host_name(host) for host in state.cohesion_pruned_hosts}
+    grounded: list[str] = []
+    for pid in eligible:
+        ev = graph.events[pid]
+        if pruned_hosts:
+            if graph.resolve_host_name(ev.host) in pruned_hosts:
+                continue
+            if graph.is_sensor_host(ev.host):
+                touched = {graph.resolve_host_name(h) for h in graph._sensor_event_endpoint_hosts(ev)}
+                if touched and touched <= pruned_hosts:
+                    continue
+        grounded.append(pid)
+    return grounded if set(state.final_confirmed_ids).intersection(grounded) else []
+
+
+def _run_ta_panel(
+    state: InvestigationState,
+    candidate_ids: list[str],
+    thresholds: dict[str, float],
+) -> tuple[list[StructuredCallResult], int, bool]:
+    graph, router, basket, toolbox = state.graph, state.router, state.basket, state.toolbox
+    if (
+        graph is None or router is None or basket is None or toolbox is None
+        or not state.can_use_llm or state.remaining_seconds() < 10.0
+    ):
+        return [], 0, False
+
+    count = {1: 5, 2: 3, 3: 2, 4: 1}[state.tier]
+    strong = state.tier <= 2
+    slots = _TA_SLOTS if strong else (_DS_SLOT, ("hy4-flash", "glm-5.3-flash"))
+    panel = router.pick_diverse_panel("ta_specialist", count=count, strong_tier=strong, slot_preferences=slots)
+    if not panel:
+        return [], count, False
+    slot_routers = {}
+    if strong and len(panel) > 1:
+        # Share provider health and usage accounting while constraining every
+        # model switch for this slot, including budget and provider retries.
+        strong_router = copy(router)
+        strong_router.available_models = [
+            model for model in router.available_models if get_model_spec(model).name in _STRONG_GLM_SLOT
+        ]
+        slot_routers[1] = strong_router
+        panel[1] = strong_router.pick_model("ta_specialist", preferred_order=_STRONG_GLM_SLOT) or ""
+
+    prop = state.proposal
+    objective_summary = state.ledger.render_objective_summary()
+    views: dict[bool, tuple[list[dict[str, str]], set[str]]] = {}
+    for include_draft in ((True, False) if len(panel) > 1 else (True,)):
+        aliases: set[str] = set()
+        messages = build_ta_specialist_messages(
+            graph=graph,
+            basket=basket,
+            confirmed_ids=candidate_ids,
+            attack_summary=prop.attack_summary if prop else "",
+            draft_tactics=prop.draft_tactics if prop else [],
+            include_draft=include_draft,
+            pid_to_clusters=toolbox.pid_to_clusters,
+            ledger_summary=objective_summary,
+            max_events=120,
+            shown_aliases=aliases,
+        )
+        views[include_draft] = messages, aliases
+
+    def estimate(idx: int, model: str) -> float:
+        messages, _ = views[idx % 2 == 0]
+        effort, tokens = router.resolve_effort_and_tokens("ta_specialist", model, effort_override="low")
+        return router.estimate_call_cost(model, messages, effort=effort, max_tokens=tokens)
+
+    def call(
+        idx: int, model: str, budget: float, role: str, deadline: float, other_families: set[str]
+    ) -> StructuredCallResult:
+        messages, aliases = views[idx % 2 == 0]
+        result = state.call_model(
+            router=slot_routers.get(idx, router),
+            role="ta_specialist",
+            log_role=role,
+            model=model,
+            messages=messages,
+            effort_override="low",
+            scenario_budget_remaining_cny=budget,
+            max_wait_seconds=65.0,
+            deadline=deadline,
+            scenario_name=graph.scenario_name,
+            valid_aliases=aliases,
+            allow_fallback=True,
+            allow_repair=True,
+            exclude_families=other_families or None,
+            strong_tier=strong,
+        )
+        if not result.model:
+            result = replace(result, model=(result.response.model if result.response else "") or model)
+        logger.info(
+            "[%s] %s slot=%d model=%s effort=low draft=%s cap=%.4f cost=%.4f outcome=%s",
+            graph.scenario_name, role, idx + 1, model, idx % 2 == 0, budget, result.cost_cny,
+            "ok" if result.ok else call_failure_status(result),
+        )
+        return result
+
+    admitted = state.plan_model_panel(
+        "ta_specialist", panel, estimate, core_slots=min(count, 3), slot_routers=slot_routers,
+    )
+    active_families = {model_family(model) for _, model, _ in admitted} - {"other"}
+    deadline = time.monotonic() + min(100.0, state.remaining_seconds())
+
+    def primary(slot: int) -> StructuredCallResult:
+        idx, model, cap = admitted[slot]
+        return call(idx, model, cap, "ta_specialist", deadline, active_families - {model_family(model)})
+
+    results = run_parallel_slots(
+        len(admitted), primary, default_on_error=StructuredCallResult(ok=False, error="TA panel call failed")
+    )
+    valid = [r for r in results if r.ok and r.data.get("tactics") is not None]
+    families = [model_family(r.model) for r in valid]
+    actual_families = set(families) - {"other"}
+    if len(admitted) >= 3:
+        need_tiebreak = len(valid) < 2 or len(actual_families) < 2
+    else:
+        need_tiebreak = len(admitted) == 2 and needs_ta_tiebreak(
+            [r.data["tactics"] for r in valid],
+            sample_families=families,
+            alias_to_pid=basket.alias_to_pid,
+            confirmed_ids=candidate_ids,
+            events_by_id=graph.events,
+            rule_hits_by_id=graph.rule_hits_by_id,
+            **thresholds,
+        )
+    if not need_tiebreak or state.remaining_seconds() < 25.0:
+        return results, count, False
+
+    family_order = [FAMILY_HY4, FAMILY_GLM, FAMILY_DEEPSEEK]
+    family_order.sort(key=lambda family: family in actual_families)
+    missing_families = set(family_order) - actual_families
+    tie_panel = router.pick_diverse_panel(
+        "ta_specialist", count=1, strong_tier=strong, family_sequence=family_order,
+        exclude_families=actual_families if missing_families else None,
+    )
+    if tie_panel:
+        idx, model = len(panel), tie_panel[0]
+        if model.lower().rsplit("/", 1)[-1] == "glm-5.3" and any(
+            primary_model.lower().rsplit("/", 1)[-1] == "glm-5.3" for _, primary_model, _ in admitted
+        ):
+            model = router.pick_fallback_model("ta_specialist", model, strong_tier=False)
+            if not model:
+                return results, count, False
+        if len(valid) >= 2 and len(actual_families) == 1 and model_family(model) in actual_families:
+            return results, count, False
+        budget, = state.plan_panel_budgets([estimate(idx, model)])
+        if budget > 0.0:
+            deadline = time.monotonic() + min(65.0, state.remaining_seconds())
+            results.append(call(idx, model, budget, "ta_tiebreak", deadline, actual_families - {model_family(model)}))
+            return results, count, True
+    return results, count, False
 
 
 def ta_attribute_node(state: InvestigationState) -> InvestigationState:
     state.refresh_tier()
+    candidate_ids = build_ta_candidate_pool(state)
     graph = state.graph
-    basket = state.basket
-    toolbox = state.toolbox
-    router = state.router
-    if graph is None or basket is None or toolbox is None or not state.final_confirmed_ids:
+    if not candidate_ids or graph is None:
+        state.ta_map = {}
+        benign = state.node_outcomes.get("adjudicate") == "verified_benign"
+        state.node_outcomes["ta_attribute"] = "verified_benign" if benign else "unsupported"
+        state.ta_meta = {"ta_source": "empty", "ta_candidate_count": 0}
         return state
 
-    out_cfg = state.ctx.config.output
-    min_hp = float(out_cfg.get("min_high_prior_ta_confidence", 0.60))
-    min_gen = float(out_cfg.get("min_general_ta_confidence", 0.72))
-    min_unanch = float(out_cfg.get("min_unanchored_ta_confidence", 0.80))
-
-    attack_summary = state.proposal.attack_summary if state.proposal is not None else ""
-    confirmed_ids = state.final_confirmed_ids
-
-    rem_s = state.remaining_seconds()
-    rem_b = state.remaining_budget()
-    slot_prefs: list[list[str]] = []
-    fast_eff_override: str | None = None
-    if router is None or not state.can_use_llm:
-        primary_count = 0
-        use_strong = False
-    elif state.tier == 1 and rem_b >= 0.22 and rem_s >= 55.0:
-        primary_count = 5
-        use_strong = True
-        slot_prefs = [
-            ["deepseek-v4.1-flash"],
-            ["glm-5.3", "glm-5.3-flash"],
-            ["hy4", "hy4-flash"],
-            ["deepseek-v4.1-flash"],
-            (
-                ["hy4", "glm-5.3", "glm-5.3-flash"]
-                if (len(confirmed_ids) > 85 or rem_b < 0.35)
-                else ["glm-5.3", "hy4", "glm-5.3-flash"]
-            ),
-        ]
-    elif rem_s >= 40.0 and rem_b >= 0.06:
-        primary_count = 3
-        use_strong = state.tier <= 2 and rem_b >= 0.12
-        slot_prefs = [
-            ["deepseek-v4.1-flash"],
-            ["glm-5.3", "hy4", "glm-5.3-flash"],
-            ["hy4", "glm-5.3-flash"],
-        ]
-    elif rem_s >= 18.0 and rem_b >= 0.025:
-        primary_count = 2
-        use_strong = False
-        slot_prefs = [["deepseek-v4.1-flash"], ["hy4", "hy4-flash"]]
-        if rem_s < 32.0:
-            fast_eff_override = "none"
-    elif rem_s >= 10.0 and rem_b >= 0.010:
-        primary_count = 1
-        use_strong = False
-        slot_prefs = [["deepseek-v4.1-flash", "hy4"]]
-        fast_eff_override = "none"
-    else:
-        primary_count = 0
-        use_strong = False
-
-    sample_outputs: list[Any] = []
-    sample_families: list[str] = []
-    tiebreak_ran = False
-
-    if primary_count >= 1 and router is not None:
-        objective_context = state.ledger.render_objective_summary()
-        ta_msgs = build_ta_specialist_messages(
-            graph=graph,
-            basket=basket,
-            confirmed_ids=confirmed_ids,
-            attack_summary=attack_summary,
-            pid_to_clusters=toolbox.pid_to_clusters,
-            ledger_summary=objective_context,
-            max_events=150,
-        )
-
-        primary_panel = router.pick_diverse_panel(
-            "ta_specialist",
-            count=primary_count,
-            strong_tier=use_strong,
-            slot_preferences=slot_prefs or None,
-        )
-        valid_aliases = set(basket.alias_to_pid.keys())
-        stage_deadline = min(
-            state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-            time.monotonic() + 100.0,
-        )
-
-        def _run_ta_call(
-            mdl: str | None,
-            *,
-            eff_override: str | None,
-            log_role: str,
-            call_deadline: float,
-            exclude_families: set[str] | None = None,
-        ) -> tuple[Any, str]:
-            if mdl:
-                eff_val, max_toks = router.resolve_effort_and_tokens(
-                    "ta_specialist",
-                    mdl,
-                    effort_override=eff_override,
-                )
-                est_c = router.estimate_call_cost(mdl, ta_msgs, effort=eff_val, max_tokens=max_toks)
-            else:
-                est_c = 0.03
-            slot_reserve = state.reserve_up_to(est_c)
-            try:
-                res = router.call_structured(
-                    role="ta_specialist",
-                    log_role=log_role,
-                    messages=ta_msgs,
-                    model=mdl,
-                    effort_override=eff_override,
-                    max_tokens_override=None,
-                    scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
-                    max_wait_seconds=65.0,
-                    deadline=call_deadline,
-                    scenario_name=graph.scenario_name,
-                    valid_aliases=valid_aliases,
-                    allow_fallback=True,
-                    allow_repair=True,
-                    exclude_families=exclude_families,
-                    strong_tier=use_strong,
-                )
-                state.record_llm_usage(
-                    res.cost_cny,
-                    calls=1 if res.response is not None else 0,
-                    released_reservation=slot_reserve,
-                )
-                if res.ok and isinstance(res.data, dict) and res.data.get("tactics") is not None:
-                    used_fam = model_family(res.model or mdl or "")
-                    return res.data.get("tactics"), used_fam
-                return None, ""
-            except Exception:
-                state.release_scenario_budget(slot_reserve)
-                raise
-
-        def _primary_slot(idx: int) -> tuple[Any, str]:
-            mdl = primary_panel[idx] if idx < len(primary_panel) else None
-            my_fam = model_family(mdl or "") if mdl else ""
-            other_fams = (
-                {
-                    model_family(m)
-                    for i, m in enumerate(primary_panel)
-                    if i != idx and m and model_family(m) != "other" and model_family(m) != my_fam
-                }
-                if primary_count <= 3
-                else set()
-            )
-            return _run_ta_call(
-                mdl,
-                eff_override=fast_eff_override,
-                log_role="ta_specialist",
-                call_deadline=stage_deadline,
-                exclude_families=other_fams or None,
-            )
-
-        raw_outs = run_parallel_slots(primary_count, _primary_slot, default_on_error=(None, ""))
-        for val, fam in raw_outs:
-            if val is not None:
-                sample_outputs.append(val)
-                sample_families.append(fam)
-
-        distinct_valid_fams = len({f for f in sample_families if f and f != "other"})
-        if primary_count >= 3:
-            need_tiebreak = len(sample_outputs) < 2 or distinct_valid_fams < 2
-        else:
-            need_tiebreak = primary_count >= 2 and needs_ta_tiebreak(
-                sample_outputs,
-                sample_families=sample_families,
-                alias_to_pid=basket.alias_to_pid,
-                confirmed_ids=confirmed_ids,
-                events_by_id=graph.events,
-                rule_hits_by_id=graph.rule_hits_by_id,
-                min_high_prior_conf=min_hp,
-                min_general_conf=min_gen,
-                min_unanchored_conf=min_unanch,
-            )
-
-        if need_tiebreak and state.remaining_seconds() >= 25.0 and state.remaining_budget() >= 0.02:
-            used_ta_fams = {f for f in sample_families if f and f != "other"}
-            base_tb_seq = [FAMILY_HY4, FAMILY_GLM, FAMILY_DEEPSEEK]
-            tb_fam_seq = [f for f in base_tb_seq if f not in used_ta_fams] + [
-                f for f in base_tb_seq if f in used_ta_fams
-            ]
-            tb_excl_fams = used_ta_fams if len(used_ta_fams) < 3 else None
-            tb_panel = router.pick_diverse_panel(
-                "ta_specialist",
-                count=1,
-                strong_tier=use_strong,
-                family_sequence=tb_fam_seq,
-                exclude_families=tb_excl_fams,
-            )
-            if not tb_panel and len(sample_outputs) < 2:
-                tb_panel = router.pick_diverse_panel(
-                    "ta_specialist",
-                    count=1,
-                    strong_tier=use_strong,
-                    family_sequence=tb_fam_seq,
-                )
-            tb_model = tb_panel[0] if tb_panel else None
-            if tb_model:
-                tb_deadline = (
-                    min(state.scenario_deadline, time.monotonic() + 65.0)
-                    if state.scenario_deadline is not None
-                    else time.monotonic() + 65.0
-                )
-                tb_val, tb_fam = _run_ta_call(
-                    tb_model,
-                    eff_override=None,
-                    log_role="ta_tiebreak",
-                    call_deadline=tb_deadline,
-                    exclude_families=tb_excl_fams,
-                )
-                tiebreak_ran = True
-                if tb_val is not None:
-                    sample_outputs.append(tb_val)
-                    sample_families.append(tb_fam)
-
-    pid_to_cluster = {
-        pid: cids[0]
-        for pid, cids in toolbox.pid_to_clusters.items()
-        if cids
+    cfg = state.ctx.config.output
+    thresholds = {
+        "min_high_prior_conf": float(cfg.get("min_high_prior_ta_confidence", 0.60)),
+        "min_general_conf": float(cfg.get("min_general_ta_confidence", 0.72)),
+        "min_unanchored_conf": float(cfg.get("min_unanchored_ta_confidence", 0.80)),
     }
-    if sample_outputs:
-        ta_map = aggregate_voted_tactics(
-            sample_outputs,
-            alias_to_pid=basket.alias_to_pid,
-            confirmed_ids=confirmed_ids,
-            events_by_id=graph.events,
-            rule_hits_by_id=graph.rule_hits_by_id,
-            ta_evidence_limit=state.ta_limit,
-            min_high_prior_conf=min_hp,
-            min_general_conf=min_gen,
-            min_unanchored_conf=min_unanch,
-            pid_to_cluster=pid_to_cluster,
-            sample_families=sample_families,
-        )
-        ta_source = f"panel_{len(sample_outputs)}of{primary_count + (1 if tiebreak_ran else 0)}"
-    else:
-        ta_map = build_deterministic_tactics(
-            confirmed_ids,
-            events_by_id=graph.events,
-            rule_hits_by_id=graph.rule_hits_by_id,
-            ta_evidence_limit=state.ta_limit,
-            pid_to_cluster=pid_to_cluster,
-        )
-        ta_source = "deterministic_fallback"
-
-    final_set = set(confirmed_ids)
-    ta_map = {ta: [pid for pid in pids if pid in final_set] for ta, pids in ta_map.items()}
-    ta_map = {ta: pids for ta, pids in ta_map.items() if pids}
-
-    state.ta_map = ta_map
-    state.ta_meta = {"ta_source": ta_source, "ta_tiebreak": tiebreak_ran}
-    logger.info("[%s] TAAttribute source=%s tactics=%s", graph.scenario_name, ta_source, sorted(ta_map))
+    results, requested, tiebreak = _run_ta_panel(state, candidate_ids, thresholds)
+    valid = [r for r in results if r.ok and r.data.get("tactics") is not None]
+    evidence_clusters = {c.cluster_id for c in state.final_clusters}
+    pid_to_cluster = {}
+    if state.toolbox is not None:
+        for pid in candidate_ids:
+            cids = state.toolbox.pid_to_clusters.get(pid, [])
+            if cids:
+                pid_to_cluster[pid] = next((cid for cid in cids if cid in evidence_clusters), cids[0])
+    state.ta_map = aggregate_voted_tactics(
+        [r.data["tactics"] for r in valid],
+        sample_families=[model_family(r.model) for r in valid],
+        alias_to_pid=state.basket.alias_to_pid if state.basket is not None else {},
+        confirmed_ids=candidate_ids,
+        events_by_id=graph.events,
+        rule_hits_by_id=graph.rule_hits_by_id,
+        ta_evidence_limit=state.ta_limit,
+        pid_to_cluster=pid_to_cluster,
+        **thresholds,
+    )
+    source = f"panel_{len(valid)}of{len(results)}" if valid else "deterministic_fallback"
+    outcome = "attack" if state.ta_map else "unsupported"
+    if results and not valid:
+        failures = {call_failure_status(r) for r in results}
+        outcome = next((s for s in ("provider_failed", "timed_out") if s in failures), "unsupported")
+    elif state.can_use_llm and not results:
+        outcome = "timed_out" if state.remaining_seconds() < 10.0 else "unsupported"
+    if outcome in {"provider_failed", "timed_out"} and state.checkpoint_prediction is not None:
+        eligible = set(candidate_ids)
+        limit = min(state.ta_limit, DEFAULT_TA_EVIDENCE_LIMIT)
+        for ta, prior_ids in state.checkpoint_prediction.ta_physical_ids.items():
+            if ta not in VALID_ATTACK_V19_TACTICS or limit <= 0:
+                continue
+            retained = [p for p in prior_ids if p in eligible]
+            if retained:
+                current = state.ta_map.get(ta, [])
+                state.ta_map[ta] = list(dict.fromkeys(current + retained))[:limit]
+    state.node_outcomes["ta_attribute"] = outcome
+    state.ta_meta = {
+        "ta_source": source, "ta_tiebreak": tiebreak, "ta_candidate_count": len(candidate_ids),
+        "ta_panel_requested": requested, "ta_panel_admitted": len(results) - int(tiebreak),
+    }
+    logger.info("[%s] TAAttribute source=%s tactics=%s", graph.scenario_name, source, sorted(state.ta_map))
     return state

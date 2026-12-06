@@ -135,7 +135,7 @@ class TestLLMCatalogAndBudget(unittest.TestCase):
             available_models=["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"],
         )
         self.assertEqual(router.pick_model("triage"), "hy4-flash")
-        self.assertEqual(calibrate_max_tokens("low", 3072), 3072)
+        self.assertEqual(calibrate_max_tokens("low", 3072), 4096)
         self.assertGreaterEqual(calibrate_max_tokens("medium", 3072), 6144)
 
         client._provider_cooldown_until.clear()

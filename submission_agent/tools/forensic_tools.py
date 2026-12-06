@@ -1137,6 +1137,7 @@ class ForensicToolbox:
         pid = self.basket.resolve_alias(alias)
         if not pid:
             return f"read_event_detail({alias!r}): unknown alias.", 0, 0
+        alias = self.basket.pid_to_alias[pid]
         cap = max(400, min(4000, int(max_chars)))
         raw_text = self.graph.store.read_raw_record(pid, max_chars=cap)
         ev = self.graph.events.get(pid)

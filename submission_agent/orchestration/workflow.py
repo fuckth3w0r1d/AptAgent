@@ -20,15 +20,18 @@ def _route_after_build_env(state: InvestigationState) -> str:
         return "finalize"
     if state.graph is not None and not state.graph.clusters:
         return "blindspot_audit"
-    state.triage_fast_skipped = False
     return "triage"
 
 
 def _route_after_triage(state: InvestigationState) -> str:
     if state.triage.status in {"benign", "empty_clusters"}:
         return "blindspot_audit"
-    if state.triage.status == "failed":
-        return "finalize"
+    if state.triage.status in {"provider_failed", "timed_out", "unsupported"}:
+        if (
+            not state.can_use_llm or state.remaining_seconds() <= 16.0 or state.budget_before_decision() < 0.01
+            or state.router is None or state.router.pick_model("investigator") is None
+        ):
+            return "finalize"
     return "investigate"
 
 
@@ -63,8 +66,12 @@ def _should_abort_to_finalize(state: InvestigationState, next_node: str) -> bool
     if next_node in {"build_env", "finalize"}:
         return False
     if state.ctx.budget.is_hard_fused():
+        state.node_outcomes[next_node] = "unsupported"
         return True
-    return state.remaining_seconds() < 12.0
+    if state.remaining_seconds() < 12.0:
+        state.node_outcomes[next_node] = "timed_out"
+        return True
+    return False
 
 
 def build_investigation_graph() -> StateGraph[InvestigationState]:
@@ -95,7 +102,7 @@ def build_investigation_graph() -> StateGraph[InvestigationState]:
 def run_scenario_workflow(ctx: ScenarioRunContext) -> tuple[ScenarioPrediction, GraphRunResult[InvestigationState]]:
     state = InvestigationState(ctx=ctx)
     workflow = build_investigation_graph()
-    result = workflow.run(state, max_steps=20, should_abort=_should_abort_to_finalize)
+    result = workflow.run(state, max_steps=20, should_abort=_should_abort_to_finalize, outcomes=state.node_outcomes)
     pred = result.state.final_prediction
     if pred is None:
         pred = result.state.checkpoint_prediction or ScenarioPrediction(

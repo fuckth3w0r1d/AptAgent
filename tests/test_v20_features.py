@@ -193,7 +193,7 @@ def _make_state(
 
 class TestV20Features(unittest.TestCase):
     def test_defense1_baseline_21_scenario_monotonic_and_prior_archive(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
         tpl_h = hash_template("v20_grid_template")
         lcnt_grid = (1, 2, 3, 5, 8, 12, 16, 25, 30, 40)
         for avg_other in (1, 2, 4):
@@ -241,6 +241,8 @@ class TestV20Features(unittest.TestCase):
             modality_online_df={"sysmon": 21},
             per_scenario_modalities={"sc0": {"sysmon"}},
         )
+        self.assertTrue(bl_sup.should_suppress_rule("sc0", tpl_h, source_family="sysmon"))
+        bl_sup.prior_df[tpl_h] = 1
         self.assertFalse(bl_sup.should_suppress_rule("sc0", tpl_h, source_family="sysmon"))
 
         bl_sup_hit = CrossScenarioBaseline(
@@ -278,7 +280,7 @@ class TestV20Features(unittest.TestCase):
             modality_online_df={"_proc": 21, "sysmon": 21},
             per_scenario_modalities={"sc0": {"sysmon"}},
         )
-        self.assertTrue(bl_img1.is_novel_image("sc0", img_h, source_family="sysmon"))
+        self.assertFalse(bl_img1.is_novel_image("sc0", img_h, source_family="sysmon", image_path="c:/tools/helper.exe"))
 
         self.assertTrue(DEFAULT_PRIOR_PATH.is_file())
         num_sc, df_map, img_map = CrossScenarioBaseline.load_prior(DEFAULT_PRIOR_PATH)
@@ -301,9 +303,9 @@ class TestV20Features(unittest.TestCase):
             ".azureedge.net",
             ".googleapis.com",
         ):
-            self.assertNotIn(tenant_suffix, BENIGN_INFRA_DOMAIN_SUFFIXES)
+            self.assertIn(tenant_suffix, BENIGN_INFRA_DOMAIN_SUFFIXES)
             self.assertIn(tenant_suffix, ROUTINE_CLOUD_CDN_SUFFIXES)
-            self.assertFalse(is_benign_infra_domain(f"bucket.s3{tenant_suffix}"))
+            self.assertTrue(is_benign_infra_domain(f"bucket.s3{tenant_suffix}"))
             self.assertTrue(is_tenant_cloud_domain(f"bucket.s3{tenant_suffix}"))
         self.assertTrue(is_benign_infra_domain("update.microsoft.com"))
         self.assertFalse(is_tenant_cloud_domain("update.microsoft.com"))
@@ -795,9 +797,9 @@ class TestV20Features(unittest.TestCase):
 
         g_dom = ScenarioEntityGraph("v20-cohesion-domain")
         e_anchor = _ev("d-anchor", host="wks-01", source_type="sysmon", ts=1000.0)
-        e_win_sys = _ev("d-win-sys", host="win-bystander", source_type="sysmon", ts=1100.0)
-        e_win_sec = _ev("d-win-sec", host="win-bystander", source_type="win_security", ts=1100.0)
-        e_win_ecar = _ev("d-win-ecar", host="win-bystander", source_type="ecar", ts=1100.0)
+        e_win_sys = _ev("d-win-sys", host="win-multisource", source_type="sysmon", ts=1100.0)
+        e_win_sec = _ev("d-win-sec", host="win-multisource", source_type="win_security", ts=1100.0)
+        e_win_ecar = _ev("d-win-ecar", host="win-multisource", source_type="ecar", ts=1100.0)
         e_xd_end = _ev("d-xd-end", host="win-cross", source_type="sysmon", ts=1200.0)
         e_xd_net = _ev("d-xd-net", host="win-cross", source_type="zeek_conn", ts=1200.0)
         for ev in (e_anchor, e_win_sys, e_win_sec, e_win_ecar, e_xd_end, e_xd_net):
@@ -809,16 +811,15 @@ class TestV20Features(unittest.TestCase):
             g_dom.rule_hits_by_id[pid] = [
                 CandidateHit(pid, "universal_rules", "LATERAL_WINRM_SESSION", 0.80, ("TA0008",), "winrm")
             ]
-        kept_dom, pruned_dom = filter_host_cohesion(
-            g_dom,
-            ["d-anchor", "d-win-sys", "d-win-sec", "d-win-ecar", "d-xd-end", "d-xd-net"],
-        )
-        self.assertEqual(pruned_dom, {"win-bystander"})
-        self.assertIn("d-anchor", kept_dom)
-        self.assertIn("d-xd-end", kept_dom)
-        self.assertIn("d-xd-net", kept_dom)
-        for pid in ("d-win-sys", "d-win-sec", "d-win-ecar"):
-            self.assertNotIn(pid, kept_dom)
+        pids_dom = ["d-anchor", "d-win-sys", "d-win-sec", "d-win-ecar", "d-xd-end", "d-xd-net"]
+        kept_dom, pruned_dom = filter_host_cohesion(g_dom, pids_dom)
+        self.assertEqual(pruned_dom, {"win-multisource"})
+        self.assertEqual(kept_dom, ["d-anchor", "d-xd-end", "d-xd-net"])
+
+        # One endpoint source alone does not corroborate the weaker signal.
+        kept_single, pruned_single = filter_host_cohesion(g_dom, ["d-anchor", "d-win-sys", "d-xd-end", "d-xd-net"])
+        self.assertEqual(pruned_single, {"win-multisource"})
+        self.assertEqual(kept_single, ["d-anchor", "d-xd-end", "d-xd-net"])
 
     def test_defense3_five_model_router_and_triage_panel(self) -> None:
         five_models = ["glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash", "hy4", "hy4-flash"]
@@ -866,15 +867,12 @@ class TestV20Features(unittest.TestCase):
 
         with mock.patch.object(st.router, "call_structured", side_effect=_fake_triage):
             triage_node(st)
-        self.assertEqual(len(triage_calls), 3)
-        called_mdls = [m for m, _, _ in triage_calls]
-        self.assertEqual(called_mdls.count("deepseek-v4.1-flash"), 1)
-        self.assertIn("hy4-flash", called_mdls)
-        self.assertIn("glm-5.3-flash", called_mdls)
-        self.assertNotIn("glm-5.3", called_mdls)
-        self.assertNotIn("hy4", called_mdls)
-        ds_efforts = sorted(e for m, e, _ in triage_calls if m == "deepseek-v4.1-flash")
-        self.assertEqual(ds_efforts, ["none"])
+        self.assertCountEqual(triage_calls, [
+            ("deepseek-v4.1-flash", "low", 4096),
+            ("deepseek-v4.1-flash", "none", 3072),
+            ("hy4-flash", "low", 4096),
+            ("glm-5.3-flash", "low", 4096),
+        ])
 
         fb_adj = router.pick_fallback_model(
             "adjudicator",
@@ -919,16 +917,21 @@ class TestV20Features(unittest.TestCase):
         self.assertEqual(attempted, ["deepseek-v4.1-flash", "hy4"])
         self.assertEqual(res_fb.model, "hy4")
 
-        for flash_m in ("deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"):
+        flash_models = {"deepseek-v4.1-flash", "glm-5.3-flash", "hy4-flash"}
+        for flash_m in flash_models:
             client._mark_provider_cooling(flash_m, seconds=60.0)
         for flash_role in ("triage", "blindspot_audit", "investigator"):
-            picked_m = router.pick_model(flash_role)
-            self.assertNotIn(picked_m, {"glm-5.3", "hy4"})
-            panel_m = router.pick_diverse_panel(flash_role, count=3, strong_tier=True)
-            self.assertTrue(panel_m)
-            self.assertTrue(all(m not in {"glm-5.3", "hy4"} for m in panel_m))
-            fb_m = router.pick_fallback_model(flash_role, "deepseek-v4.1-flash", strong_tier=True)
-            self.assertNotIn(fb_m, {"glm-5.3", "hy4"})
+            with self.subTest(role=flash_role):
+                self.assertIn(router.pick_model(flash_role, flash_only=True), flash_models)
+                panel_m = router.pick_diverse_panel(flash_role, count=3, strong_tier=False)
+                self.assertCountEqual(panel_m, flash_models)
+                fb_m = router.pick_fallback_model(flash_role, "deepseek-v4.1-flash", strong_tier=False)
+                self.assertIn(fb_m, flash_models - {"deepseek-v4.1-flash"})
+        for role in ("blindspot_audit", "investigator"):
+            with self.subTest(role=role):
+                self.assertEqual(router.pick_model(role), "glm-5.3")
+                self.assertIn("glm-5.3", router.pick_diverse_panel(role, count=3, strong_tier=True))
+                self.assertEqual(router.pick_fallback_model(role, "deepseek-v4.1-flash", strong_tier=True), "glm-5.3")
 
     def test_defense3_client_structured_and_runner_regressions(self) -> None:
         mixed_json = (
@@ -1212,7 +1215,12 @@ class TestV20Features(unittest.TestCase):
             pid_to_clusters={pid: ["C001"] for pid in st_pids},
             max_events=180,
         )
-        self.assertIn("Standalone / Network / Auth events (40/40):", msgs_np[1]["content"])
+        body_np = msgs_np[1]["content"]
+        self.assertIn("CLUSTER C001 [PROPOSED] hosts=sensor core=40 max_rule=0.90 shown=40", body_np)
+        self.assertCountEqual(
+            [basket_asm.resolve_alias(line.split(" ", 1)[0]) for line in body_np.splitlines() if " | zeek:http | " in line],
+            st_pids,
+        )
 
         g_weak = ScenarioEntityGraph("v20-weak")
         p_weak = ProcessNode(
@@ -1251,7 +1259,8 @@ class TestV20Features(unittest.TestCase):
         )
         self.assertTrue(is_weak)
         self.assertNotIn("[PRUNABLE_BYSTANDER_CANDIDATE]", msgs_wk[1]["content"])
-        self.assertIn("[CLUSTER_PROCESS]", msgs_wk[1]["content"])
+        weak_alias = basket_weak.pid_to_alias["w-ev1"]
+        self.assertIn(f"{weak_alias} | Sysmon:1 | wks-01 |", msgs_wk[1]["content"])
         self.assertIn("Stealth LOTL chain summary", msgs_wk[1]["content"])
         self.assertIn("<INVESTIGATION_LEDGER>", msgs_wk[1]["content"])
         self.assertIn("Baseline confirmed rare host behavior", msgs_wk[1]["content"])
@@ -1266,7 +1275,7 @@ class TestV20Features(unittest.TestCase):
             pid_to_clusters={"w-ev1": ["C001"]},
             companion_cids={"C001"},
         )
-        self.assertIn("Same-host companion candidates [COMPANION_CANDIDATE]: ['C001']", msgs_comp[1]["content"])
+        self.assertIn("CLUSTER C001 [COMPANION_CANDIDATE]", msgs_comp[1]["content"])
 
         st_lock = _make_state(g_weak, [c_weak], models=["deepseek-v4.1-flash", "glm-5.3", "hy4"], tier=1)
         st_lock.proposal = InvestigationProposal(
@@ -1512,9 +1521,10 @@ class TestV20Features(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            sim = simulate_log_to_five_model_platform([sim_log], num_scenarios=1)
+            sim = simulate_log_to_five_model_platform([sim_log], num_scenarios=21)
+            self.assertEqual(sim["scenarios_observed"], 1)
             self.assertEqual(sim["completion_tokens"], 1000)
-            self.assertEqual(sim["projected_21_completion_tokens"], (400 + 900 + 900 + 200) * 21)
+            self.assertEqual(sim["projected_21_completion_tokens"], 1000 * 21)
         finally:
             if tmp_sim.exists():
                 shutil.rmtree(tmp_sim)

@@ -890,3 +890,23 @@ AptAgent v21 在真实线上 B 榜（21 场景、5 模型池 `["glm-5.3-flash","
 - **镜像元数据与纯净度核验**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version="2"`、`contest.runner.module="submission_agent.runner"`；镜像内 `/opt/contest` 仅包含 `configs/` 与 `submission_agent/`，零 `.env` 或密钥文件残留。
 - **断网只读容器冒烟验收**：以 `--network none -e AGENT_PROFILE=rule_only` 只读挂载 `train/` 运行 `apt-agent:v22` 耗时 `135.54s` 正常退出（`verified=True`）；输出目录严格仅含 `2024-05-30-apt28/predict.json`、`apt29-adfs/predict.json`、`uat4356/predict.json` 与 `0` 字节 `done.txt`，经官方 `scoring/score_predictions_v2.py` 逐场景校验得分 **`100.00 / 100.00 / 85.00`**（均分 **`95.00`**，ID `75 / 0 / 0`，`23/23` 攻击步骤全命中），冒烟临时目录已清理。
 - **受 Git 跟踪的测试数据归档**：新建专门归档目录 [experiments/v22/](file:///home/r3t2/competition/DataCon2026/AptAgent/experiments/v22/archive_index.json)（配套说明见 [experiments/README.md](file:///home/r3t2/competition/DataCon2026/AptAgent/experiments/README.md)），完整收拢日志（`logs/`）、五模型预算仿真 JSON（`budget_sim/`）、离线全量基准输出（`bench_dev_rule_only/`、`bench_blind_rule_only/`）及 Docker 断网冒烟评分产物（`docker_smoke_train/`），并由 `.dockerignore` 排除以免打入提交镜像。
+
+## 19. v24 融合提交包验证（2026-12-06）
+
+v24 在 v23 工作树上合并解析、证据关联和误报抑制改动。以下为 AGY 完成的串行离线评测。这些分数不是官方 B 榜成绩，参考开发集和参考盲测集仅用作评测。
+
+| 数据集 | 配置 | 场景 | 均分 | ID TP/FP/FN | TA 命中/提交/真值 | 步骤命中/真值 | 墙钟 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 官方 A 榜 `train/` | `rule_only` | 3 | **95.00** | 75/0/0 | 6/6/10 | 23/23 | 132.98 s |
+| 参考开发集 `data/bench_dev/` | `rule_only` | 14 | **79.98** | 540/467/383 | 43/46/57 | 49/57 | 32.49 s |
+| 参考盲测集 `data/bench_blind/` | `rule_only` | 8 | **81.64** | 380/175/211 | 23/26/34 | 28/31 | 38.88 s |
+
+离线均为零模型调用。参考开发集 4 个纯良性场景、参考盲测集 2 个纯良性场景均为 100 分。官方 A 榜训练场景的 ID 与步骤全部命中，剩余失分全部来自场景 `uat4356` 的 TA 证据（2/6）。
+
+从 `../apt-agent_v24.tar` 重新加载 `linux/amd64` 镜像。默认配置、`--network none`、只读输入、未配置模型服务时，两个场景均生成合法预测，所有 ID 属于对应的 `Label_Index.json`。攻击场景输出 60 条物理 ID 和 4 个 TA，良性场景为空预测，输出根目录的 `done.txt` 为零字节，未产生额外文件。
+
+### 参考盲测在线复测与 21 场景预算回放
+
+AGY 的首次在线运行在 3/8 场景写出确定性预测后中断，没有可靠的退出原因。Codex 用相同本地模型和 `default` 配置复测，仅将场景并发从 3 改为 2。8/8 场景完成并通过输出校验，均分 **82.59**（比离线 **+0.96**），ID **409/221/182**，TA **27/31/34**，步骤 **28/31**，2 个纯良性场景均为 100 分。基准统计费用为 **4.8651 元**，墙钟 **780.71 s**。这次复测使用本地单一模型，不是官方五模型运行或 B 榜成绩。
+
+对完整复测日志做五模型预算回放。混合情形含 8% 缓冲 **16.03 元**，17 个预算跳过全部在 TA 归因。压力情形含缓冲 **19.54 元**，跳过 22 个 TA 归因调用和 1 个终审调用。未限流的线性外推含缓冲 **22.38 元**，高于官方 **21 元**上限。回放把单模型结果映射为五模型价格，且未复现终审为 TA 保留预算的策略，因此只能作为容量压力提示，不能据此断言官方容器会超支或丢失场景预测。未因该回放调整已验证的 v24 提交包。

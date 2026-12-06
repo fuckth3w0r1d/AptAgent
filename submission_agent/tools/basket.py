@@ -138,6 +138,9 @@ class EvidenceBasket:
         is_discovery: bool = False,
         pid_to_clusters: dict[str, list[str]] | None = None,
     ) -> str:
+        next_alias = self.pid_to_alias.get(pid) or f"E{self._counter + 1}"
+        if max_len < len(next_alias) + 6:
+            return ""
         ev = self.graph.events.get(pid)
         if ev is not None:
             alias = self.register_event(pid, is_discovery=is_discovery)
@@ -152,14 +155,18 @@ class EvidenceBasket:
             if rh:
                 tags.append(f"RULE:{','.join(h.rule_id for h in rh[:2])}")
             tag_str = f" [{' '.join(tags)}]" if tags else ""
-            return ev.to_prompt_line(max_len=max_len, alias=alias) + tag_str
+            if len(tag_str) + len(alias) + 6 > max_len:
+                tag_str = ""
+            line = ev.to_prompt_line(max_len=max(3, max_len - len(tag_str)), alias=alias)
+            return (" ".join(line.splitlines()) + tag_str)[:max_len]
 
         slot = self.graph.store.pid_to_slot.get(pid)
         if slot is None:
             return ""
         alias = self.register_event(pid, is_discovery=is_discovery)
         line = self.graph.store.format_slot_line(slot, alias=alias)
-        return f"{line[:max_len]} [RAW_STORE]"
+        tag = " [RAW_STORE]" if max_len >= len(alias) + 16 else ""
+        return " ".join(line.splitlines())[:max_len - len(tag)] + tag
 
     def expand_exact_lineage(
         self,

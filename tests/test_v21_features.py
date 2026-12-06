@@ -208,7 +208,7 @@ class TestV21Features(unittest.TestCase):
             '<Data Name="ImagePath">C:\\Temp\\evil.exe</Data></EventData></Event>'
         )
         ev_7045 = parse_windows_xml_record(IndexedRef("w7045", "data/WKS/sys.xml", 1), {"raw_text": xml_svc})
-        self.assertEqual(ev_7045.pid, "")
+        self.assertEqual(ev_7045.pid, "620")
         self.assertEqual(ev_7045.extra.get("exec_pid"), "620")
 
         xml_ps = (
@@ -361,7 +361,9 @@ class TestV21Features(unittest.TestCase):
         )
         g.clusters = [cl_mix, cl_76]
         comps_76 = find_companion_clusters(g, [cl_mix])
-        self.assertEqual([c.cluster_id for c in comps_76], ["C010"])
+        self.assertEqual(comps_76, [])
+        cl_76.core_witness_ids = cl_76.core_witness_ids[:60]
+        self.assertEqual([c.cluster_id for c in find_companion_clusters(g, [cl_mix])], ["C010"])
 
         g_coh = ScenarioEntityGraph("v21-coh")
         e1 = _ev("a1", host="wks-01", ts=1704100000.0)
@@ -491,7 +493,7 @@ class TestV21Features(unittest.TestCase):
         client = OpenAICompatClient(base_url="http://localhost:9999/v1", api_key="k", budget=budget, max_retries=0, max_inflight_requests=6)
         client._shrink_inflight_limit("limit 3")
         self.assertEqual(client._max_inflight, 3)
-        for _ in range(10):
+        for _ in range(4):
             client._record_inflight_success()
         self.assertEqual(client._max_inflight, 4)
 
@@ -536,7 +538,7 @@ class TestV21Features(unittest.TestCase):
                 valid_clusters={"C001"},
             )
         self.assertTrue(res.ok)
-        self.assertEqual(called_models, ["glm-5.3", "glm-5.3-flash"])
+        self.assertEqual(called_models, ["glm-5.3", "deepseek-v4.1-flash"])
 
         tmp_dir = Path.cwd() / ".test_v21_sim_tmp"
         if tmp_dir.exists():
@@ -668,8 +670,8 @@ class TestV21Features(unittest.TestCase):
             max_events=80,
         )
         body_ext = msgs_ext[1]["content"]
-        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", body_ext)
-        self.assertIn("[CLUSTER_PROCESS]", body_ext)
+        self.assertIn("CLUSTER C001 [PROPOSED]", body_ext)
+        self.assertEqual(set(basket.pid_to_alias), set(cl.core_witness_ids))
         self.assertIn("cargo", body_ext)
         self.assertIn("C2_SELF_SIGNED_IP_CERT", body_ext)
         self.assertIn("198.51.100.77:443", body_ext)

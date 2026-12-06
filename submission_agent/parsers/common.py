@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import math
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,7 +53,10 @@ def parse_numeric_timestamp(ts_val: object) -> float | None:
         return None
     val: float
     if isinstance(ts_val, (int, float)):
-        val = float(ts_val)
+        try:
+            val = float(ts_val)
+        except OverflowError:
+            return None
     elif isinstance(ts_val, str):
         text = ts_val.strip()
         if not text:
@@ -62,6 +66,8 @@ def parse_numeric_timestamp(ts_val: object) -> float | None:
         except ValueError:
             return parse_iso_timestamp(text)
     else:
+        return None
+    if not math.isfinite(val):
         return None
     if val > 1e17:
         return val / 1_000_000_000.0

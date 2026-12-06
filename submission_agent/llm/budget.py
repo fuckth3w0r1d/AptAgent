@@ -3,10 +3,13 @@ from __future__ import annotations
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from submission_agent.llm.catalog import estimate_cost_cny
+
+DEFAULT_TAIL_RESERVE_PER_SCENARIO = 0.22
+BUDGET_EPSILON_CNY = 1e-9
 
 
 @dataclass
@@ -28,6 +31,7 @@ class BudgetTracker:
         safety_margin_ratio: float = 0.92,
         effective_budget_override: float | None = None,
         hard_fuse_cny: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.max_budget_cny = max(0.0, float(max_budget_cny))
         self.safety_margin_ratio = max(0.5, min(1.0, float(safety_margin_ratio)))
@@ -44,10 +48,12 @@ class BudgetTracker:
             else default_fuse
         )
         self.total_time_limit_seconds = max(1.0, float(total_time_limit_seconds))
-        self._start_monotonic = time.monotonic()
+        self._clock = clock
+        self._start_monotonic = clock()
         self._lock = threading.Lock()
         self._usage = UsageSummary()
         self._scenario_spent: dict[str, float] = defaultdict(float)
+        self._scenario_reserved: dict[str, float] = {}
         self._remote_exhausted = False
 
     def mark_remote_budget_exhausted(self) -> None:
@@ -60,7 +66,7 @@ class BudgetTracker:
 
     @property
     def elapsed_seconds(self) -> float:
-        return time.monotonic() - self._start_monotonic
+        return self._clock() - self._start_monotonic
 
     @property
     def remaining_seconds(self) -> float:
@@ -98,29 +104,29 @@ class BudgetTracker:
         unstarted_scenarios: int,
         scenario_workers: int = 1,
     ) -> float:
-        unstarted = max(1, int(unstarted_scenarios))
-        workers = max(1, int(scenario_workers))
+        del unstarted_scenarios, scenario_workers
         with self._lock:
             if self._remote_exhausted:
                 return 0.0
             gross_remaining = max(0.0, self.effective_budget_cny - self._usage.spent_cny)
             if gross_remaining <= 0.0:
                 return 0.0
-            active_net_unspent = sum(
-                max(0.0, float(alloc) - self._scenario_spent.get(aname, 0.0))
-                for aname, alloc in active_allocs.items()
+            # In-flight reservations already covered by a scenario allocation count only once.
+            unreserved_allocations = sum(
+                max(0.0, float(alloc) - self._scenario_spent.get(name, 0.0) - self._scenario_reserved.get(name, 0.0))
+                for name, alloc in active_allocs.items()
             )
-            pool = max(0.0, gross_remaining - active_net_unspent)
-            if unstarted <= workers:
-                tail_floor = gross_remaining * (unstarted / (unstarted + len(active_allocs)))
-                pool = max(pool, tail_floor)
-            return min(gross_remaining, pool)
+            return max(0.0, gross_remaining - self._usage.reserved_cny - unreserved_allocations)
 
     def scenario_spent_cny(self, scenario_name: str) -> float:
         if not scenario_name:
             return 0.0
         with self._lock:
             return self._scenario_spent.get(scenario_name, 0.0)
+
+    def scenario_reserved_cny(self, scenario_name: str) -> float:
+        with self._lock:
+            return self._scenario_reserved.get(scenario_name, 0.0)
 
     def is_hard_fused(self) -> bool:
         with self._lock:
@@ -133,25 +139,38 @@ class BudgetTracker:
         estimated_cny: float,
         *,
         min_remaining_seconds: float = 15.0,
+        scenario_name: str = "",
+        replacing_cny: float = 0.0,
     ) -> float | None:
         if self.remaining_seconds < min_remaining_seconds:
             return None
         est = max(0.0, float(estimated_cny))
+        replaced = max(0.0, float(replacing_cny))
         with self._lock:
             if self._remote_exhausted:
                 return None
             committed = self._usage.spent_cny + self._usage.reserved_cny
-            if committed >= self.hard_fuse_cny or (committed + est) > self.effective_budget_cny:
+            if committed >= self.hard_fuse_cny or (committed - replaced + est) > self.effective_budget_cny + BUDGET_EPSILON_CNY:
                 return None
-            self._usage.reserved_cny += est
+            self._change_reservation(est - replaced, scenario_name)
             return est
 
-    def release(self, reserved_cny: float) -> None:
+    def _change_reservation(self, delta: float, scenario_name: str) -> None:
+        total = self._usage.reserved_cny + delta
+        self._usage.reserved_cny = total if total > BUDGET_EPSILON_CNY else 0.0
+        if scenario_name:
+            scenario_total = self._scenario_reserved.get(scenario_name, 0.0) + delta
+            if scenario_total > BUDGET_EPSILON_CNY:
+                self._scenario_reserved[scenario_name] = scenario_total
+            else:
+                self._scenario_reserved.pop(scenario_name, None)
+
+    def release(self, reserved_cny: float, *, scenario_name: str = "") -> None:
         rel = max(0.0, float(reserved_cny))
         if rel <= 0.0:
             return
         with self._lock:
-            self._usage.reserved_cny = max(0.0, self._usage.reserved_cny - rel)
+            self._change_reservation(-rel, scenario_name)
 
     def settle(
         self,
@@ -161,11 +180,15 @@ class BudgetTracker:
         completion_tokens: int,
         *,
         scenario_name: str = "",
+        charged_cny: float | None = None,
     ) -> float:
-        cost = estimate_cost_cny(model_name, prompt_tokens, completion_tokens)
+        cost = (
+            estimate_cost_cny(model_name, prompt_tokens, completion_tokens)
+            if charged_cny is None else max(0.0, charged_cny)
+        )
         rel = max(0.0, float(reserved_cny))
         with self._lock:
-            self._usage.reserved_cny = max(0.0, self._usage.reserved_cny - rel)
+            self._change_reservation(-rel, scenario_name)
             self._usage.calls += 1
             self._usage.prompt_tokens += max(0, prompt_tokens)
             self._usage.completion_tokens += max(0, completion_tokens)
@@ -181,18 +204,21 @@ class BudgetTracker:
         self,
         remaining_scenarios: int,
         *,
-        default_per_scenario_cny: float = 0.90,
-        tail_reserve_per_scenario: float = 0.55,
-        max_per_scenario_cny: float = 1.20,
+        default_per_scenario_cny: float = 1.0,
+        tail_reserve_per_scenario: float = DEFAULT_TAIL_RESERVE_PER_SCENARIO,
+        max_per_scenario_cny: float = 1.45,
         available_pool_cny: float | None = None,
         scenario_workers: int = 1,
         complexity_weight: float = 1.0,
+        active_allocs: Mapping[str, float] | None = None,
     ) -> float:
         rem = max(1, int(remaining_scenarios))
+        rem_cny = (
+            self.compute_uncommitted_pool(active_allocs, unstarted_scenarios=rem, scenario_workers=scenario_workers)
+            if active_allocs is not None else self.remaining_cny
+        )
         if available_pool_cny is not None:
-            rem_cny = min(self.gross_remaining_cny, max(0.0, float(available_pool_cny)))
-        else:
-            rem_cny = self.remaining_cny
+            rem_cny = min(rem_cny, max(0.0, float(available_pool_cny)))
         if rem_cny <= 0.0:
             return 0.0
         fair_share = rem_cny / rem
@@ -201,8 +227,8 @@ class BudgetTracker:
         cap_from_default = max(0.0, float(default_per_scenario_cny)) * 1.65
         workers = max(1, int(scenario_workers))
         weight = max(0.35, min(1.45, float(complexity_weight)))
-        burst_mult = 1.0 if rem <= workers else min(1.10, 1.05 * weight)
-        target_share = fair_share * burst_mult
+        burst_mult = min(1.35, max(0.85, 1.25 * weight))
+        target_share = fair_share if rem <= workers else fair_share * burst_mult
         return max(
             0.0,
             min(rem_cny, pool_cap, target_share, max_per_scenario_cny, cap_from_default),

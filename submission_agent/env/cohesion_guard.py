@@ -23,20 +23,8 @@ _CMD_LATERAL_RULES = frozenset(
 )
 
 
-_ENDPOINT_FAMILIES = frozenset({"sysmon", "win_security", "ecar", "win_xml", "auditd", "bash_history", "syslog"})
+_ENDPOINT_FAMILIES = frozenset({"ecar", "sysmon", "win_security", "win_xml", "auditd", "bash_history", "syslog"})
 _NETWORK_FAMILIES = frozenset({"zeek", "ids_alert", "network"})
-_WEB_FAMILIES = frozenset({"web_access", "web_error"})
-
-
-def _cohesion_signal_domain(src_type: str) -> str:
-    fam = source_family(src_type)
-    if fam in _ENDPOINT_FAMILIES:
-        return "endpoint"
-    if fam in _NETWORK_FAMILIES:
-        return "network"
-    if fam in _WEB_FAMILIES:
-        return "web"
-    return fam or "other"
 
 
 def filter_host_cohesion(
@@ -116,7 +104,7 @@ def filter_host_cohesion(
     for h, evs in host_events.items():
         if h in linked or strength.get(h, 0.0) < 0.75:
             continue
-        sig_families: set[str] = set()
+        hit_sources: set[str] = set()
         rule_ids_h: set[str] = set()
         has_novel_h = False
         has_rare_h = False
@@ -124,7 +112,7 @@ def filter_host_cohesion(
             hits = graph.rule_hits_by_id.get(ev.physical_id, ())
             ev_r = max((hit.score for hit in hits), default=0.0)
             if ev_r >= 0.72:
-                sig_families.add(_cohesion_signal_domain(ev.source_type))
+                hit_sources.add(source_family(ev.source_type))
                 for hit in hits:
                     if hit.score >= 0.72:
                         rule_ids_h.add(hit.rule_id)
@@ -134,7 +122,6 @@ def filter_host_cohesion(
                 graph.is_rare_ext_domain(ev.domain)
             ):
                 has_rare_h = True
-                sig_families.add("network")
         for sev in sensor_events:
             sev_hosts = {
                 ch
@@ -146,7 +133,7 @@ def filter_host_cohesion(
             s_hits = graph.rule_hits_by_id.get(sev.physical_id, ())
             s_r = max((hit.score for hit in s_hits), default=0.0)
             if s_r >= 0.72:
-                sig_families.add("network")
+                hit_sources.add(source_family(sev.source_type))
                 for hit in s_hits:
                     if hit.score >= 0.72:
                         rule_ids_h.add(hit.rule_id)
@@ -154,8 +141,9 @@ def filter_host_cohesion(
                 graph.is_rare_ext_domain(sev.domain)
             ):
                 has_rare_h = True
-                sig_families.add("network")
-        if len(rule_ids_h) >= 2 or len(sig_families) >= 2 or (has_novel_h and has_rare_h):
+        rare_corroborated = has_rare_h and (has_novel_h or bool(hit_sources - _NETWORK_FAMILIES))
+        hit_domains = {"endpoint" if source in _ENDPOINT_FAMILIES else source for source in hit_sources}
+        if len(rule_ids_h) >= 2 or len(hit_domains) >= 2 or rare_corroborated:
             linked.add(h)
     if not linked:
         return list(pids), set()
@@ -281,13 +269,9 @@ def filter_host_cohesion(
                 else:
                     merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
             total_cnt = len(stamps)
-            pair_strong = (
-                max(strength.get(ha, 0.0), strength.get(hb, 0.0)) >= 0.80
-                or bool(ext_by_host[ha] & ext_by_host[hb])
-            )
-            if total_cnt <= 4 and pair_strong:
+            if total_cnt <= 4:
                 wide_intervals = [
-                    (windows[h][0] - 3600.0, windows[h][1] + 600.0)
+                    (windows[h][0] - 7200.0, windows[h][1] + 600.0)
                     for h in (ha, hb)
                     if h in windows
                 ]

@@ -12,6 +12,7 @@ from submission_agent.parsers.common import (
     normalize_ip,
     parse_clf_timestamp,
     parse_iso_timestamp,
+    parse_numeric_timestamp,
     parse_rfc3164_timestamp,
 )
 from submission_agent.schema import IndexedRef, NormalizedEvent
@@ -228,8 +229,7 @@ def parse_web_access_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
 
 def parse_bash_history_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     command = str(raw.get("raw_text", "")).strip()
-    ts_val = raw.get("timestamp")
-    timestamp = float(ts_val) if isinstance(ts_val, (int, float)) else None
+    timestamp = parse_numeric_timestamp(raw.get("timestamp"))
     fname = Path(ref.filepath).name
     user = fname[: -len(".bash_history")] if fname.endswith(".bash_history") else ""
 

@@ -56,6 +56,7 @@ class StateGraph[S]:
         *,
         max_steps: int = 24,
         should_abort: Callable[[S, str], bool] | None = None,
+        outcomes: dict[str, str] | None = None,
     ) -> GraphRunResult[S]:
         if not self._entry or self._entry not in self._nodes:
             raise ValueError(f"Invalid StateGraph entry point: {self._entry!r}")
@@ -73,6 +74,8 @@ class StateGraph[S]:
                 and should_abort(state, current)
             ):
                 aborted = True
+                if outcomes is not None:
+                    traces.append(NodeTrace(node=current, elapsed_seconds=0.0, status=outcomes.get(current, "unsupported")))
                 if self._fallback and self._fallback in self._nodes:
                     current = self._fallback
                 else:
@@ -87,13 +90,17 @@ class StateGraph[S]:
                 updated = node_fn(state)
                 if updated is not None:
                     state = updated
-                traces.append(NodeTrace(node=current, elapsed_seconds=round(time.monotonic() - t0, 3)))
+                status = outcomes.get(current, "ok") if outcomes is not None else "ok"
+                traces.append(NodeTrace(node=current, elapsed_seconds=round(time.monotonic() - t0, 3), status=status))
             except Exception as err:
+                status = "timed_out" if isinstance(err, TimeoutError) else "error"
+                if outcomes is not None:
+                    outcomes[current] = status
                 traces.append(
                     NodeTrace(
                         node=current,
                         elapsed_seconds=round(time.monotonic() - t0, 3),
-                        status="error",
+                        status=status,
                         note=f"{type(err).__name__}: {err}",
                     )
                 )

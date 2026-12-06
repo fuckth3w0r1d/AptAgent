@@ -177,11 +177,12 @@ def _make_state(
 
 class TestV19Features(unittest.TestCase):
     def test_router_flash_isolation_exclude_families_downgrade_and_repair(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
-        cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v22")
-        self.assertEqual(cfg.resolve_llm_role("adjudicator").model_reasoning_effort, {"hy4": "none"})
-        self.assertEqual(cfg.resolve_llm_role("ta_specialist").model_reasoning_effort, {"hy4": "none"})
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
+        cfg = PipelineConfig.load(environ={})
+        self.assertEqual(cfg.analyzer, "aptagent_v23")
+        for role in ("adjudicator", "ta_specialist"):
+            self.assertEqual(cfg.resolve_llm_role(role).reasoning_effort, "low")
+            self.assertEqual(cfg.resolve_llm_role(role).model_reasoning_effort, {})
         self.assertEqual(cfg.resolve_llm_role("blindspot_audit").max_tokens, 4096)
 
         five_models = ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.3", "hy4-flash", "hy4"]
@@ -198,13 +199,13 @@ class TestV19Features(unittest.TestCase):
         self.assertNotIn("glm-5.3", low_panel)
         self.assertNotIn("hy4", low_panel)
 
-        bs_model = router.pick_model("blindspot_audit")
+        bs_model = router.pick_model("blindspot_audit", flash_only=True)
         self.assertIsNotNone(bs_model)
         assert bs_model is not None
         self.assertIn("flash", bs_model)
         self.assertNotIn(bs_model, {"glm-5.3", "hy4"})
 
-        triage_model = router.pick_model("triage")
+        triage_model = router.pick_model("triage", flash_only=True)
         self.assertIsNotNone(triage_model)
         assert triage_model is not None
         self.assertIn("flash", triage_model)
@@ -312,10 +313,10 @@ class TestV19Features(unittest.TestCase):
             )
         self.assertTrue(rep_ds.ok and rep_ds.repaired)
         self.assertEqual(repair_payloads[1].get("reasoning_effort"), "none")
-        self.assertEqual(repair_payloads[1].get("max_tokens"), 1536)
+        self.assertEqual(repair_payloads[1].get("max_tokens"), 2048)
         self.assertTrue(rep_glm.ok and rep_glm.repaired)
         self.assertEqual(repair_payloads[3].get("reasoning_effort"), "none")
-        self.assertEqual(repair_payloads[3].get("max_tokens"), 1536)
+        self.assertEqual(repair_payloads[3].get("max_tokens"), 2048)
 
     def test_client_budget_fuse_sse_empty_data_json_repair_and_channel_cooldown(self) -> None:
         budget = BudgetTracker(max_budget_cny=5.0, total_time_limit_seconds=600.0)
@@ -547,9 +548,10 @@ class TestV19Features(unittest.TestCase):
         )
         graph_pt.clusters = [c_pt]
         graph_pt.cluster_by_id = {"C001": c_pt}
+        basket_pt = EvidenceBasket(graph_pt)
         msgs_pt, zero_blind = build_adjudicator_bundle(
             graph=graph_pt,
-            basket=EvidenceBasket(graph_pt),
+            basket=basket_pt,
             confirmed_clusters=[c_pt],
             extra_pids=[],
             excluded_pids=set(),
@@ -558,10 +560,11 @@ class TestV19Features(unittest.TestCase):
         )
         self.assertFalse(zero_blind)
         body_pt = msgs_pt[1]["content"]
-        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", body_pt)
-        self.assertIn("[ATTACK_CONTEXT]", body_pt)
-        self.assertIn("parent=P1", body_pt)
-        self.assertIn("[CLUSTER_PROCESS]", body_pt)
+        self.assertIn("CLUSTER C001 [PROPOSED] hosts=wks-01 core=3 max_rule=0.90 NEW_BIN shown=3", body_pt)
+        self.assertNotRegex(body_pt, r"(?m)^\s*P\d+\b")
+        rows_pt = {line.split(" | ", 1)[0]: line for line in body_pt.splitlines() if " | Sysmon:1 | " in line}
+        for pid, command in (("pa1", "implant.exe"), ("pc1", "whoami /all"), ("pb1", "ping 127.0.0.1")):
+            self.assertIn(f"cmd={command} |", rows_pt[basket_pt.pid_to_alias[pid]])
 
     def test_forensic_tools_baseline_path_isolation_defaults_and_protocol(self) -> None:
         graph = ScenarioEntityGraph("v19-tools")
@@ -646,9 +649,8 @@ class TestV19Features(unittest.TestCase):
         self.assertIn("recovered ok", r_retry.rendered_text)
 
     def test_adjudicate_ta_attribute_and_calibrator_v19(self) -> None:
-        def _check_trivial_not_skipped(
+        def _adjudicator_call_count(
             *,
-            triage_fast_skipped: bool = False,
             from_triage_fallback: bool = False,
             cadence_tag: str = "",
             benign_votes: int = 0,
@@ -681,7 +683,6 @@ class TestV19Features(unittest.TestCase):
                 cadence_tag=cadence_tag,
             )
             st = _make_state(graph, [c1])
-            st.triage_fast_skipped = triage_fast_skipped
             st.triage = TriageOutcome(status="attack", attack_votes=2, benign_votes=benign_votes, total_valid=2 + benign_votes)
             st.proposal = InvestigationProposal(
                 verdict="attack",
@@ -705,13 +706,13 @@ class TestV19Features(unittest.TestCase):
 
             with mock.patch.object(st.router, "call_structured", side_effect=_vote):
                 adjudicate_node(st)
+            self.assertEqual(st.final_confirmed_ids, ["a1"])
             return calls
 
-        self.assertGreaterEqual(_check_trivial_not_skipped(triage_fast_skipped=True), 2)
-        self.assertGreaterEqual(_check_trivial_not_skipped(from_triage_fallback=True), 2)
-        self.assertGreaterEqual(_check_trivial_not_skipped(cadence_tag="PERIODIC_BG"), 2)
-        self.assertGreaterEqual(_check_trivial_not_skipped(benign_votes=1), 2)
-        self.assertEqual(_check_trivial_not_skipped(), 0)
+        self.assertGreaterEqual(_adjudicator_call_count(from_triage_fallback=True), 2)
+        self.assertGreaterEqual(_adjudicator_call_count(cadence_tag="PERIODIC_BG"), 2)
+        self.assertGreaterEqual(_adjudicator_call_count(benign_votes=1), 2)
+        self.assertGreaterEqual(_adjudicator_call_count(), 2)
 
         ev_sys1 = _ev(
             "e_sys1",
@@ -1015,14 +1016,15 @@ class TestV19Features(unittest.TestCase):
         bt._usage.reserved_cny = 4.2
         bt._scenario_spent["sc1"] = 0.5
         bt._scenario_spent["sc2"] = 0.5
-        pool_tail = bt.compute_uncommitted_pool(
-            {"sc1": 1.0, "sc2": 1.0},
-            unstarted_scenarios=1,
-            scenario_workers=3,
-        )
-        self.assertGreater(pool_tail, 1.0)
+        active_allocs = {"sc1": 1.0, "sc2": 1.0}
+        # The 0.60 not reserved is still owed to the running scenarios.
+        pool_tail = bt.compute_uncommitted_pool(active_allocs, unstarted_scenarios=1, scenario_workers=3)
+        self.assertEqual(pool_tail, 0.0)
         alloc = bt.allocate_scenario_budget(1, available_pool_cny=pool_tail, scenario_workers=3)
-        self.assertGreater(alloc, 1.0)
+        self.assertEqual(alloc, 0.0)
+        bt.release(0.5)
+        self.assertAlmostEqual(bt.compute_uncommitted_pool(active_allocs, unstarted_scenarios=1, scenario_workers=3), 0.1)
+        self.assertAlmostEqual(bt.allocate_scenario_budget(1, active_allocs=active_allocs, scenario_workers=3), 0.1)
 
         graph = ScenarioEntityGraph("v19-lock")
         st = _make_state(graph, [], rem_budget=0.50)
@@ -1049,7 +1051,8 @@ class TestV19Features(unittest.TestCase):
         self.assertEqual(cfg_default.effective_budget_bounds(21), (20.0, 18.80, 19.50))
         cfg_explicit = PipelineConfig.load(environ={"AGENT_BUDGET_CNY": "8.0"})
         self.assertTrue(cfg_explicit.budget_explicit)
-        self.assertEqual(cfg_explicit.effective_max_budget_cny(3), 8.0)
+        self.assertEqual(cfg_explicit.effective_max_budget_cny(3), 3.0)
+        self.assertEqual(cfg_explicit.effective_max_budget_cny(21), 8.0)
 
         tmp_dir = Path.cwd() / ".audit_v19_sim_unit_tmp"
         if tmp_dir.exists():
@@ -1227,7 +1230,14 @@ class TestV19Features(unittest.TestCase):
             pid_to_clusters=tb.pid_to_clusters,
             proposal_cids={"C001"},
         )
-        self.assertIn("causal=file->", msgs[1]["content"])
+        body = msgs[1]["content"]
+        self.assertNotIn("causal=file->", body)
+        rows = {line.split(" | ", 1)[0]: line for line in body.splitlines() if " | eCAR:FILE:" in line}
+        for ev in (ev_w1, ev_r2):
+            row = rows[basket.pid_to_alias[ev.physical_id]]
+            self.assertIn(f"| {ev.event_type} |", row)
+            self.assertIn(f"target={ev.target_path}", row)
+            self.assertIn(f"pid={ev.pid}", row)
 
         ps_node = ProcessNode(
             key="web-01:ps1",

@@ -1,19 +1,20 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from typing import TYPE_CHECKING
 
-from submission_agent.env.models import (
-    cluster_core_ids,
-)
+from submission_agent.env.models import cluster_core_ids
 from submission_agent.schema import (
     SKELETON_EVENT_TYPES,
     TERM_EVENT_TYPES,
     ip_class,
+    is_benign_infra_domain,
     norm_path,
 )
 
 if TYPE_CHECKING:
     from submission_agent.env.graph_builder import EntityCluster, ProcessNode, ScenarioEntityGraph
+    from submission_agent.schema import NormalizedEvent
 
 _CORE_DIRECT_TYPES = frozenset(
     {
@@ -173,28 +174,6 @@ _EXECUTABLE_DROP_EXTS = (
     ".php",
     ".war",
 )
-_HIGH_SIGNAL_DROP_EXTS = _EXECUTABLE_DROP_EXTS + (
-    ".zip",
-    ".7z",
-    ".rar",
-    ".tar",
-    ".gz",
-    ".tgz",
-    ".dmp",
-    ".dit",
-    ".pfx",
-    ".pem",
-    ".key",
-    ".elf",
-    ".so",
-    ".hiv",
-    ".save",
-    ".kirbi",
-    ".ccache",
-    ".sql",
-    ".db",
-    ".lnk",
-)
 _WEBROOT_PATH_MARKERS = (
     "/wwwroot/",
     "/var/www/",
@@ -222,7 +201,6 @@ _CONTAINER_DROP_IMAGES = frozenset(
         "apache2",
         "tomcat",
         "tomcat9",
-        "java",
         "php-fpm",
         "php-fpm7.4",
         "php-fpm8.1",
@@ -375,19 +353,30 @@ def classify_process_events(
         else:
             _add_core(tid)
 
-    anchor_timestamps = [
+    seed_timestamps = [
         graph.events[sid].timestamp
         for sid in node.seed_ids
-        if (sid in graph.rule_hits_by_id or graph.novelty_scores.get(sid, 0.0) >= 0.75)
-        and sid in graph.events
-        and graph.events[sid].timestamp is not None
+        if sid in graph.events and graph.events[sid].timestamp is not None
     ]
     if node.create_ts is not None:
-        anchor_timestamps.append(node.create_ts)
+        seed_timestamps.append(node.create_ts)
+    seed_timestamps.sort()
 
     is_strong_non_container = not is_container and (
         node.has_novel_image or any(h.score >= 0.80 for h in node.rule_hits)
     )
+    busy_actions = len(node.action_ids) > 8
+
+    def _is_core_dns(ev: NormalizedEvent) -> bool:
+        return (
+            not is_container
+            and not is_helper_noise
+            and not is_benign_infra_domain(ev.domain)
+            and (
+                bool(graph.is_rare_ext_domain(ev.domain))
+                or (is_strong_non_container and graph.novelty_scores.get(ev.physical_id, 0.0) >= 0.65)
+            )
+        )
 
     def _is_high_signal_pipe(ev: object, pid: str) -> bool:
         extra = getattr(ev, "extra", None) or {}
@@ -400,8 +389,7 @@ def classify_process_events(
         )
 
     container_drops: list[tuple[float, float, str]] = []
-    novel_ordinary_drops: list[tuple[float, float, str]] = []
-    ordinary_actions: list[tuple[float, str, bool]] = []
+    ordinary_actions: list[tuple[float, str]] = []
     for aid in node.action_ids:
         aev = graph.events.get(aid)
         if aev is None:
@@ -428,9 +416,7 @@ def classify_process_events(
                 _add_ambient(aid)
             continue
         if aev.event_type == "Sysmon:22":
-            if (not is_container and aev.domain and graph.is_rare_ext_domain(aev.domain)) or (
-                not is_container and (is_strong_non_container or graph.novelty_scores.get(aid, 0.0) >= 0.45)
-            ):
+            if _is_core_dns(aev):
                 _add_core(aid)
             else:
                 _add_ambient(aid)
@@ -498,8 +484,7 @@ def classify_process_events(
                 _add_ambient(aid)
             continue
         if (
-            not is_container
-            and is_file_drop_type
+            is_file_drop_type
             and npath
             and (node.is_create_seed or is_strong_non_container)
             and (
@@ -509,46 +494,33 @@ def classify_process_events(
         ):
             _add_core(aid)
             continue
-        if aid in graph.novelty_scores:
-            if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
-                if graph.novelty_scores.get(aid, 0.0) >= 0.50 or is_strong_non_container:
-                    _add_core(aid)
-                else:
-                    _add_ambient(aid)
-                continue
-            if is_file_drop_type:
-                is_high_drop = bool(
-                    npath
-                    and (
-                        npath.endswith(_HIGH_SIGNAL_DROP_EXTS)
-                        or any(m in npath for m in _HIGH_SIGNAL_DROP_PATH_MARKERS)
-                    )
-                )
-                if is_high_drop:
-                    _add_core(aid)
-                    continue
-                dist = (
-                    min(abs(aev.timestamp - ats) for ats in anchor_timestamps)
-                    if (aev.timestamp is not None and anchor_timestamps)
-                    else 1e9
-                )
-                novel_ordinary_drops.append((-graph.novelty_scores.get(aid, 0.0), dist, aid))
-                continue
-            if graph.novelty_scores.get(aid, 0.0) >= 0.45 or is_strong_non_container:
+        if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
+            read_nov = graph.novelty_scores.get(aid, 0.0)
+            if busy_actions:
+                keep_read = read_nov >= 0.78
+            else:
+                keep_read = read_nov >= 0.55 or is_strong_non_container
+            if keep_read:
                 _add_core(aid)
             else:
                 _add_ambient(aid)
             continue
-        dist = (
-            min(abs(aev.timestamp - ats) for ats in anchor_timestamps)
-            if (aev.timestamp is not None and anchor_timestamps)
-            else 1e9
-        )
-        can_promote = (
-            not is_container
-            and (node.is_create_seed or is_strong_non_container)
-        )
-        ordinary_actions.append((dist, aid, can_promote))
+        if aid in graph.novelty_scores:
+            nscore = graph.novelty_scores[aid]
+            if is_file_drop_type or nscore >= 0.65 or (
+                is_strong_non_container and not busy_actions and nscore >= 0.50
+            ):
+                _add_core(aid)
+            else:
+                _add_ambient(aid)
+            continue
+        if not (node.is_create_seed or is_strong_non_container) or aev.timestamp is None or not seed_timestamps:
+            _add_ambient(aid)
+            continue
+        pos = bisect_left(seed_timestamps, aev.timestamp)
+        neighbors = seed_timestamps[max(0, pos - 1) : pos + 1]
+        dist = min(abs(aev.timestamp - ts) for ts in neighbors)
+        ordinary_actions.append((dist, aid))
 
     if container_drops:
         container_drops.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -558,20 +530,11 @@ def classify_process_events(
             else:
                 _add_ambient(aid)
 
-    novel_ordinary_drops.sort(key=lambda item: (item[0], item[1], item[2]))
-    for idx, (_, _, aid) in enumerate(novel_ordinary_drops):
-        if idx < 12:
+    ordinary_actions.sort()
+    max_ord = 4 if busy_actions else 6
+    for idx, (dist, aid) in enumerate(ordinary_actions):
+        if dist <= 120.0 and idx < max_ord:
             _add_core(aid)
-        else:
-            _add_ambient(aid)
-
-    ordinary_actions.sort(key=lambda item: (item[0], item[1]))
-    promoted_ord = 0
-    ord_cap = 10 if is_strong_non_container else 8
-    for _, aid, can_promote in ordinary_actions:
-        if can_promote and promoted_ord < ord_cap:
-            _add_core(aid)
-            promoted_ord += 1
         else:
             _add_ambient(aid)
 
@@ -580,6 +543,9 @@ def classify_process_events(
         if xev is None:
             continue
         if xid not in graph.rule_hits_by_id:
+            if xev.event_type == "Sysmon:22" and not _is_core_dns(xev):
+                _add_ambient(xid)
+                continue
             if xev.event_type in {"Sysmon:17", "Sysmon:18"}:
                 if _is_high_signal_pipe(xev, xid):
                     _add_core(xid)
@@ -629,12 +595,6 @@ def classify_process_events(
             _add_core(mev.physical_id)
             continue
         tgt_norm = _fold_path(mev.target_path)
-        if tgt_norm and tgt_norm == img_norm:
-            if node.has_novel_image:
-                _add_core(mev.physical_id)
-            else:
-                _add_ambient(mev.physical_id)
-            continue
         is_sys_lib = bool(
             tgt_norm
             and (tgt_norm.startswith(_SYS_LIB_PREFIXES) or _is_same_vendor_bundle_path(node.image, tgt_norm))
@@ -668,28 +628,18 @@ def classify_process_events(
         if is_cred_sys_dll or is_dotnet_inject_dll:
             _add_core(mev.physical_id)
             continue
-        elapsed_after_create = (
-            (mev.timestamp - node.create_ts)
-            if (node.create_ts is not None and mev.timestamp is not None)
-            else None
-        )
-        if elapsed_after_create is not None and elapsed_after_create > 300.0:
-            _add_ambient(mev.physical_id)
-            continue
         if selective_sysmon7 and (mev.source_type == "sysmon" or tgt_norm in folded_sysmon7_targets):
             _add_core(mev.physical_id)
             continue
         if total_sys_mods >= 10:
             _add_ambient(mev.physical_id)
             continue
-        near_create = (
-            elapsed_after_create is not None
-            and -1.0 <= elapsed_after_create <= 180.0
+        elapsed_after_create = (
+            mev.timestamp - node.create_ts if mev.timestamp is not None and node.create_ts is not None else None
         )
-        if near_create:
+        if elapsed_after_create is not None and -1.0 <= elapsed_after_create <= 5.0:
             in_sysmon = 0 if (tgt_norm in folded_sysmon7_targets or mev.source_type == "sysmon") else 1
-            delta = abs((mev.timestamp or 0.0) - (node.create_ts or 0.0))
-            startup_sys_mods.append((in_sysmon, delta, mev.physical_id))
+            startup_sys_mods.append((in_sysmon, abs(elapsed_after_create), mev.physical_id))
         else:
             _add_ambient(mev.physical_id)
 
@@ -725,7 +675,7 @@ def classify_process_events(
         is_core_flow = (
             is_rare_or_lat
             or include_all_flows
-            or (not busy_flows and graph.novelty_scores.get(fev.physical_id, 0.0) >= 0.72)
+            or (not busy_flows and fev.physical_id in graph.novelty_scores)
             or (not is_container and not busy_flows and dst_cls == "ext")
         )
         if is_core_flow:
@@ -740,8 +690,9 @@ def classify_process_events(
         else:
             _add_ambient(fev.physical_id)
 
-    sig_uid_count = 0
+    signal_uid_count = 0
     nonsig_uid_count = 0
+    sig_cap = 6 if is_container else 24
     for zuid in sorted(node.zeek_uids):
         zpids = graph._expand_zeek_uid(zuid)
         has_sig = any(
@@ -757,21 +708,17 @@ def classify_process_events(
             )
             for zpid in zpids
         )
-        if is_container and not has_sig:
+        novel_container_uid = is_container and any(zpid in graph.novelty_scores for zpid in zpids)
+        if has_sig or novel_container_uid:
+            if signal_uid_count >= sig_cap:
+                continue
+            signal_uid_count += 1
+        elif is_container or busy_flows or nonsig_uid_count >= 8:
             for zpid in zpids:
                 _add_ambient(zpid)
             continue
-        if not has_sig:
-            if busy_flows or nonsig_uid_count >= 16:
-                for zpid in zpids:
-                    _add_ambient(zpid)
-                continue
-            nonsig_uid_count += 1
         else:
-            sig_cap = 8 if is_container else 40
-            if sig_uid_count >= sig_cap:
-                continue
-            sig_uid_count += 1
+            nonsig_uid_count += 1
         for zpid in zpids:
             zev = graph.events.get(zpid)
             if not has_sig and zpid not in graph.rule_hits_by_id and zev is not None and _is_mundane_zeek_file(zev):
@@ -846,19 +793,29 @@ def cap_physical_ids(
         if not _take(pid):
             break
 
+    rule_scores = {
+        pid: max(h.score for h in hits)
+        for pid in ordered_all if (hits := graph.rule_hits_by_id.get(pid))
+    }
+    # Give each as-yet unrepresented cluster its best surviving witness before
+    # repeated rule hits or explicitly expanded lineage consume the cap.
+    if len(per_cluster_ids) > 1:
+        for cluster, c_ids in zip(clusters, per_cluster_ids, strict=True):
+            if c_ids and chosen_set.isdisjoint(c_ids):
+                seeds = set(cluster.seed_ids)
+                best = max(c_ids, key=lambda pid: (
+                    rule_scores.get(pid, 0.0), pid in seeds or pid in graph.novel_image_ids,
+                ))
+                if not _take(best):
+                    break
+
     if len(selected) < max_physical_ids:
         for pid in extra_ids:
             if not _take(pid):
                 break
 
     if len(selected) < max_physical_ids:
-        rule_ranked: list[tuple[float, str]] = []
-        for pid in ordered_all:
-            hits = graph.rule_hits_by_id.get(pid)
-            if hits:
-                rule_ranked.append((-max(h.score for h in hits), pid))
-        rule_ranked.sort(key=lambda item: (item[0], item[1]))
-        for _, pid in rule_ranked:
+        for pid in sorted(rule_scores, key=lambda pid: (-rule_scores[pid], pid)):
             if not _take(pid):
                 break
 
@@ -913,7 +870,7 @@ def cap_physical_ids(
             for c in clusters
             for pk in c.process_keys
             if (node := graph.procs.get(pk)) is not None
-            and any(pid in chosen_set for pid in node.create_ids or node.action_ids)
+            and (not chosen_set.isdisjoint(node.create_ids) or not chosen_set.isdisjoint(node.action_ids))
         }
         matched_term_per_cluster: list[list[str]] = []
         other_term_per_cluster: list[list[str]] = []

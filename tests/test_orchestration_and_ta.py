@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import time
 import unittest
@@ -32,7 +33,9 @@ from submission_agent.orchestration.nodes import (
     build_env_node,
     select_deterministic_clusters,
 )
-from submission_agent.schema import CandidateHit, NormalizedEvent
+from submission_agent.orchestration.nodes.ta_attribute import build_ta_candidate_pool, ta_attribute_node
+from submission_agent.orchestration.ta_calibrator import select_diverse_evidence
+from submission_agent.schema import CandidateHit, NormalizedEvent, ScenarioPrediction
 from submission_agent.tools import EvidenceBasket, ForensicToolbox
 
 
@@ -364,7 +367,8 @@ class TestOrchestrationAndTA(unittest.TestCase):
             self.assertEqual(state.mode, "adjudicator_benign")
             self.assertTrue(captured)
             self.assertIn("<BASELINE_STATS>", captured[0])
-            self.assertIn("No cluster triggered a high-confidence (>=0.85) behavioral rule", captured[0])
+            self.assertIn("no high-confidence rule anchor", captured[0])
+            self.assertIs(state.adjudicate_meta["zero_anchor_blind"], True)
             self.assertIn("Investigator speculated malicious admin tool", captured[0])
 
     def test_ta_primary_secondary_split_and_borda_diversity(self) -> None:
@@ -441,6 +445,128 @@ class TestOrchestrationAndTA(unittest.TestCase):
         self.assertIn("TA0002", voted)
         self.assertIn("p1", voted["TA0002"])
         self.assertIn("p2", voted["TA0002"])
+
+    def test_ta_grounding_survives_the_physical_cap_and_provider_failure(self) -> None:
+        graph = ScenarioEntityGraph("ta-scope")
+        submitted = [f"record-{i}" for i in range(260)]
+        support = ["uncapped", "accepted-extra", "ambient-rule"]
+        noise = ["bystander", "excluded", "not-indexed", "pruned-host", "other-cluster"]
+        for i, pid in enumerate(submitted + support + noise, 1):
+            graph.events[pid] = NormalizedEvent(pid, "events.log", i, "audit", host="host")
+        graph.events["pruned-host"].host = "other"
+        graph.rule_hits_by_id["uncapped"] = [
+            CandidateHit("uncapped", "unit", "CREDENTIAL_ACCESS", 0.90, ("TA0006",)),
+            CandidateHit("uncapped", "unit", "DISABLE_AUDIT", 0.92, ("TA0112",)),
+        ]
+        graph.rule_hits_by_id["ambient-rule"] = [
+            CandidateHit("ambient-rule", "unit", "ESTABLISH_PERSISTENCE", 0.91, ("TA0003",))
+        ]
+        core = submitted + ["uncapped", "excluded", "not-indexed", "index-only", "pruned-host"]
+        ambient = ["bystander", "ambient-rule"]
+        attack = EntityCluster("C001", ["host"], 1.0, 2.0, 5.0, event_ids=core + ambient,
+                               core_witness_ids=core, ambient_ids=ambient)
+        other = EntityCluster("C002", ["host"], 1.0, 2.0, 3.0, event_ids=["other-cluster"])
+        state = _make_mock_state(graph=graph, clusters=[attack, other])
+        state.final_clusters = [attack]
+        state.final_confirmed_ids = submitted.copy()
+        state.expanded_extra = ["accepted-extra", "index-only"]
+        state.excluded_pids = {"excluded"}
+        state.cohesion_pruned_hosts = ["other"]
+        state.checkpoint_prediction = ScenarioPrediction(
+            {"TA0009": ["other-cluster", "accepted-extra", "not-indexed"]}, ["accepted-extra"]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state.ctx.index_path = Path(tmp) / "Label_Index.json"
+            indexed = {*graph.events, "index-only"} - {"not-indexed"}
+            state.ctx.index_path.write_text(json.dumps(dict.fromkeys(indexed, {})), encoding="utf-8")
+            self.assertEqual(set(build_ta_candidate_pool(state)), set(submitted + support))
+            graph.index_path = state.ctx.index_path
+            state.ctx.index_path = Path(tmp) / "missing-index.json"
+            with mock.patch.object(state.router, "call_structured",
+                                   return_value=StructuredCallResult(ok=False, error="provider unavailable")):
+                ta_attribute_node(state)
+            self.assertEqual(state.final_confirmed_ids, submitted)
+            self.assertEqual(state.ta_map["TA0006"], ["uncapped"])
+            self.assertEqual(state.ta_map["TA0112"], ["uncapped"])
+            self.assertEqual(state.ta_map["TA0003"], ["ambient-rule"])
+            self.assertEqual(state.ta_map["TA0009"], ["accepted-extra"])
+            self.assertEqual(state.node_outcomes["ta_attribute"], "provider_failed")
+            state.final_prediction = ScenarioPrediction({}, [])
+            ta_attribute_node(state)
+            self.assertEqual(state.ta_map, {})
+
+    def test_ta_two_votes_and_strong_zero_vote_anchors(self) -> None:
+        events = {pid: NormalizedEvent(pid, "events.log", i, "audit")
+                  for i, pid in enumerate(("voted", "strong", "weak", "single-rule"), 1)}
+        hits = {
+            "voted": [CandidateHit("voted", "unit", "PRIMARY", 0.82, ("TA0007", "TA0011"))],
+            "strong": [CandidateHit("strong", "unit", "PRIMARY_STRONG", 0.88, ("TA0006", "TA0112"))],
+            "weak": [CandidateHit("weak", "unit", "EVASION_DLL_STAGING_SYSTEM", 0.87, ("TA0005", "TA0002"))],
+            "single-rule": [CandidateHit("single-rule", "unit", "COLLECTION", 0.87, ("TA0009",))],
+        }
+        kwargs = dict(alias_to_pid={"E1": "voted"}, confirmed_ids=list(events),
+                      events_by_id=events, rule_hits_by_id=hits)
+        single = [{"ta": "TA0007", "confidence": 0.73, "evidence_aliases": ["E1"]}]
+        self.assertEqual(aggregate_voted_tactics([single, []], **kwargs)["TA0007"], ["voted"])
+        zero = aggregate_voted_tactics([[], [], []], **kwargs)
+        self.assertEqual(zero, {"TA0006": ["strong"], "TA0009": ["single-rule"]})
+        weak_only = aggregate_voted_tactics([[], [], []], alias_to_pid={}, confirmed_ids=["weak"],
+                                            events_by_id=events, rule_hits_by_id=hits)
+        self.assertNotIn("TA0005", weak_only)
+
+    def test_ta_anchor_and_independent_actions_outrank_equivalent_copies(self) -> None:
+        events = {
+            pid: NormalizedEvent(pid, "events.log", i, source, timestamp=100.0, host="host",
+                                 event_type=kind, image_path=image)
+            for i, (pid, source, kind, image) in enumerate([
+                ("copy", "sysmon", "Sysmon:1", "tool.exe"),
+                ("anchor", "ecar", "eCAR:PROCESS:CREATE", "tool.exe"),
+                ("distant", "audit", "auditd:EXECVE", "lookup"),
+                ("registry", "sysmon", "Sysmon:13", "registry.exe"),
+            ], 1)
+        }
+        chosen = select_diverse_evidence(
+            ["copy", "anchor", "copy"], fallback_pool=["distant", "registry"], preferred_ids=set(events),
+            anchor_ids={"anchor"}, events_by_id=events,
+            pid_to_cluster={"anchor": "C001", "copy": "C001", "distant": "C002", "registry": "C003"},
+            limit=12,
+        )
+        self.assertEqual(chosen[0], "anchor")
+        self.assertEqual(set(chosen), {"anchor", "registry", "distant"})
+
+    def test_ta_panel_alternates_drafts_and_funds_each_slot_before_launch(self) -> None:
+        graph = ScenarioEntityGraph("ta-panel")
+        graph.events["record"] = NormalizedEvent("record", "events.log", 1, "audit")
+        attack = EntityCluster("C001", ["host"], 1.0, 2.0, 4.0, event_ids=["record"])
+        state = _make_mock_state(graph=graph, clusters=[attack])
+        state.final_confirmed_ids = ["record"]
+        state.final_clusters = [attack]
+        state.basket.register_event("not-displayed")
+        alias = state.basket.register_event("record")
+        state.proposal = InvestigationProposal(
+            verdict="attack", confirmed_clusters=[attack],
+            draft_tactics=[{"ta": "TA0006", "evidence_aliases": [alias]}],
+        )
+        votes = [{"ta": "TA0006", "confidence": 0.9, "evidence_aliases": [alias]}]
+        calls: list[tuple[str, str, bool, set[str], float]] = []
+
+        def capture(*, model: str, messages: list[dict[str, str]], effort_override: str,
+                    valid_aliases: set[str], scenario_budget_remaining_cny: float, **_kw: object) -> StructuredCallResult:
+            calls.append((model, effort_override, "Draft tactics from investigation" in messages[1]["content"],
+                          valid_aliases, scenario_budget_remaining_cny))
+            return StructuredCallResult(ok=True, data={"tactics": votes}, model=model,
+                                        response=LLMResponse("{}", model, "low", 10, 10, 0.001), cost_cny=0.001)
+
+        with mock.patch.object(state.router, "call_structured", side_effect=capture):
+            ta_attribute_node(state)
+        self.assertCountEqual(
+            [(m, draft) for m, _, draft, _, _ in calls],
+            [("deepseek-v4.1-flash", True), ("glm-5.3", False), ("hy4", True),
+             ("deepseek-v4.1-flash", False), ("deepseek-v4.1-flash", True)],
+        )
+        self.assertTrue(all(eff == "low" and valid == {alias} and cap > 0 for _, eff, _, valid, cap in calls))
+        self.assertAlmostEqual(sum(cap for _, _, _, _, cap in calls), 1.0)
+        self.assertAlmostEqual(state.remaining_budget(), 0.995)
 
 
 if __name__ == "__main__":

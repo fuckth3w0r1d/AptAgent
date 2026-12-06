@@ -119,7 +119,7 @@ def _make_state(graph: ScenarioEntityGraph, *, router: Any = None, budget_cny: f
 
 class TestV17Features(unittest.TestCase):
     def test_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
 
     def test_multiline_baseline_ledger_and_is_compact_decoupled(self) -> None:
         graph = ScenarioEntityGraph("v17-ledger")
@@ -195,14 +195,21 @@ class TestV17Features(unittest.TestCase):
     def test_client_timeout_cooling_and_complexity_budget(self) -> None:
         budget = BudgetTracker(max_budget_cny=20.0, total_time_limit_seconds=3300.0)
         client = OpenAICompatClient(base_url="http://localhost", api_key="k", budget=budget)
-        self.assertFalse(client.is_provider_cooling("glm-5.3-flash"))
-        client._record_timeout_for_cooling("glm-5.3-flash", sse_empty_guard=True)
-        self.assertTrue(client.is_provider_cooling("glm-5.3-flash"))
-        client._record_timeout_for_cooling("deepseek-v4.1-flash", sse_empty_guard=False)
-        self.assertFalse(client.is_provider_cooling("deepseek-v4.1-flash"))
-        client._record_timeout_for_cooling("deepseek-v4.1-flash", sse_empty_guard=False)
-        self.assertTrue(client.is_provider_cooling("deepseek-v4.1-flash"))
-        client._reset_timeout_streak("deepseek-v4.1-flash")
+        glm, deepseek = "glm-5.3-flash", "deepseek-v4.1-flash"
+        self.assertFalse(client.is_provider_cooling(glm))
+        client._record_timeout_for_cooling(glm)
+        client._record_timeout_for_cooling(deepseek)
+        self.assertFalse(client.is_provider_cooling(glm))
+        self.assertFalse(client.is_provider_cooling(deepseek))
+        client._record_timeout_for_cooling(glm)
+        self.assertTrue(client.is_provider_cooling(glm))
+        self.assertFalse(client.is_provider_cooling(deepseek))
+
+        client._reset_timeout_streak(deepseek)
+        client._record_timeout_for_cooling(deepseek)
+        self.assertFalse(client.is_provider_cooling(deepseek))
+        client._record_timeout_for_cooling(deepseek)
+        self.assertTrue(client.is_provider_cooling(deepseek))
 
         low_alloc = budget.allocate_scenario_budget(21, complexity_weight=0.45, scenario_workers=3)
         std_alloc = budget.allocate_scenario_budget(21, complexity_weight=1.0, scenario_workers=3)

@@ -7,7 +7,7 @@ from collections import Counter
 from submission_agent.context.assembler import build_triage_messages
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import run_parallel_slots
-from submission_agent.orchestration.state import InvestigationState, TriageOutcome
+from submission_agent.orchestration.state import InvestigationState, TriageOutcome, call_failure_status, decision_reserve
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.orchestration.triage")
@@ -16,6 +16,8 @@ logger = get_logger("aptagent.orchestration.triage")
 def _select_triage_k(state: InvestigationState) -> int:
     rem_s = state.remaining_seconds()
     rem_b = state.remaining_budget()
+    if state.tier == 1 and rem_s > 75.0 and rem_b >= 0.14:
+        return 4
     if state.tier <= 2 and rem_s > 45.0 and rem_b >= 0.05:
         return 3
     if state.tier <= 3 and rem_s > 30.0 and rem_b >= 0.025:
@@ -24,6 +26,7 @@ def _select_triage_k(state: InvestigationState) -> int:
 
 
 def triage_node(state: InvestigationState) -> InvestigationState:
+    state.node_outcomes["triage"] = "unsupported"
     state.refresh_tier()
     graph = state.graph
     basket = state.basket
@@ -36,18 +39,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         return state
 
     k = _select_triage_k(state)
-    shared_msgs = build_triage_messages(
-        graph=graph,
-        basket=basket,
-        initial_clusters=state.initial_clusters,
-        is_compact=state.is_compact,
-        pid_to_clusters=toolbox.pid_to_clusters,
-        max_compact_events=min(state.max_events, 120),
-        shuffle_tail_seed=None,
-        fixed_head=35,
-        supplemental_focus=False,
-    )
-    focus_msgs = (
+    slot_messages = [
         build_triage_messages(
             graph=graph,
             basket=basket,
@@ -55,68 +47,53 @@ def triage_node(state: InvestigationState) -> InvestigationState:
             is_compact=state.is_compact,
             pid_to_clusters=toolbox.pid_to_clusters,
             max_compact_events=min(state.max_events, 120),
-            shuffle_tail_seed=None,
+            shuffle_tail_seed=17 + idx * 31,
             fixed_head=35,
-            supplemental_focus=True,
+            supplemental_focus=idx in (1, 2),
         )
-        if k >= 3 and not state.is_compact
-        else shared_msgs
-    )
-    slot_messages = [focus_msgs if (k >= 3 and idx == k - 1) else shared_msgs for idx in range(k)]
-
-    slot_prefs = [
-        ["deepseek-v4.1-flash"],
-        ["hy4-flash", "hy4"],
-        ["glm-5.3-flash"],
-    ][:k]
-
+        for idx in range(k)
+    ]
+    models = ["deepseek-v4.1-flash", "hy4-flash", "glm-5.3-flash"]
+    if k == 4:
+        models.insert(1, "deepseek-v4.1-flash")
     panel = router.pick_diverse_panel(
-        "triage",
-        count=k,
-        strong_tier=False,
-        slot_preferences=slot_prefs,
+        "triage", count=k, strong_tier=False, slot_preferences=[[model] for model in models[:k]],
     )
+    efforts = ["none" if k == 4 and idx == 1 else "low" for idx in range(len(panel))]
+    token_caps = [3072 if effort == "none" else 4096 for effort in efforts]
+    estimates = [
+        router.estimate_call_cost(model, slot_messages[idx], effort=efforts[idx], max_tokens=token_caps[idx])
+        for idx, model in enumerate(panel)
+    ]
+    cheapest = min((cost for cost in estimates if cost > 0), default=0.0)
+    reserve = decision_reserve(state.remaining_budget(), cheapest_call=cheapest)
+    budgets = state.plan_panel_budgets(estimates, reserve_for_later=reserve)
+    admitted = [idx for idx, amount in enumerate(budgets) if amount]
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
         time.monotonic() + 65.0,
     )
     valid_cids = set(basket.visible_cluster_ids)
 
-    def _run_slot(slot_idx: int) -> tuple[bool, dict[str, object], float]:
-        mdl = panel[slot_idx] if slot_idx < len(panel) else None
-        low_m = (mdl or "").lower()
-        eff = "none" if ("deepseek" in low_m or ("hy4" in low_m and "flash" not in low_m)) else "low"
-        max_toks = 3072 if eff == "none" else 4096
-        slot_msgs = slot_messages[slot_idx] if slot_idx < len(slot_messages) else shared_msgs
-        wait_cap = 40.0 if eff == "none" else 55.0
-        est_c = router.estimate_call_cost(mdl, slot_msgs, effort=eff, max_tokens=max_toks) if mdl else 0.02
-        slot_reserve = state.reserve_up_to(est_c)
-        try:
-            res = router.call_structured(
-                role="triage",
-                messages=slot_msgs,
-                model=mdl,
-                effort_override=eff,
-                max_tokens_override=max_toks,
-                scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
-                max_wait_seconds=wait_cap,
-                deadline=stage_deadline,
-                scenario_name=graph.scenario_name,
-                valid_clusters=valid_cids,
-                allow_fallback=True,
-                allow_repair=True,
-            )
-            state.record_llm_usage(
-                res.cost_cny,
-                calls=1 if res.response is not None else 0,
-                released_reservation=slot_reserve,
-            )
-            return res.ok, res.data, res.cost_cny
-        except Exception:
-            state.release_scenario_budget(slot_reserve)
-            raise
+    def _run_slot(slot_idx: int):
+        idx = admitted[slot_idx]
+        res = state.call_model(
+            role="triage",
+            messages=slot_messages[idx],
+            model=panel[idx],
+            effort_override=efforts[idx],
+            max_tokens_override=token_caps[idx],
+            scenario_budget_remaining_cny=budgets[idx],
+            max_wait_seconds=40.0 if efforts[idx] == "none" else 55.0,
+            deadline=stage_deadline,
+            scenario_name=graph.scenario_name,
+            valid_clusters=valid_cids,
+            allow_fallback=True,
+            allow_repair=True,
+        )
+        return res.data if res.ok else {}, "unsupported" if res.ok else call_failure_status(res)
 
-    raw_results = run_parallel_slots(k, _run_slot, default_on_error=(False, {}, 0.0))
+    raw_results = run_parallel_slots(len(admitted), _run_slot, default_on_error=({}, "provider_failed"))
 
     attack_votes = 0
     benign_votes = 0
@@ -125,8 +102,8 @@ def triage_node(state: InvestigationState) -> InvestigationState:
     attack_summaries: list[tuple[float, str]] = []
     benign_confs: list[float] = []
 
-    for ok, data, _ in raw_results:
-        if not ok or not isinstance(data, dict):
+    for data, _ in raw_results:
+        if not data:
             continue
         verdict = normalize_verdict(data.get("verdict"))
         if verdict not in {"attack", "benign"}:
@@ -156,10 +133,13 @@ def triage_node(state: InvestigationState) -> InvestigationState:
 
     total_valid = attack_votes + benign_votes
     if total_valid == 0:
-        state.triage = TriageOutcome(status="failed")
+        failures = {status for _, status in raw_results}
+        status = "timed_out" if "timed_out" in failures else "provider_failed" if "provider_failed" in failures else "unsupported"
+        state.node_outcomes["triage"] = status
+        state.triage = TriageOutcome(status=status)
         return state
 
-    is_attack = attack_votes >= 2 if k >= 2 else attack_votes >= 1
+    is_attack = attack_votes >= 2 if total_valid >= 2 else attack_votes >= 1
     if not is_attack:
         all_leads = [
             cid
@@ -180,6 +160,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
                 confidence=avg_b,
             )
         else:
+            state.node_outcomes["triage"] = "verified_benign"
             state.triage = TriageOutcome(
                 status="benign",
                 attack_votes=attack_votes,
@@ -189,6 +170,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
                 confidence=avg_b,
             )
     else:
+        state.node_outcomes["triage"] = "attack"
         cluster_thresh = max(2, math.ceil(attack_votes / 2)) if attack_votes >= 2 else 1
         ranked_confirm = sorted(confirm_votes.items(), key=lambda item: (-item[1], item[0]))
         consensus_ids = [cid for cid, cnt in ranked_confirm if cnt >= cluster_thresh]

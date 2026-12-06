@@ -4,6 +4,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from submission_agent.parsers.common import normalize_host
+
 
 @dataclass(slots=True)
 class StepHypothesis:
@@ -65,8 +67,8 @@ class InvestigationLedger:
                 resolved_dst = ip_resolver(raw_dst, None)
                 if resolved_dst:
                     raw_dst = resolved_dst.strip().lower()
-        src = raw_src.split(".", 1)[0]
-        dst = raw_dst.split(".", 1)[0]
+        src = normalize_host(raw_src)
+        dst = normalize_host(raw_dst)
         if not src or not dst or src == dst:
             return
         self.causal_links.append(

@@ -44,10 +44,8 @@ _PERSIST_BRIDGE_TYPES = frozenset(
         "WinWMI:5861",
     }
 )
-_AD_AND_SHARE_BRIDGE_TYPES = frozenset(
+_AD_ACTOR_BRIDGE_TYPES = frozenset(
     {
-        "WinSec:5140",
-        "WinSec:5145",
         "WinSec:4662",
         "WinSec:4720",
         "WinSec:4728",
@@ -56,6 +54,7 @@ _AD_AND_SHARE_BRIDGE_TYPES = frozenset(
         "WinSec:1102",
     }
 )
+_AD_AND_SHARE_BRIDGE_TYPES = _AD_ACTOR_BRIDGE_TYPES | {"WinSec:5140", "WinSec:5145"}
 _EXEC_PID_BRIDGE_TYPES = frozenset(
     {
         "WinPS:4104",
@@ -73,6 +72,12 @@ _EXEC_BRIDGE_SKIP_CONTAINER_TYPES = frozenset({"WinSys:7045", "WinWMI:5861", "Wi
 _GENERIC_PERSIST_FILENAMES = frozenset(
     {"config.xml", "update.exe", "setup.exe", "index.html", "default.xml", "settings.json"}
 )
+
+
+def _account_domain(user: str) -> str:
+    value = user.strip().lower()
+    domain = value.rsplit("\\", 1)[0] if "\\" in value else value.partition("@")[2]
+    return domain.rstrip(".")
 
 
 def attach_exec_pid_host_bridges(graph: ScenarioEntityGraph) -> None:
@@ -335,7 +340,7 @@ def apply_smb_ad_and_slow_session_bridges(
     slow_links: list[dict[str, str]] = []
 
     seed_by_host_user: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
-    seed_by_user: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
+    seed_by_user: dict[str, list[tuple[float, str, str, str]]] = defaultdict(list)
     for pkey in seed_proc_keys:
         node = graph.procs[pkey]
         if path_basename(node.image) in _CONTAINER_NAMES:
@@ -344,10 +349,10 @@ def apply_smb_ad_and_slow_session_bridges(
         if not is_strong_node:
             continue
         su = short_user(node.user)
-        ts = node.create_ts if node.create_ts is not None else 0.0
-        if su and su not in {"system", "root", "local service", "network service"}:
-            seed_by_host_user[(node.host, su)].append((ts, pkey))
-            seed_by_user[su].append((ts, node.host, pkey))
+        if node.create_ts is None or not su or su in {"-", "system", "root", "local service", "network service", "anonymous logon"}:
+            continue
+        seed_by_host_user[(node.host, su)].append((node.create_ts, pkey))
+        seed_by_user[su].append((node.create_ts, node.host, pkey, _account_domain(node.user)))
 
     bridged_zeek_uids: set[str] = set()
     for pid, ev in graph.events.items():
@@ -430,46 +435,45 @@ def apply_smb_ad_and_slow_session_bridges(
                                     "indicator": f"{src_h}->{dst_h}:{ev.event_type}",
                                 }
                             )
-        if ev.event_type in {"WinSec:4662", "WinSec:4720", "WinSec:4728", "WinSec:4732", "WinSec:4756", "WinSec:1102"} and ev.timestamp is not None:
-            raw_actor_user = (
-                str(ev.extra.get("subject_user") or ev.user or "")
-                if ev.event_type in {"WinSec:4728", "WinSec:4732", "WinSec:4756"}
-                else (ev.user or "")
+        if ev.event_type not in _AD_ACTOR_BRIDGE_TYPES or ev.timestamp is None:
+            continue
+        actor = str(ev.extra.get("subject_user") or ev.user or "")
+        su = short_user(actor)
+        actor_domain = _account_domain(actor)
+        user_seeds = seed_by_user.get(su)
+        if not user_seeds or (not ev.src_ip and su.endswith("$")):
+            continue
+        src_host = graph.resolve_ip_host(ev.src_ip, ev.timestamp) if ev.src_ip and ip_class(ev.src_ip) == "int" else ""
+        event_host = graph.resolve_host_name(ev.host)
+        candidates: list[tuple[bool, float, str, str]] = []
+        for ts, host, pkey, domain in user_seeds:
+            if not ev.src_ip and domain and actor_domain and domain != actor_domain:
+                # One side may use the NetBIOS name and the other its DNS form.
+                if domain != actor_domain.partition(".")[0] and actor_domain != domain.partition(".")[0]:
+                    continue
+            lag = ev.timestamp - ts
+            if not -60.0 <= lag <= 10800.0:
+                continue
+            if ev.src_ip:
+                direct = bool(src_host) and src_host == host and abs(lag) <= 300.0
+            else:
+                direct = lag <= 3600.0 or (bool(event_host) and event_host == graph.resolve_host_name(host))
+            candidates.append((not direct, abs(lag), host, pkey))
+        if not candidates:
+            continue
+        link_only, _, best_h, best_pk = min(candidates)
+        if not link_only:
+            dsu.union(snode, f"P:{best_pk}")
+            claimed_event_ids.add(pid)
+        if event_host and best_h and event_host != graph.resolve_host_name(best_h):
+            slow_links.append(
+                {
+                    "src_host": best_h,
+                    "dst_host": event_host,
+                    "type": "slow_ad_session_bridge",
+                    "indicator": f"{best_h}->{event_host}:{su}:{ev.event_type}",
+                }
             )
-            su = short_user(raw_actor_user)
-            if su and su in seed_by_user:
-                cands = [
-                    (abs(ev.timestamp - ts), ts, h, pk)
-                    for ts, h, pk in seed_by_user[su]
-                    if -60.0 <= (ev.timestamp - ts) <= 10800.0
-                ]
-                if cands:
-                    cands.sort(key=lambda x: x[0])
-                    delta, _, best_h, best_pk = cands[0]
-                    src_h_from_ip = (
-                        graph.resolve_ip_host(ev.src_ip, ev.timestamp)
-                        if ev.src_ip and ip_class(ev.src_ip) == "int"
-                        else ""
-                    )
-                    tight_exact = (
-                        delta <= 300.0
-                        and su not in {"system", "root", "local service", "network service"}
-                        and bool(src_h_from_ip)
-                        and src_h_from_ip == best_h
-                    )
-                    if tight_exact:
-                        dsu.find(snode)
-                        dsu.union(snode, f"P:{best_pk}")
-                        claimed_event_ids.add(pid)
-                    if ev.host and best_h and ev.host != best_h:
-                        slow_links.append(
-                            {
-                                "src_host": best_h,
-                                "dst_host": ev.host,
-                                "type": "slow_ad_session_bridge",
-                                "indicator": f"{best_h}->{ev.host}:{su}:{ev.event_type}",
-                            }
-                        )
 
     for (dst_h, src_ip), login_pids in graph.logins_by_host_src_ip.items():
         if graph.is_sensor_host(dst_h):
@@ -500,7 +504,7 @@ def apply_smb_ad_and_slow_session_bridges(
             dst_procs.sort(key=lambda x: abs(x[0] - lev.timestamp))
             src_ts, src_pk = src_procs[0]
             dst_ts, dst_pk = dst_procs[0]
-            if abs(lev.timestamp - src_ts) <= 300.0 and abs(dst_ts - lev.timestamp) <= 300.0:
+            if abs(lev.timestamp - src_ts) <= 1800.0 and abs(dst_ts - lev.timestamp) <= 1800.0:
                 dsu.union(f"P:{src_pk}", f"P:{dst_pk}")
                 if lpid not in graph.procs[dst_pk].aux_ids:
                     graph.procs[dst_pk].aux_ids.append(lpid)

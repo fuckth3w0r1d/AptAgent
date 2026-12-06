@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-import math
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from submission_agent.config import PipelineConfig
+from submission_agent.llm.budget import BUDGET_EPSILON_CNY
 from submission_agent.llm.catalog import (
-    estimate_cost_cny,
+    estimate_request_cost_cny,
     get_model_spec,
     safe_reasoning_effort,
     select_available_model,
@@ -34,11 +34,11 @@ _FAMILY_PREFERRED_STRONG: dict[str, tuple[str, ...]] = {
     FAMILY_GLM: ("glm-5.3", "glm-5.3-flash"),
     FAMILY_HY4: ("hy4", "hy4-flash"),
 }
-_SAME_FAMILY_DOWNGRADE: dict[str, str] = {
-    "glm-5.3": "glm-5.3-flash",
-    "hy4": "hy4-flash",
+_BUDGET_DOWNGRADE_ORDER: dict[str, tuple[str, ...]] = {
+    "glm-5.3": ("deepseek-v4.1-flash", "hy4-flash"),
+    "hy4": ("hy4-flash", "deepseek-v4.1-flash", "glm-5.3-flash"),
+    "deepseek-v4.1-flash": ("hy4-flash", "glm-5.3-flash"),
 }
-_FLASH_ONLY_ROLES = frozenset({"triage", "investigator", "blindspot_audit"})
 
 
 def is_flash_model(model_name: str) -> bool:
@@ -65,7 +65,7 @@ def calibrate_max_tokens(effort: str, requested: int) -> int:
     if eff == "medium":
         return max(req, 6144)
     if eff == "low":
-        return max(req, 3072)
+        return max(req, 4096)
     return max(req, 1536)
 
 
@@ -152,8 +152,7 @@ class ModelRouter:
         exclude: set[str] | None = None,
         flash_only: bool = False,
     ) -> str | None:
-        only_flash = flash_only or (role.strip().lower() in _FLASH_ONLY_ROLES)
-        pool = self._active_models(exclude=exclude, flash_only=only_flash)
+        pool = self._active_models(exclude=exclude, flash_only=flash_only)
         if not pool:
             return None
         role_cfg = self.config.resolve_llm_role(role)
@@ -171,9 +170,8 @@ class ModelRouter:
         exclude_families: set[str] | None = None,
     ) -> list[str]:
         n = max(1, int(count))
-        only_flash = (not strong_tier) or (role.strip().lower() in _FLASH_ONLY_ROLES)
-        use_strong = strong_tier and not only_flash
-        pool = self._active_models(flash_only=only_flash)
+        use_strong = strong_tier
+        pool = self._active_models(flash_only=not use_strong)
         if not pool:
             return []
         excl_fams = {f.strip().lower() for f in (exclude_families or set()) if f and f.strip()}
@@ -251,27 +249,25 @@ class ModelRouter:
         exclude: set[str] | None = None,
         exclude_families: set[str] | None = None,
         strong_tier: bool | None = None,
+        can_afford: Callable[[str], bool] | None = None,
     ) -> str | None:
         excl = {m.strip().lower() for m in (exclude or set())}
         excl.add(failed_model.strip().lower())
-        role_low = role.strip().lower()
-        if role_low in _FLASH_ONLY_ROLES:
-            only_flash = True
-        elif strong_tier is True:
-            only_flash = False
-        elif strong_tier is False:
-            only_flash = True
-        else:
-            only_flash = is_flash_model(failed_model)
+        only_flash = (
+            not strong_tier if strong_tier is not None else role != "investigator" and is_flash_model(failed_model)
+        )
         pool = self._active_models(exclude=excl, flash_only=only_flash)
+        base = get_model_spec(failed_model).name
+        if base == "glm-5.3":
+            pool = [model for model in pool if get_model_spec(model).name != "glm-5.3-flash"]
+        if can_afford is not None:
+            pool = [model for model in pool if can_afford(model)]
         if not pool:
             return None
-        base = failed_model.strip().lower().rsplit("/", 1)[-1]
-        same_fam_down = _SAME_FAMILY_DOWNGRADE.get(base)
-        if same_fam_down:
-            matched_same = [m for m in pool if m.strip().lower().rsplit("/", 1)[-1] == same_fam_down]
-            if matched_same:
-                return matched_same[0]
+        if base == "hy4":
+            same_family = next((model for model in pool if get_model_spec(model).name == "hy4-flash"), None)
+            if same_family:
+                return same_family
         excl_fams = {f.strip().lower() for f in (exclude_families or set()) if f and f.strip()}
         cand_pool = pool
         if excl_fams:
@@ -291,18 +287,39 @@ class ModelRouter:
         effort: str = "low",
         max_tokens: int = 2400,
     ) -> float:
-        utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
-        approx_in = max(100, math.ceil(utf8_bytes / 3.2) + 64)
-        eff = safe_reasoning_effort(model, effort)
-        if eff in {"high", "max"}:
-            exp_out = min(max_tokens, 4096)
-        elif eff == "medium":
-            exp_out = min(max_tokens, 2600)
-        elif eff == "none":
-            exp_out = min(max_tokens, 700)
-        else:
-            exp_out = min(max_tokens, 1400)
-        return estimate_cost_cny(model, approx_in, exp_out)
+        effective_effort = self.client.effective_reasoning_effort(model, effort)
+        return estimate_request_cost_cny(model, messages, reasoning_effort=effective_effort, max_tokens=max_tokens)[2]
+
+    def _pick_budget_downgrade(
+        self,
+        role: str,
+        model: str,
+        effort: str,
+        messages: list[dict[str, str]],
+        *,
+        budget_cny: float,
+        max_tokens_override: int | None,
+        exclude: set[str],
+        exclude_families: set[str] | None,
+    ) -> tuple[str, str] | None:
+        spec = get_model_spec(model)
+        limits = min(budget_cny, self.client.budget.remaining_cny)
+        candidates: list[tuple[str, str]] = []
+        if effort != "none" and spec.supports_none_off and is_flash_model(model):
+            candidates.append((model, "none"))
+        pool = self._active_models(exclude=exclude, flash_only=True)
+        order = _BUDGET_DOWNGRADE_ORDER.get(spec.name, ("deepseek-v4.1-flash", "hy4-flash"))
+        eligible = [candidate for name in order for candidate in pool if get_model_spec(candidate).name == name]
+        if exclude_families:
+            eligible.sort(key=lambda candidate: model_family(candidate) in exclude_families)
+        candidates.extend((candidate, "none" if get_model_spec(candidate).supports_none_off else "low") for candidate in eligible)
+        for candidate, desired_effort in candidates:
+            resolved_effort, tokens = self.resolve_effort_and_tokens(
+                role, candidate, effort_override=desired_effort, max_tokens_override=max_tokens_override,
+            )
+            if self.estimate_call_cost(candidate, messages, effort=resolved_effort, max_tokens=tokens) <= limits + BUDGET_EPSILON_CNY:
+                return candidate, resolved_effort
+        return None
 
     def resolve_effort_and_tokens(
         self,
@@ -332,7 +349,7 @@ class ModelRouter:
             desired = "none"
         elif emp >= 2 and desired in {"medium", "high", "max"}:
             desired = "low"
-        eff = safe_reasoning_effort(model, desired)
+        eff = self.client.effective_reasoning_effort(model, desired)
         req_tokens = max_tokens_override if max_tokens_override is not None else role_cfg.max_tokens
         tokens = calibrate_max_tokens(eff, req_tokens)
         return eff, tokens
@@ -379,6 +396,18 @@ class ModelRouter:
         max_attempts = 2 if allow_fallback else 1
         same_model_downgrades = 0
         cross_model_switches = 0
+
+        def fallback_effort(candidate: str) -> str | None:
+            return "none" if effort_override == "none" and get_model_spec(candidate).supports_none_off else None
+
+        def investigator_can_afford(candidate: str) -> bool:
+            limits = self.client.budget.remaining_cny
+            if scenario_budget_remaining_cny is not None:
+                limits = min(limits, scenario_budget_remaining_cny - total_cost)
+            effort, tokens = self.resolve_effort_and_tokens(
+                role, candidate, effort_override=fallback_effort(candidate), max_tokens_override=max_tokens_override,
+            )
+            return self.estimate_call_cost(candidate, messages, effort=effort, max_tokens=tokens) <= limits + BUDGET_EPSILON_CNY
 
         for attempt in range(max_attempts):
             if self.client.budget.is_hard_fused():
@@ -427,35 +456,28 @@ class ModelRouter:
             if not allow_fallback or attempt + 1 >= max_attempts:
                 break
             err_low = (outcome.error or "").lower()
-            if err_low == "scenario_budget_exhausted" and not self.client.budget.is_hard_fused():
+            budget_exhausted = err_low in {"scenario_budget_exhausted", "global_budget_exhausted"}
+            if budget_exhausted and not self.client.budget.is_hard_fused():
                 rem_scen_b = (
                     max(0.0, scenario_budget_remaining_cny - total_cost)
                     if scenario_budget_remaining_cny is not None
                     else self.client.budget.remaining_cny
                 )
-                if not is_flash_model(current_model) and rem_scen_b > 0.005:
-                    alt_flash = self.pick_fallback_model(
-                        role,
-                        current_model,
-                        exclude=tried_models,
-                        exclude_families=exclude_families,
-                        strong_tier=False,
-                    )
-                    if alt_flash:
-                        current_model = alt_flash
-                        current_effort_override = "none" if get_model_spec(alt_flash).supports_none_off else "low"
-                        cross_model_switches += 1
-                        continue
-            if self.client.budget.is_hard_fused() or err_low in {
-                "global_budget_exhausted",
-                "scenario_budget_exhausted",
-                "insufficient_time",
-            }:
+                downgrade = self._pick_budget_downgrade(
+                    role, current_model, eff, messages, budget_cny=rem_scen_b,
+                    max_tokens_override=max_tokens_override, exclude=tried_models,
+                    exclude_families=exclude_families,
+                )
+                if downgrade is not None:
+                    current_model, current_effort_override = downgrade
+                    continue
+            if self.client.budget.is_hard_fused() or budget_exhausted or err_low == "insufficient_time":
                 break
             if deadline is not None and (deadline - time.monotonic()) <= 15.0:
                 break
             if (
-                scenario_budget_remaining_cny is not None
+                role != "investigator"
+                and scenario_budget_remaining_cny is not None
                 and max(0.0, scenario_budget_remaining_cny - total_cost) <= 0.02
             ):
                 break
@@ -479,14 +501,11 @@ class ModelRouter:
                     exclude=tried_models,
                     exclude_families=exclude_families,
                     strong_tier=strong_tier,
+                    can_afford=investigator_can_afford if role == "investigator" else None,
                 )
                 if alt_model:
                     current_model = alt_model
-                    current_effort_override = (
-                        "none"
-                        if (effort_override == "none" and get_model_spec(alt_model).supports_none_off)
-                        else None
-                    )
+                    current_effort_override = fallback_effort(alt_model)
                     cross_model_switches += 1
                     continue
             if same_model_downgrades == 0 and (is_empty_trunc or outcome.timed_out):
@@ -565,10 +584,10 @@ class ModelRouter:
             (str(m.get("content", "")) for m in reversed(messages) if m.get("role") != "system"),
             "",
         )
-        if len(raw_user) <= 6000:
+        if len(raw_user) <= 12_000:
             user_ctx = raw_user
         else:
-            user_ctx = raw_user[:2000] + "\n...\n" + raw_user[-4000:]
+            user_ctx = raw_user[:4000] + "\n...\n" + raw_user[-8000:]
         constraint_hints: list[str] = []
         if valid_clusters:
             constraint_hints.append("Valid cluster IDs: " + ", ".join(sorted(valid_clusters)[:32]))
@@ -600,12 +619,11 @@ class ModelRouter:
         )
         repair_spec = get_model_spec(repair_model)
         repair_eff = "none" if repair_spec.supports_none_off else safe_reasoning_effort(repair_model, "low")
-        repair_max_tokens = 1536 if repair_eff == "none" else 2048
         repair_outcome = self.client.chat_completion_outcome(
             model=repair_model,
             messages=repair_msgs,
             reasoning_effort=repair_eff,
-            max_tokens=repair_max_tokens,
+            max_tokens=2048,
             temperature=0.0,
             scenario_budget_remaining_cny=rem_budget,
             max_wait_seconds=min(45.0, max(12.0, rem_time - 6.0)),

@@ -140,6 +140,9 @@ def parse_bash_history_file(path: Path) -> list[dict[str, Any]]:
             if BASH_TIMESTAMP_RE.fullmatch(text):
                 if timestamp is not None:
                     records.append({"timestamp": timestamp, "command_lines": command_lines})
+                else:
+                    # Timestamped histories are indexed by marker, not by preamble line.
+                    records.clear()
                 timestamp = int(text[1:])
                 command_lines = []
             elif timestamp is not None:

@@ -8,8 +8,19 @@ from typing import Any
 
 from submission_agent.tools.basket import EvidenceBasket
 
-_SHOWN_ALIAS_RE = re.compile(r"(?:\[E(\d+)\]|(?:^|\n)\s*E(\d+)\s*\|)")
-_SHOWN_CLUSTER_RE = re.compile(r"\bC0*(\d+)\b")
+_SHOWN_ALIAS_RE = re.compile(
+    r"^[ \t]*(?:\[E([0-9]+)\]|E([0-9]+)[ \t]*\|"
+    r"|read_event_detail\([ \t]*E([0-9]+)[ \t]*\)[ \t]*\|[ \t]*chars=[1-9][0-9]*)",
+    re.MULTILINE | re.IGNORECASE,
+)
+_CLUSTER_LIST = r"C[0-9]+(?:[ \t]*,[ \t]*C[0-9]+)*"
+_SHOWN_CLUSTER_RE = re.compile(
+    rf"\[({_CLUSTER_LIST})(?:[ \t]+[^\]\r\n]*)?\]"
+    r"|\binspect_cluster\([ \t]*(C[0-9]+)\b"
+    r"|\[GRAPH_LINK\][ \t]*(C[0-9]+)[ \t]*<->[ \t]*(C[0-9]+)\b"
+    rf"|\b(?:related_clusters|clusters?|cluster_ids?|cids?)(?:[ \t]*[:=][ \t]*|[ \t]+)({_CLUSTER_LIST})\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +39,7 @@ class ToolBatchResult:
     executed_calls: int
     cached_calls: int
     errors: list[str] = field(default_factory=list)
+    shown_aliases: set[str] = field(default_factory=set)
 
 
 class ToolRegistry:
@@ -69,6 +81,7 @@ class ToolRegistry:
         cache = self.default_cache if query_cache is None else query_cache
         blocks: list[str] = []
         errors: list[str] = []
+        batch_aliases: set[str] = set()
         total_chars = 0
         executed = 0
         cached = 0
@@ -131,25 +144,37 @@ class ToolRegistry:
                 errors.append(out_text)
 
             executed += 1
-            if len(out_text) > call_limit:
+            truncated = len(out_text) > call_limit
+            shown_prefix = out_text
+            if truncated:
                 cut_limit = max(40, call_limit - 44)
                 nl_pos = out_text.rfind("\n", 0, cut_limit)
                 shown_prefix = out_text[:nl_pos] if nl_pos > 40 else out_text[:cut_limit]
-                shown_aliases = {
-                    f"E{int(g1 or g2)}"
-                    for g1, g2 in _SHOWN_ALIAS_RE.findall(shown_prefix)
-                    if g1 or g2
-                }
+            alias_text = shown_prefix
+            if tool_name == "read_event_detail":
+                # The body is the original log. Only its tool-generated header
+                # identifies the record, and a header alone shows no evidence.
+                header, _, body = shown_prefix.partition("\n")
+                alias_text = header if body.strip() else ""
+            shown_aliases = set()
+            if not handler_failed:
+                for groups in _SHOWN_ALIAS_RE.findall(alias_text):
+                    digits = next(g for g in groups if g)
+                    alias = "E" + (digits.lstrip("0") or "0")
+                    if alias in self.basket.alias_to_pid:
+                        shown_aliases.add(alias)
+                batch_aliases.update(shown_aliases)
+            if truncated:
                 shown_pids = {
                     self.basket.alias_to_pid[a]
                     for a in shown_aliases
                     if a in self.basket.alias_to_pid
                 }
                 shown_cids: set[str] = set()
-                for g in _SHOWN_CLUSTER_RE.findall(shown_prefix):
-                    cand_cid = f"C{int(g):03d}"
-                    if cand_cid in self.basket.graph.cluster_by_id:
-                        shown_cids.add(cand_cid)
+                for match in _SHOWN_CLUSTER_RE.finditer(shown_prefix):
+                    for field in match.groups():
+                        if field:
+                            shown_cids.update("C" + tok.strip()[1:].lstrip("0").zfill(3) for tok in field.split(","))
                 for pid in list(self.basket.pid_to_alias.keys()):
                     if pid not in prev_pids and pid not in shown_pids:
                         alias = self.basket.pid_to_alias.pop(pid, None)
@@ -185,4 +210,5 @@ class ToolRegistry:
             executed_calls=executed,
             cached_calls=cached,
             errors=errors,
+            shown_aliases=batch_aliases,
         )

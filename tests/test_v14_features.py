@@ -42,10 +42,9 @@ from submission_agent.tools.forensic_tools import ForensicToolbox
 
 class TestV15Features(unittest.TestCase):
     def test_three_family_routing_no_glm_strong_in_triage_and_low_cost_reservation(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
-        cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v22")
-        self.assertEqual(calibrate_max_tokens("low", 2048), 3072)
+        cfg = PipelineConfig.load(environ={})
+        self.assertEqual(cfg.analyzer, DEFAULT_ANALYZER)
+        self.assertEqual(calibrate_max_tokens("low", 2048), 4096)
 
         full_platform_models = [
             "deepseek-v4.1-flash",
@@ -225,8 +224,8 @@ class TestV15Features(unittest.TestCase):
         triage_calls = [m for r, m, _ in called_models if r == "triage"]
         adj_calls = [m for r, m, _ in called_models if r == "adjudicator"]
         ta_calls = [m for r, m, _ in called_models if r == "ta_specialist"]
-        self.assertEqual(len(triage_calls), 3)
-        self.assertEqual(triage_calls.count("deepseek-v4.1-flash"), 1)
+        self.assertEqual(len(triage_calls), 4)
+        self.assertEqual(triage_calls.count("deepseek-v4.1-flash"), 2)
         self.assertNotIn("glm-5.3", triage_calls)
         self.assertNotIn("hy4", triage_calls)
         self.assertIn("hy4-flash", triage_calls)
@@ -550,7 +549,8 @@ class TestV15Features(unittest.TestCase):
             pid_to_clusters={},
         )
         self.assertTrue(zero_blind)
-        self.assertIn("Standalone / Network / Auth events", msgs_pt[1]["content"])
+        self.assertIn("CLUSTER C001 [PROPOSED]", msgs_pt[1]["content"])
+        self.assertIn("shown=20", msgs_pt[1]["content"])
 
         ev_wipe = NormalizedEvent(
             physical_id="w1",
@@ -755,7 +755,8 @@ class TestV15Features(unittest.TestCase):
             rem_budget=1.0,
         )
         adjudicate_node(state)
-        self.assertEqual(state.mode, "adjudicator_benign")
+        self.assertEqual(state.mode, "unsupported")
+        self.assertIn(state.node_outcomes["adjudicate"], {"unsupported", "provider_failed"})
         self.assertIsNotNone(state.final_prediction)
         assert state.final_prediction is not None
         self.assertEqual(state.final_prediction.physical_id_set, [])

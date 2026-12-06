@@ -54,6 +54,15 @@ _SYSLOG_PREFIX_RE = re.compile(
 )
 _KV_TOKEN_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_.-]{1,32})=("([^"]*)"|([^\s,;]+))')
 _IIS_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+")
+_EVE_EVENT_TYPES = frozenset({"alert", "dns", "http", "tls", "flow", "fileinfo", "smb", "ssh", "anomaly", "drop"})
+
+
+def is_suricata_eve(obj: dict[str, Any]) -> bool:
+    if any(key in obj for key in ("command_line", "cmdline", "cmd", "command", "process")):
+        return False
+    return clean_str(obj.get("event_type")).lower() in _EVE_EVENT_TYPES and (
+        isinstance(obj.get("alert"), dict) or any(key in obj for key in ("in_iface", "proto", "flow_id"))
+    )
 
 
 def sniff_log_format(filepath: str, sample_lines: list[str]) -> str:
@@ -76,7 +85,7 @@ def sniff_log_format(filepath: str, sample_lines: list[str]) -> str:
             if isinstance(obj, dict):
                 if "rule" in obj and ("agent" in obj or "full_log" in obj or "manager" in obj):
                     return "wazuh_json"
-                if "event_type" in obj and ("alert" in obj or "src_ip" in obj or "dest_ip" in obj):
+                if is_suricata_eve(obj):
                     return "suricata_eve"
                 if "ts" in obj and any(k in obj for k in ("id.orig_h", "id.resp_h", "conn_uids", "uid")):
                     return "zeek_json"
@@ -487,7 +496,7 @@ def parse_generic_jsonl_record(ref: IndexedRef, raw: dict[str, Any]) -> Normaliz
     host = normalize_host(str(obj.get("host") or obj.get("hostname") or obj.get("computer") or ""), ref.filepath)
     evt_type = clean_str(obj.get("event_type") or obj.get("type") or obj.get("event") or "jsonl")
     user = clean_str(obj.get("user") or obj.get("username") or obj.get("principal"))
-    cmd = clean_str(obj.get("command_line") or obj.get("cmd") or obj.get("command"))
+    cmd = clean_str(obj.get("command_line") or obj.get("cmdline") or obj.get("cmd") or obj.get("command"))
     img = clean_str(obj.get("image") or obj.get("image_path") or obj.get("process"))
     tgt = clean_str(obj.get("target_path") or obj.get("file_path") or obj.get("path"))
     src_ip = normalize_ip(obj.get("src_ip") or obj.get("client_ip") or obj.get("source_ip"))
