@@ -430,7 +430,19 @@ class ModelRouter:
             ]
             if not non_flash_indices:
                 break
-            best_idx = max(non_flash_indices, key=lambda i: (slot_ests[i], -i))
+            non_flash_fam_counts: dict[str, int] = {}
+            for m in fitted:
+                if m and not is_flash_model(m):
+                    fam = model_family(m)
+                    non_flash_fam_counts[fam] = non_flash_fam_counts.get(fam, 0) + 1
+            best_idx = max(
+                non_flash_indices,
+                key=lambda i: (
+                    1 if non_flash_fam_counts.get(model_family(fitted[i] or ""), 0) >= 2 else 0,
+                    slot_ests[i],
+                    i,
+                ),
+            )
             cur_mdl = fitted[best_idx]
             assert cur_mdl is not None
             cur_spec_name = get_model_spec(cur_mdl).name

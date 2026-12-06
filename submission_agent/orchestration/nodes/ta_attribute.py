@@ -57,7 +57,11 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             ["glm-5.3", "glm-5.3-flash"],
             ["hy4", "hy4-flash"],
             ["deepseek-v4.1-flash"],
-            ["glm-5.3-flash", "hy4-flash", "hy4"],
+            (
+                ["hy4", "hy4-flash", "glm-5.3-flash"]
+                if (rem_b >= 0.42 and len(confirmed_ids) <= 80)
+                else ["hy4-flash", "hy4", "glm-5.3-flash"]
+            ),
         ]
     elif rem_s >= 40.0 and rem_b >= 0.06:
         primary_count = 3

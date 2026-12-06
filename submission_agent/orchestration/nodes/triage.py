@@ -38,7 +38,7 @@ def _resolve_triage_slot_params(
         return ("none", 2048, 40.0)
     if "glm" in low_m:
         if "flash" in low_m:
-            return ("low", 4096, 42.0)
+            return ("low", 4096, 24.0)
         return ("none", 2048, 40.0)
     return ("none", 2048, 40.0)
 

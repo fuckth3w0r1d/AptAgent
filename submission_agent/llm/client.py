@@ -496,7 +496,10 @@ class OpenAICompatClient:
                 if cur_effort == "none":
                     empty_reason_cap = None
                 elif cur_effort == "low" and "glm-5.3-flash" in model_key:
-                    empty_reason_cap = max(7500, min(9000, int(max_tokens * 2.0)))
+                    if role == "triage":
+                        empty_reason_cap = 3200
+                    else:
+                        empty_reason_cap = max(7500, min(9000, int(max_tokens * 2.0)))
                 elif cur_effort == "low" and "glm-5.3" in model_key:
                     empty_reason_cap = max(10000, min(12500, int(max_tokens * 2.5)))
                 elif cur_effort == "low":

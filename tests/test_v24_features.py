@@ -210,9 +210,9 @@ def _make_state(
 
 class TestV24Features(unittest.TestCase):
     def test_pillar1_xml_boundary_schema_cache_and_dual_tier_domains(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v24")
+        self.assertEqual(cfg.analyzer, "aptagent_v25")
 
         buf_next = "<Event><Data>ok</Data></Event>\n  <Event><Data>2</Data></Event>"
         end_pos = buf_next.find("</Event>")
@@ -1648,10 +1648,58 @@ class TestV24Features(unittest.TestCase):
             ta_attribute_node(st_ta)
         self.assertEqual(len(picked_ta_models), 5)
         self.assertLessEqual(picked_ta_models.count("glm-5.3"), 1)
-        self.assertTrue(any(m in {"glm-5.3-flash", "hy4-flash"} for m in picked_ta_models))
+        self.assertEqual(picked_ta_models.count("hy4"), 2)
         self.assertTrue(any(m.startswith("deepseek") for m in picked_ta_models))
         self.assertTrue(any(m.startswith("glm-") for m in picked_ta_models))
         self.assertTrue(any(m.startswith("hy4") for m in picked_ta_models))
+
+        large_msgs = [{"role": "user", "content": "x" * 60000}]
+        fitted_dup, _ = st_ta.router.fit_panel_to_budget(
+            "ta_specialist",
+            ["deepseek-v4.1-flash", "glm-5.3", "hy4", "deepseek-v4.1-flash", "hy4"],
+            [large_msgs] * 5,
+            budget_cny=0.45,
+        )
+        self.assertIn("glm-5.3", fitted_dup)
+        self.assertEqual(fitted_dup.count("hy4"), 1)
+        self.assertIn("hy4-flash", fitted_dup)
+
+        ev_sem_only = _ev(
+            "sem-only-1",
+            event_type="eCAR:PROCESS:CREATE",
+            host="wks-01",
+            ts=100.0,
+            image_path="C:\\Windows\\System32\\whoami.exe",
+            command_line="whoami /all",
+        )
+        same_fam_tas = aggregate_voted_tactics(
+            [
+                [{"ta": "TA0007", "confidence": 0.88, "evidence_aliases": ["E1"]}],
+                [{"ta": "TA0007", "confidence": 0.88, "evidence_aliases": ["E1"]}],
+                [{"ta": "TA0007", "confidence": 0.88, "evidence_aliases": ["E1"]}],
+                [{"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1"]}],
+            ],
+            alias_to_pid={"E1": "sem-only-1"},
+            confirmed_ids=["sem-only-1"],
+            events_by_id={"sem-only-1": ev_sem_only},
+            rule_hits_by_id={},
+            sample_families=["deepseek", "deepseek", "deepseek", "hy4"],
+        )
+        self.assertNotIn("TA0007", same_fam_tas)
+        cross_fam_tas = aggregate_voted_tactics(
+            [
+                [{"ta": "TA0007", "confidence": 0.88, "evidence_aliases": ["E1"]}],
+                [{"ta": "TA0007", "confidence": 0.88, "evidence_aliases": ["E1"]}],
+                [{"ta": "TA0007", "confidence": 0.88, "evidence_aliases": ["E1"]}],
+                [{"ta": "TA0002", "confidence": 0.90, "evidence_aliases": ["E1"]}],
+            ],
+            alias_to_pid={"E1": "sem-only-1"},
+            confirmed_ids=["sem-only-1"],
+            events_by_id={"sem-only-1": ev_sem_only},
+            rule_hits_by_id={},
+            sample_families=["deepseek", "deepseek", "hy4", "glm"],
+        )
+        self.assertIn("TA0007", cross_fam_tas)
 
     def test_universal_guardrails_and_rule_precision(self) -> None:
         ev_normal_s15 = _ev(

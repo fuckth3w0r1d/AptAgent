@@ -1,6 +1,6 @@
 {
   "profile_name": "leave_one_out",
-  "analyzer": "aptagent_v24",
+  "analyzer": "aptagent_v25",
   "detectors": {
     "use_a_board_prior": false
   }

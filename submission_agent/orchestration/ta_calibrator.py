@@ -760,7 +760,14 @@ def aggregate_voted_tactics(
         if has_primary_rule or has_exec_anchor:
             passed = votes >= rule_vote_thresh or (n_samples in {2, 3} and votes == 1 and avg_conf >= 0.82)
         elif has_support:
-            passed = votes >= general_vote_thresh
+            has_hard_support = (
+                ta in rule_tactics
+                or has_exec_anchor
+                or (ta == "TA0002" and has_confirmed_proc_exec)
+            )
+            passed = votes >= general_vote_thresh and (
+                has_hard_support or n_samples < 4 or cross_family_ok
+            )
         elif ta in _STRICT_UNANCHORED_TAS:
             strict_vote_req = 3 if n_samples >= 4 else unanchored_vote_thresh
             passed = (

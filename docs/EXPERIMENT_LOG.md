@@ -1018,3 +1018,17 @@ AptAgent v23 在线上 B 榜（21 场景、五模型池 `["glm-5.3-flash","glm-5
 - **提交包产物**：执行 `IMAGE_NAME=apt-agent TAG=v24 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 完成全量 109 项单元测试自检并导出 `.local-output/submissions/apt-agent_v24.tar`（**45 MB** / `47,011,328` 字节）。
 - **镜像元数据与纯净度核验**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`；镜像内 `/opt/contest` 仅包含 `configs/` 与 `submission_agent/`，`0` 个 `.env*` 或临时文件残留。
 - **断网只读容器冒烟验收**：以 `--network none -e AGENT_PROFILE=rule_only` 只读挂载 `train/` 运行 `apt-agent:v24`，耗时 **`92.7s`**（较 `v23` 的 `135.59s` 缩短 `31.6%`）正常退出（`verified=True`）；输出目录严格仅含 `2024-05-30-apt28/predict.json`、`apt29-adfs/predict.json`、`uat4356/predict.json` 与 `0` 字节 `done.txt`，经官方 `scoring/score_predictions_v2.py` 逐场景校验得分 **`100.00 / 100.00 / 85.00`**（均分 **`95.00`**），临时冒烟目录已清理。
+
+## 21. AptAgent v25（TA 强家族面板、缩编家族保护与初筛快速止损）评测记录
+
+- **核心升级点**：
+  1. `ta_attribute.py` 将 5 票 TA 第 5 槽位切换为 `hy4` / `hy4-flash` 优先（确认事件 `<= 80` 且余额充裕时 `2 DS + 1 glm-5.3 + 2 hy4`，大规模场景自动采用 `hy4-flash`），兼顾 TA 精度、5 模型单价与低延迟。
+  2. `router.py` 的 `fit_panel_to_budget` 在预算紧张时优先降级重复家族的非 Flash 槽位（如第二路 `hy4 -> hy4-flash`），优先保护唯一的 `glm-5.3` 强裁判/归因槽位。
+  3. `client.py` 与 `triage.py` 对 `triage` 角色的 `glm-5.3-flash` 设置 `empty_reason_cap = 3200` 与 `wait_cap = 24.0s`，正常初筛不受影响，失控循环由 `42s` 提前至 `~15s` 止损。
+  4. `configs/default.json` 在保持全局 `18.80 / 20.00` 元硬控与 `0.25` 尾部保留不变的前提下，将 `max_per_scenario_cny` 放宽至 `1.55`，保障复杂多主机场景的 TA 强面板预算。
+  5. `ta_calibrator.py` 在 `n_samples >= 4` 时要求纯语义无规则支撑的次级战术至少获得 `2` 个不同模型家族共识才准入，消除单家族回退同质误报。
+- **验证与打包结果**：
+  - 静态门禁全绿（`ruff` 0 告警、全仓非 shebang 注释数为 `0`、AST 单向分层零违规），单元测试 **109/109 OK**。
+  - 官方 `train/` 在线 LOO 均分 **`95.00`**（`2024-05-30-apt28` `100.00` / `122.7s`、`apt29-adfs` `100.00` / `125.6s`、`uat4356` `85.00` / `166.2s`，合计 `75/0/0`、`23/23` 步骤、TA 零超时，总墙钟 **`198.36s`**，较 `v24` 再快 `11.8s`、较 `v23` 快 `47.4s`）。
+  - 21 场景 5 模型预算模拟（含 `+8%` 缓冲）：`stateful_mixed_17_4` 降至 **`13.2697 元`**（余量 `+6.51 元`），`stateful_stress21` 降至 **`15.5663 元`**（余量 `+4.39 元`），全程 `21/21 Tier 1` 零降级，`safe_for_b_board = true`。
+  - 导出提交包 `.local-output/submissions/apt-agent_v25.tar`（**45 MB**，`linux/amd64`，`/opt/contest` 零 `.env*` 残留，无网容器入口加载 `aptagent_v25` 校验通过）。

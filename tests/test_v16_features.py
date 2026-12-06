@@ -92,7 +92,7 @@ def _make_state(
 
 class TestV16Features(unittest.TestCase):
     def test_disputed_benign_context_passthrough(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
         graph = ScenarioEntityGraph("v16-dispute-pass")
         ev = NormalizedEvent(
             physical_id="p1",
@@ -361,8 +361,8 @@ class TestV16Features(unittest.TestCase):
         self.assertEqual(len(m_full), 5)
         self.assertLessEqual(m_full.count("glm-5.3"), 1)
         self.assertEqual(m_full.count("deepseek-v4.1-flash"), 2)
-        self.assertTrue(any(m in {"glm-5.3-flash", "hy4-flash"} for m in m_full))
-        self.assertEqual(set(m_full), {"deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "hy4"})
+        self.assertEqual(m_full.count("hy4"), 2)
+        self.assertEqual(set(m_full), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
 
         local_models = ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash"]
         m_local = _capture_ta_models(local_models, rem_budget=0.50)

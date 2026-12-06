@@ -40,9 +40,9 @@ def _b64_utf16le(script: str) -> str:
 
 class TestV13Features(unittest.TestCase):
     def test_v13_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v24")
+        self.assertEqual(cfg.analyzer, "aptagent_v25")
 
     def test_v13_core_witness_recall_and_container_isolation(self) -> None:
         graph = ScenarioEntityGraph("v13-witness")

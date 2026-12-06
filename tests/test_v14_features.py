@@ -42,9 +42,9 @@ from submission_agent.tools.forensic_tools import ForensicToolbox
 
 class TestV15Features(unittest.TestCase):
     def test_three_family_routing_no_glm_strong_in_triage_and_low_cost_reservation(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v24")
+        self.assertEqual(cfg.analyzer, "aptagent_v25")
         self.assertEqual(calibrate_max_tokens("low", 2048), 3072)
 
         full_platform_models = [
@@ -236,7 +236,8 @@ class TestV15Features(unittest.TestCase):
         self.assertEqual(len(ta_calls), 5)
         self.assertLessEqual(ta_calls.count("glm-5.3"), 1)
         self.assertEqual(ta_calls.count("deepseek-v4.1-flash"), 2)
-        self.assertEqual(set(ta_calls), {"deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "hy4"})
+        self.assertEqual(ta_calls.count("hy4"), 2)
+        self.assertEqual(set(ta_calls), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
 
     def test_exec_pid_isolation_and_no_cross_guid_process_merge(self) -> None:
         xml_a = (

@@ -154,7 +154,7 @@ def _make_state(
 
 class TestV22Features(unittest.TestCase):
     def test_parsers_zeek_tsv_xml_guard_and_bash_history_preamble(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
         self.assertIn(".amazonaws.com", BENIGN_INFRA_DOMAIN_SUFFIXES)
 
         hdr_lines = [

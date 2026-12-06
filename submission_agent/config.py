@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ANALYZER = "aptagent_v24"
+DEFAULT_ANALYZER = "aptagent_v25"
 DEFAULT_TAIL_RESERVE_PER_SCENARIO = 0.25
 DEFAULT_MAX_PER_SCENARIO_CNY = 1.35
 DEFAULT_MAX_EVENTS_IN_ADJUDICATOR = 180
