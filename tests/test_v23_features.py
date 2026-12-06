@@ -188,9 +188,9 @@ def _make_state(
 
 class TestV23Features(unittest.TestCase):
     def test_v23_single_truth_cost_and_fit_panel_to_budget(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v26")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v25")
+        self.assertEqual(cfg.analyzer, "aptagent_v26")
         models = [
             "deepseek-v4.1-flash",
             "glm-5.3",

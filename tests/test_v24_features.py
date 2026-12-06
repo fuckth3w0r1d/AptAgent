@@ -210,9 +210,9 @@ def _make_state(
 
 class TestV24Features(unittest.TestCase):
     def test_pillar1_xml_boundary_schema_cache_and_dual_tier_domains(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v26")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v25")
+        self.assertEqual(cfg.analyzer, "aptagent_v26")
 
         buf_next = "<Event><Data>ok</Data></Event>\n  <Event><Data>2</Data></Event>"
         end_pos = buf_next.find("</Event>")
@@ -1554,6 +1554,19 @@ class TestV24Features(unittest.TestCase):
         self.assertNotIn("r_zero", picked_vote)
         self.assertNotIn("v_low_cross", picked_vote)
         self.assertEqual(set(picked_vote), {"v_hi1", "v_hi2", "v_hi3"})
+
+        picked_ortho = select_diverse_evidence(
+            ["v_hi1", "v_hi2", "v_hi3", "v_low_cross"],
+            events_by_id=evs,
+            pid_to_cluster=p2c,
+            rule_hits_by_id=hits,
+            ta="TA0002",
+            limit=3,
+            vote_counts={"v_hi1": 5, "v_hi2": 4, "v_hi3": 4, "v_low_cross": 2},
+            vote_scores={"v_hi1": 15.0, "v_hi2": 12.0, "v_hi3": 10.0, "v_low_cross": 5.0},
+        )
+        self.assertEqual(picked_ortho[0], "v_hi1")
+        self.assertIn("v_low_cross", picked_ortho)
 
         voted_iso = aggregate_voted_tactics(
             [

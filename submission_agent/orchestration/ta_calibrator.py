@@ -264,27 +264,32 @@ def select_diverse_evidence(
                     vc = vote_counts.get(pid, 0) if vote_counts else 0
                     vs = vote_scores.get(pid, 0.0) if vote_scores else 0.0
                     if max_vc > 0:
-                        gain += 4.5 * (vc / max_vc)
+                        gain += 3.6 * (vc / max_vc)
                     if max_vs > 0.0:
-                        gain += 1.5 * (vs / max_vs)
+                        gain += 1.2 * (vs / max_vs)
                     if anchor_ids and pid in anchor_ids and (vc > 0 or vs > 0.0):
-                        gain += 1.2
-                elif anchor_ids and pid in anchor_ids:
-                    gain += 2.4 if not has_anchor else 0.6
-                if _step_bucket(ev) not in used_steps:
-                    gain += 1.4
-                if cid and cid not in used_clusters:
-                    gain += 1.0
-                if ev.source_type not in used_sources:
-                    gain += 0.8
-                if ev.host and ev.host.lower() not in used_hosts:
-                    gain += 0.6
-                if ev.event_type not in TERM_EVENT_TYPES:
-                    gain += 1.6
-                if _mechanism_key(pid, ev, rule_hits_by_id, ta=ta) in used_mechs:
-                    gain -= 0.8
+                        gain += 1.8 if not has_anchor else 0.7
+                    div_scale = 1.0 if (max_vc <= 2 or vc >= 2) else (0.45 if vc == 1 else 0.35)
                 else:
-                    gain += 0.6
+                    div_scale = 1.0
+                    if anchor_ids and pid in anchor_ids:
+                        gain += 2.4 if not has_anchor else 0.6
+                if ev.event_type in TERM_EVENT_TYPES:
+                    div_scale *= 0.25
+                if _step_bucket(ev) not in used_steps:
+                    gain += 2.4 * div_scale
+                if cid and cid not in used_clusters:
+                    gain += 2.0 * div_scale
+                if ev.source_type not in used_sources:
+                    gain += 1.4 * div_scale
+                if ev.host and ev.host.lower() not in used_hosts:
+                    gain += 0.9 * div_scale
+                if ev.event_type not in TERM_EVENT_TYPES:
+                    gain += 2.2
+                if _mechanism_key(pid, ev, rule_hits_by_id, ta=ta) in used_mechs:
+                    gain -= 1.2
+                else:
+                    gain += 0.8 * div_scale
                 if preferred_ids and pid in preferred_ids:
                     gain += 0.3
                 if _action_equiv_key(ev) in used_equivs:

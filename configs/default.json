@@ -1,6 +1,6 @@
 {
   "profile_name": "default",
-  "analyzer": "aptagent_v25",
+  "analyzer": "aptagent_v26",
   "enable_llm": true,
   "max_budget_cny": 3.0,
   "per_scenario_budget_cny": 1.0,
@@ -10,7 +10,7 @@
   "scenario_workers": 3,
   "budget": {
     "tail_reserve_per_scenario": 0.25,
-    "max_per_scenario_cny": 1.55
+    "max_per_scenario_cny": 1.45
   },
   "detectors": {
     "use_a_board_prior": true

@@ -149,7 +149,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
         valid_aliases = set(basket.alias_to_pid.keys())
         stage_deadline = min(
             state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-            time.monotonic() + 100.0,
+            time.monotonic() + 120.0,
         )
 
         def _run_ta_call(
@@ -172,7 +172,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                     effort_override=eff_override,
                     max_tokens_override=None,
                     scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
-                    max_wait_seconds=65.0,
+                    max_wait_seconds=85.0,
                     deadline=call_deadline,
                     scenario_name=graph.scenario_name,
                     valid_aliases=valid_aliases,

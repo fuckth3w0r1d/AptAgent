@@ -1,6 +1,6 @@
 # DataCon 2026 AptAgent
 
-AptAgent 是面向多源异构企业安全日志的多步攻击链发现智能体（当前引擎 `aptagent_v25`），完全基于 Python 3.12 标准库实现（运行时零第三方依赖）。系统采用严格单向无环的分层架构：底层由异构流式解析注册表（支持 Zeek TSV `#types` 向量与零切片 XML 边界前瞻）、通用与有状态检测器、跨场景强背景与家族分层基线、两级无损遥测存储以及多源实体图共同构成确定性环境底座，能够将单个场景数十万条原始日志收敛为高信噪比候选簇并精准分离核心攻击证据（Core Witness）与背景活动（Ambient）；上层由显式状态机编排引擎驱动 8 个原子节点，通过 75 簇动态分层视野 4 票并发初筛、盲区原始日志审计、多轮工具取证调查、分级蓝军质询（Challenge）、扁平时间线（180 事件）三家族终审裁决以及 5 票跨家族 ATT&CK v19 战术归因，在 60 分钟与 A 榜 3.0 元 / B 榜 20.0 元预算约束内完成高精度归因与合规交付。
+AptAgent 是面向多源异构企业安全日志的多步攻击链发现智能体（当前引擎 `aptagent_v26`），完全基于 Python 3.12 标准库实现（运行时零第三方依赖）。系统采用严格单向无环的分层架构：底层由异构流式解析注册表（支持 Zeek TSV `#types` 向量与零切片 XML 边界前瞻）、通用与有状态检测器、跨场景强背景与家族分层基线、两级无损遥测存储以及多源实体图共同构成确定性环境底座，能够将单个场景数十万条原始日志收敛为高信噪比候选簇并精准分离核心攻击证据（Core Witness）与背景活动（Ambient）；上层由显式状态机编排引擎驱动 8 个原子节点，通过 75 簇动态分层视野 4 票并发初筛、盲区原始日志审计、多轮工具取证调查、分级蓝军质询（Challenge）、扁平时间线（180 事件）三家族终审裁决以及 5 票跨家族 ATT&CK v19 战术归因，在 60 分钟与 A 榜 3.0 元 / B 榜 20.0 元预算约束内完成高精度归因与合规交付。
 
 ## 目录结构
 
@@ -66,7 +66,7 @@ uv run python scripts/oracle_ablation.py \
   --data-dir data/bench_blind --pred-dir .local-output/bench_blind_rule_only
 
 # 构建并导出线上提交镜像（{IMAGE_NAME}_{TAG}.tar）
-make package IMAGE_NAME=apt-agent TAG=v25 TARGET_PLATFORM=linux/amd64
+make package IMAGE_NAME=apt-agent TAG=v26 TARGET_PLATFORM=linux/amd64
 ```
 
 详细文档：

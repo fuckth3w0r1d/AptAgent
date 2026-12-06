@@ -42,9 +42,9 @@ from submission_agent.tools.forensic_tools import ForensicToolbox
 
 class TestV15Features(unittest.TestCase):
     def test_three_family_routing_no_glm_strong_in_triage_and_low_cost_reservation(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v26")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v25")
+        self.assertEqual(cfg.analyzer, "aptagent_v26")
         self.assertEqual(calibrate_max_tokens("low", 2048), 3072)
 
         full_platform_models = [

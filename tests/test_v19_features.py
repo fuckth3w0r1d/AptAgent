@@ -177,9 +177,9 @@ def _make_state(
 
 class TestV19Features(unittest.TestCase):
     def test_router_flash_isolation_exclude_families_downgrade_and_repair(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v25")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v26")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v25")
+        self.assertEqual(cfg.analyzer, "aptagent_v26")
         self.assertEqual(cfg.resolve_llm_role("adjudicator").model_reasoning_effort, {"hy4": "none"})
         self.assertEqual(cfg.resolve_llm_role("ta_specialist").model_reasoning_effort, {"hy4": "none"})
         self.assertEqual(cfg.resolve_llm_role("blindspot_audit").max_tokens, 4096)

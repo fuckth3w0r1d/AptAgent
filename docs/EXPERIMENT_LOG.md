@@ -1032,3 +1032,11 @@ AptAgent v23 在线上 B 榜（21 场景、五模型池 `["glm-5.3-flash","glm-5
   - 官方 `train/` 在线 LOO 均分 **`95.00`**（`2024-05-30-apt28` `100.00` / `122.7s`、`apt29-adfs` `100.00` / `125.6s`、`uat4356` `85.00` / `166.2s`，合计 `75/0/0`、`23/23` 步骤、TA 零超时，总墙钟 **`198.36s`**，较 `v24` 再快 `11.8s`、较 `v23` 快 `47.4s`）。
   - 21 场景 5 模型预算模拟（含 `+8%` 缓冲）：`stateful_mixed_17_4` 降至 **`13.2697 元`**（余量 `+6.51 元`），`stateful_stress21` 降至 **`15.5663 元`**（余量 `+4.39 元`），全程 `21/21 Tier 1` 零降级，`safe_for_b_board = true`。
   - 导出提交包 `.local-output/submissions/apt-agent_v25.tar`（**45 MB**，`linux/amd64`，`/opt/contest` 零 `.env*` 残留，无网容器入口加载 `aptagent_v25` 校验通过）。
+  - 冻结参考评测 `data/bench_blind`（在线 `default`）：均分 **`82.98`**（`2/2` 纯良性满分且各仅耗时 `15s`），总墙钟降至 **`324.44s`**，全集误报降至 **`198`**（较 `v23` 减少 `33` 条），Oracle 纯 ID+步骤上限 `O5-TAId = 87.40` 创历史新高。
+
+## 22. AptAgent v26（TA 正交组合覆盖优化与长上下文强模型防截断）记录
+
+- **核心升级点**：
+  1. `ta_calibrator.py` 的 `select_diverse_evidence` 在锁定第 1 席为最高共识事件的前提下，为第 2–3 席按投票共识分档施加正交多样性权重（获得 `>= 2` 票共识的跨步骤/跨簇/跨数据源证据享受完整正交加分并强化主规则锚点权重，单票孤立项维持低权防止噪点挤占），缓解 Top-3 集中押注同一步骤导致的 `O4-TARk` 排序损失。
+  2. `adjudicate.py` 与 `ta_attribute.py` 将单次等待上限与阶段时限分别放宽至 `95s / 135s` 与 `85s / 120s`，避免大上下文下的 `glm-5.3` 在即将输出 JSON 前被提前掐断；同时将 `configs/default.json` 中的 `max_per_scenario_cny` 收敛至 `1.45`，进一步压实 21 场景极端压力下的预算安全余量。
+- **验证与打包**：全仓 `ruff` 零告警、零非 shebang 注释、AST 单向分层与零第三方依赖零违规，单元测试 **109/109 OK**，导出提交包 `.local-output/submissions/apt-agent_v26.tar`（`linux/amd64`）。

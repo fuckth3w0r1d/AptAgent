@@ -429,7 +429,7 @@ def _run_adjudicator_vote(
 
     stage_deadline = min(
         state.scenario_deadline if state.scenario_deadline is not None else float("inf"),
-        time.monotonic() + 115.0,
+        time.monotonic() + 135.0,
     )
     primary_cids = {c.cluster_id for c in proposal.confirmed_clusters}
     valid_aliases = set(basket.alias_to_pid.keys())
@@ -453,7 +453,7 @@ def _run_adjudicator_vote(
                 effort_override=eff_override,
                 max_tokens_override=None,
                 scenario_budget_remaining_cny=state.remaining_budget() + slot_reserve,
-                max_wait_seconds=75.0,
+                max_wait_seconds=95.0,
                 deadline=call_deadline,
                 scenario_name=graph.scenario_name,
                 valid_clusters=primary_cids,
