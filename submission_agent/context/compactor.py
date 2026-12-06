@@ -11,7 +11,6 @@ class _LedgerView(Protocol):
 
 _ALIAS_IN_LINE_RE = re.compile(r"\bE\d+\b")
 _LEDGER_MEMORY_RE = re.compile(r"<LEDGER_MEMORY>.*?</LEDGER_MEMORY>", re.DOTALL)
-_LEAD_BLOCK_RE = re.compile(r"<INITIAL_LEAD_EVIDENCE>.*?</INITIAL_LEAD_EVIDENCE>", re.DOTALL)
 _PRIORITY_MARKERS = (
     "RULE:",
     "NEW_BIN",
@@ -23,61 +22,6 @@ _PRIORITY_MARKERS = (
     "read_event_detail(",
     "=== LEAD ",
 )
-
-
-def _collapse_card_region(content: str, cited_aliases: set[str], max_chars: int) -> str:
-    if len(content) <= max_chars:
-        return content
-    lines = content.splitlines()
-    kept: list[str] = []
-    used = 0
-    card_count = 0
-    omitted = 0
-    has_closing_telemetry = False
-    for line in lines:
-        if line.strip() == "</TELEMETRY_DATA>":
-            has_closing_telemetry = True
-            continue
-        is_card = line.startswith("[C")
-        if not is_card:
-            if used + len(line) + 1 <= max_chars - 160 or line.startswith(("Scenario:", "<TELEMETRY_DATA>")):
-                kept.append(line)
-                used += len(line) + 1
-            else:
-                omitted += 1
-            continue
-        card_count += 1
-        has_cited = bool(cited_aliases and any(tok in cited_aliases for tok in _ALIAS_IN_LINE_RE.findall(line)))
-        is_priority = card_count <= 12 or has_cited or "NEW_BIN" in line or "rules=" in line
-        if is_priority and used + len(line) + 1 <= max_chars - 140:
-            kept.append(line)
-            used += len(line) + 1
-        else:
-            omitted += 1
-    if omitted > 0:
-        kept.append(
-            f"... [collapsed {omitted} lower-priority initial cards after Turn 1; use list_clusters/inspect_cluster if needed]"
-        )
-    if has_closing_telemetry:
-        kept.append("</TELEMETRY_DATA>")
-    return "\n".join(kept)
-
-
-def _collapse_initial_cards(content: str, cited_aliases: set[str], max_chars: int = 6000) -> str:
-    if len(content) <= max_chars:
-        return content
-    lead_match = _LEAD_BLOCK_RE.search(content)
-    if lead_match is None:
-        return _collapse_card_region(content, cited_aliases, max_chars)
-    before = content[: lead_match.start()].rstrip("\n")
-    lead_block = lead_match.group(0)
-    after = content[lead_match.end() :].lstrip("\n")
-    sep_len = 2 + (2 if after else 0)
-    rem_budget = max_chars - len(lead_block) - len(after) - sep_len
-    card_budget = max(min(max_chars, 2400), rem_budget)
-    collapsed_before = _collapse_card_region(before, cited_aliases, card_budget)
-    parts = [part for part in (collapsed_before, lead_block, after) if part]
-    return "\n\n".join(parts)
 
 
 def _strip_ledger_memory(text: str) -> str:
@@ -139,23 +83,21 @@ def compact_messages(
         return list(messages)
 
     cited = ledger.cited_aliases() if ledger is not None else set()
-    head: list[dict[str, str]] = []
-    for idx, m in enumerate(messages[:2]):
-        cleaned_h = _strip_ledger_memory(str(m.get("content", "")))
-        if idx == 1 and len(messages) > 4 and len(cleaned_h) > 6500:
-            cleaned_h = _collapse_initial_cards(cleaned_h, cited, max_chars=6000)
-        head.append({"role": m.get("role", "user"), "content": cleaned_h})
-    tail = [
-        {"role": m.get("role", "user"), "content": _strip_ledger_memory(str(m.get("content", "")))}
+    head: list[dict[str, str]] = [
+        {"role": str(messages[0].get("role", "system")), "content": str(messages[0].get("content", ""))},
+        {"role": str(messages[1].get("role", "user")), "content": str(messages[1].get("content", ""))},
+    ]
+    tail: list[dict[str, str]] = [
+        {"role": str(m.get("role", "user")), "content": _strip_ledger_memory(str(m.get("content", "")))}
         for m in messages[-2:]
     ]
     middle: list[dict[str, str]] = []
     for m in messages[2:-2]:
-        role = m.get("role", "user")
+        role = str(m.get("role", "user"))
         raw_content = str(m.get("content", ""))
         cleaned = _strip_ledger_memory(raw_content)
         if role == "user" and not cleaned and "<LEDGER_MEMORY>" in raw_content:
-            continue
+            cleaned = "[prior tool output summarized in LEDGER_MEMORY]"
         middle.append({"role": role, "content": cleaned})
 
     ledger_summary = ledger.render_compact_summary() if ledger is not None else ""
@@ -167,8 +109,8 @@ def compact_messages(
         + len(memory_block)
     )
     user_mid_count = sum(1 for m in middle if m["role"] != "assistant")
-    mid_budget = max(4500, max_total_chars - fixed_chars)
-    per_msg = max(800, mid_budget // max(1, user_mid_count))
+    mid_budget = max(1200, max_total_chars - fixed_chars)
+    per_msg = max(600, mid_budget // max(1, user_mid_count))
 
     compacted_mid: list[dict[str, str]] = []
     for m in middle:
@@ -178,6 +120,31 @@ def compact_messages(
             compacted_mid.append({"role": role, "content": content[: min(len(content), 700)]})
         else:
             compacted_mid.append({"role": role, "content": _compact_tool_message(content, cited, per_msg)})
+
+    def _pair_has_cited(u_text: str) -> bool:
+        return bool(cited and any(tok in cited for tok in _ALIAS_IN_LINE_RE.findall(u_text)))
+
+    def _current_total() -> int:
+        return (
+            sum(len(m["content"]) for m in head)
+            + sum(len(m["content"]) for m in compacted_mid)
+            + sum(len(m["content"]) for m in tail)
+            + len(memory_block)
+        )
+
+    while _current_total() > max_total_chars and len(compacted_mid) >= 2:
+        drop_idx: int | None = None
+        for idx in range(0, len(compacted_mid) - 1, 2):
+            if (
+                compacted_mid[idx]["role"] == "assistant"
+                and compacted_mid[idx + 1]["role"] == "user"
+                and not _pair_has_cited(compacted_mid[idx + 1]["content"])
+            ):
+                drop_idx = idx
+                break
+        if drop_idx is None:
+            break
+        compacted_mid = compacted_mid[:drop_idx] + compacted_mid[drop_idx + 2 :]
 
     if memory_block:
         if compacted_mid and compacted_mid[-1]["role"] == "user":

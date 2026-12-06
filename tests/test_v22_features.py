@@ -154,7 +154,7 @@ def _make_state(
 
 class TestV22Features(unittest.TestCase):
     def test_parsers_zeek_tsv_xml_guard_and_bash_history_preamble(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
         self.assertIn(".amazonaws.com", BENIGN_INFRA_DOMAIN_SUFFIXES)
 
         hdr_lines = [
@@ -444,7 +444,8 @@ class TestV22Features(unittest.TestCase):
         )
         self.assertIn("Representative malicious events shown: 150 / 160", msgs_ta[1]["content"])
         self.assertNotIn("CAND:TA0002", msgs_ta[1]["content"])
-        self.assertIn("cand_tactics=TA0002", msgs_ta[1]["content"])
+        self.assertNotIn("cand_tactics=", msgs_ta[1]["content"])
+        self.assertIn("[NEW_BIN]", msgs_ta[1]["content"])
 
     def test_e2e_mock_orchestration_v22_prediction_valid(self) -> None:
         g = ScenarioEntityGraph("v22-e2e")

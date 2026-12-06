@@ -11,8 +11,10 @@ from submission_agent.schema import IndexedRef, NormalizedEvent
 _AUDIT_HEADER_RE = re.compile(
     r"^(?:node=(\S+)\s+)?type=([A-Z0-9_]+)\s+msg=audit\((\d+(?:\.\d+)?):(\d+)\):\s*(.*)$"
 )
-_AUDIT_KV_RE = re.compile(r"""([A-Za-z0-9_]+)=(?:"([^"]*)"|'([^']*)'|([^\s\x1d]+))""")
+_AUDIT_KV_RE = re.compile(r"""([A-Za-z0-9_]+(?:\[\d+\])?)=(?:"([^"]*)"|'([^']*)'|([^\s\x1d]+))""")
+_EXECVE_ARG_RE = re.compile(r"^a(\d+)(?:\[(\d+)\])?$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{4,}$")
+_HEX_PAIR_RE = re.compile(r"^[0-9a-fA-F]{2,}$")
 _AUDIT_EXEC_TYPES = frozenset({"SYSCALL", "EXECVE", "PROCTITLE", "PATH", "CWD", "SOCKADDR", "USER_CMD"})
 
 
@@ -144,16 +146,41 @@ def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
         return raw_v if k in quoted_keys else decode_audit_hex(raw_v)
 
     if rec_type == "EXECVE":
-        argc_raw = kv.get("argc", "0")
-        try:
-            argc = min(32, max(0, int(argc_raw)))
-        except ValueError:
-            argc = 0
+        argc_limit: int | None = None
+        if "argc" in kv:
+            try:
+                parsed_argc = int(kv["argc"])
+                if parsed_argc >= 0:
+                    argc_limit = parsed_argc
+            except ValueError:
+                argc_limit = None
+        direct_args: dict[int, str] = {}
+        frag_args: dict[int, list[tuple[int, str]]] = {}
+        for k in kv:
+            am = _EXECVE_ARG_RE.match(k)
+            if not am:
+                continue
+            arg_idx = int(am.group(1))
+            if argc_limit is not None and arg_idx >= argc_limit:
+                continue
+            if am.group(2) is None:
+                direct_args[arg_idx] = k
+            else:
+                frag_args.setdefault(arg_idx, []).append((int(am.group(2)), k))
         argv: list[str] = []
-        for idx in range(argc):
-            key = f"a{idx}"
-            if key in kv:
-                argv.append(_decode_if_unquoted(key))
+        for arg_idx in sorted(set(direct_args) | set(frag_args)):
+            if arg_idx in frag_args:
+                ordered_keys = [k for _, k in sorted(frag_args[arg_idx])]
+                if all(
+                    k not in quoted_keys and len(kv[k]) % 2 == 0 and _HEX_PAIR_RE.fullmatch(kv[k])
+                    for k in ordered_keys
+                ):
+                    arg_val = decode_audit_hex("".join(kv[k] for k in ordered_keys))
+                else:
+                    arg_val = "".join(_decode_if_unquoted(k) for k in ordered_keys)
+                argv.append(arg_val)
+            else:
+                argv.append(_decode_if_unquoted(direct_args[arg_idx]))
         command_line = " ".join(a for a in argv if a).strip()
     elif rec_type == "PROCTITLE":
         command_line = _decode_if_unquoted("proctitle")
@@ -167,9 +194,12 @@ def parse_auditd_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent
         dst_ip, dst_port = _decode_saddr(kv.get("saddr", ""))
 
     extra: dict[str, Any] = {"audit_type": rec_type, "audit_seq": seq}
-    for key in ("key", "success", "exit", "ses", "tty", "auid", "AUID", "comm", "nametype"):
+    for key in ("key", "success", "exit", "ses", "tty", "auid", "AUID", "comm", "nametype", "op"):
         if kv.get(key):
             extra[key] = kv[key]
+    res_val = clean_str(kv.get("res")).lower()
+    if res_val:
+        extra["res"] = res_val
     if syscall_name:
         extra["syscall"] = syscall_name
     if comm and not image_path:
@@ -245,7 +275,7 @@ class AuditdSequenceAssembler:
             if atype == "SYSCALL" and syscall_ev is None:
                 syscall_ev = ev
             elif atype == "EXECVE" and ev.command_line:
-                execve_cmd = ev.command_line
+                execve_cmd = f"{execve_cmd} {ev.command_line}".strip() if execve_cmd else ev.command_line
             elif atype == "PROCTITLE" and ev.command_line:
                 proctitle_cmd = ev.command_line
             elif atype == "CWD" and ev.target_path:

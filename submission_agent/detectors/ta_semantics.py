@@ -10,6 +10,7 @@ from submission_agent.schema import (
     decode_ps_encoded_command,
     ip_class,
     is_benign_infra_domain,
+    is_strict_benign_infra_domain,
     path_basename,
     safe_int,
 )
@@ -90,7 +91,22 @@ _SCANNER_UA_RE = re.compile(
     re.IGNORECASE,
 )
 _TUNNEL_TOOL_RE = re.compile(
-    r"\b(?:frpc|frps|chisel|ligolo|ngrok|cloudflared|gost)\b",
+    r"\b(?:frpc|frps|chisel|ligolo|ngrok|cloudflared|gost|proxychains4?)\b",
+    re.IGNORECASE,
+)
+_TAR_CREATE_RE = re.compile(
+    r"\btar\b(?:\s+-[a-zA-Z]*c[a-zA-Z]*\b|\s+--create\b|\s+c[zvjJf]+\b)"
+)
+_COLLECT_ARCHIVE_CMD_RE = re.compile(
+    r"(?:\bzip(?:\.exe)?\b(?!\s+-[a-z]*[lt]\b)|\b7za?(?:\.exe)?\s+a\b|\brar(?:\.exe)?\s+a\b|\bcompress-archive\b|\bmakecab(?:\.exe)?\b|\b(?:mysqldump|pg_dump)(?:\.exe)?\b|\brobocopy(?:\.exe)?\b|\bsqlite3(?:\.exe)?\b)",
+    re.IGNORECASE,
+)
+_SUDO_SUSP_PRIV_RE = re.compile(
+    r"(?:\bsudo\b.*(?:\s(?:-i|-s)\b|\b(?:su\b|bash\b|sh\b|zsh\b|dash\b|chmod\s+[u+]*s|usermod\b|visudo\b|/etc/sudoers|/etc/shadow|find\b.*-exec\b.*sh\b|(?:python[23]?|perl|ruby)\s+-[ce]\b.*(?:os\.system|os\.execl|pty\.spawn|subprocess)|awk\b.*system\s*\(|(?:vim|vi|nvim|less|more)\b.*-c\b.*!|(?:/tmp/|/dev/shm/|/var/tmp/)))|\bpkexec\b(?:\s+[^\n]*(?:/bin/(?:ba|da|z)?sh\b|id\b|whoami\b|chmod\s+[u+]*s|pwnkit)|\s*$))",
+    re.IGNORECASE,
+)
+_IMPAIR_KILL_SEC_RE = re.compile(
+    r"(?:\b(?:pkill|killall|taskkill(?:\.exe)?|kill\s+(?:-9|-sigkill|-kill))\b.*(?:\b(?:auditd|rsyslogd?|syslog-ng|wazuh|ossec|falcon|sysmon|msmpeng|nissrv|windefend|defender|edr|clamd)\b)|\b(?:iptables(?:-legacy|-nft)?|ip6tables)\s+(?:-[fx]\b|-d\s+(?:input|output|forward)\b|-p\s+(?:input|output|forward)\s+accept\b))",
     re.IGNORECASE,
 )
 
@@ -184,6 +200,11 @@ _EXEC_SCRIPT_OR_DROP_TOKENS = (
 _CRED_CMD_TOKENS = (
     "lsass",
     "ntds",
+    "ntdsutil",
+    "esentutl",
+    "vssadmin create shadow",
+    "procdump",
+    "comsvcs.dll",
     "/etc/shadow",
     "mimikatz",
     "sekurlsa",
@@ -233,6 +254,9 @@ _DISCOVERY_CMD_TOKENS = (
 _LATERAL_CMD_TOKENS = (
     "invoke-command",
     "enter-pssession",
+    "new-pssession",
+    "new-cimsession",
+    "sshpass",
     "psexec",
     "wmiexec",
     "smbexec",
@@ -245,28 +269,23 @@ _LATERAL_CMD_TOKENS = (
     "crackmapexec",
     "invoke-cimmethod",
 )
-_COLLECT_CMD_TOKENS = (
-    "tar ",
-    "zip ",
-    "7z ",
-    "7za ",
-    "rar ",
-    "makecab",
-    "compress-archive",
-    "mysqldump",
-    "pg_dump",
-    "ntdsutil",
-    "robocopy",
-    "sqlite3 ",
-)
 _IMPACT_CMD_TOKENS = (
     "delete shadows",
+    "shadowcopy delete",
     "delete catalog",
+    "wbadmin delete",
     "recoveryenabled no",
     "dd if=/dev/zero",
+    "dd if=/dev/urandom",
     "mkfs.",
+    "wipefs",
     "ransom",
     "encrypt ",
+    "donotcry",
+    "lockbit",
+    "blackcat",
+    "ryuk",
+    "conti",
 )
 _IMPAIR_CMD_TOKENS = (
     "wevtutil cl",
@@ -281,6 +300,9 @@ _IMPAIR_CMD_TOKENS = (
     "ufw disable",
     "nft flush",
     "auditctl -d",
+    "auditctl -e 0",
+    "firewall-cmd --remove",
+    "firewall-cmd --stop",
     "setenforce 0",
     "set-mppreference",
     "add-mppreference",
@@ -289,6 +311,102 @@ _IMPAIR_CMD_TOKENS = (
     "fltmc unload",
     "fltmc.exe unload",
     "truncate -s 0 /var/log",
+    "/etc/rsyslog.conf",
+    "/etc/audit/audit.rules",
+    "/etc/audit/auditd.conf",
+    "crashcontrol",
+)
+_SEC_SERVICE_REG_TOKENS = (
+    "\\services\\eventlog",
+    "\\services\\windefend",
+    "\\services\\sense",
+    "\\services\\mpssvc",
+    "\\services\\wscsvc",
+    "\\services\\sysmon",
+    "\\services\\sysmon64",
+    "\\services\\wdnis",
+    "\\services\\securityhealthservice",
+    "\\services\\cbdefense",
+    "\\services\\csfalcon",
+)
+_PERSIST_REG_TOKENS = (
+    "\\currentversion\\run",
+    "\\services\\",
+    "image file execution",
+    "\\winlogon\\shell",
+    "\\winlogon\\userinit",
+    "\\appinit_dlls",
+    "\\userinitmprlogonscript",
+    "\\control\\lsa\\authentication packages",
+    "\\control\\lsa\\security packages",
+    "\\control\\lsa\\notification packages",
+)
+_PRIV_POTATO_TOKENS = (
+    "getsystem",
+    "token::elevate",
+    "privilege::debug",
+    "sedebugprivilege",
+    "seimpersonateprivilege",
+    "ms-settings\\shell\\open\\command",
+    "mscfile\\shell\\open\\command",
+    "juicypotato",
+    "sweetpotato",
+    "godpotato",
+    "rottenpotato",
+    "roguepotato",
+    "badpotato",
+    "efspotato",
+    "sigmapotato",
+    "printspoofer",
+    "sharpup",
+    "elevatekit",
+)
+_SUDO_SYSLOG_SUSP_TOKENS = (
+    "/bin/sh",
+    "/bin/bash",
+    "/bin/su",
+    "chmod +s",
+    "chmod u+s",
+    "/etc/sudoers",
+    "/etc/shadow",
+    "visudo",
+    "usermod",
+    "/tmp/",
+    "/dev/shm/",
+    "python",
+    "perl",
+    "find ",
+    "awk ",
+    "vim ",
+    "pkexec",
+)
+_C2_SUSP_PORTS = frozenset({"4444", "4445", "6666", "1337", "31337"})
+_C2_ROUTINE_EXT_PORTS = frozenset({"53", "80", "123", "443"})
+_FLOW_TEMP_IMG_MARKERS = (
+    "\\temp\\",
+    "\\tmp\\",
+    "\\public\\",
+    "\\downloads\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "/tmp/",
+    "/dev/shm/",
+    "/var/tmp/",
+)
+_LATERAL_FLOW_TOOLS = frozenset({"psexec.exe", "psexec64.exe", "wmic.exe", "sc.exe", "winrs.exe"})
+_LATERAL_REMOTE_CLIENTS = frozenset(
+    {
+        "mstsc.exe",
+        "ssh",
+        "ssh.exe",
+        "scp",
+        "scp.exe",
+        "plink.exe",
+        "winrs.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wsmprovhost.exe",
+    }
 )
 _SECURITY_SVC_TOKENS = (
     "auditd",
@@ -624,15 +742,21 @@ def _classify_event_tactics(
     tactics: list[str] = []
     et = ev.event_type
     src = ev.source_type
-    cmd_low = (ev.command_line or "").lower()
+    raw_cmd = ev.command_line or ""
+    cmd_low = raw_cmd.lower()
+    sum_low = (ev.summary or "").lower()
     tgt_low = _MULTI_BACKSLASH_RE.sub(r"\\", (ev.target_path or "").replace("/", "\\").lower())
     ua_low = str(ev.extra.get("user_agent") or "").lower()
     img_base = path_basename(ev.image_path)
     pimg_base = path_basename(ev.parent_image)
     has_rule_hit = bool(rule_hits)
 
+    def _has_rule_ta(ta: str) -> bool:
+        return bool(rule_hits and any(h.primary_tactic == ta or ta in h.tactics for h in rule_hits))
+
     if (
-        (src in {"web_access", "zeek_http"} and _SCANNER_UA_RE.search(ua_low))
+        _has_rule_ta("TA0043")
+        or (src in {"web_access", "zeek_http"} and _SCANNER_UA_RE.search(ua_low))
         or (
             src == "zeek_conn"
             and ip_class(ev.src_ip) == "ext"
@@ -643,7 +767,7 @@ def _classify_event_tactics(
         tactics.append("TA0043")
 
     if (
-        (has_rule_hit and any(h.primary_tactic == "TA0002" or "TA0002" in h.tactics for h in rule_hits or ()))
+        _has_rule_ta("TA0002")
         or (
             et in _EXEC_EVENT_TYPES
             and (
@@ -651,14 +775,15 @@ def _classify_event_tactics(
                 or any(tok in cmd_low for tok in _EXEC_SCRIPT_OR_DROP_TOKENS)
                 or img_base in _LOLBIN_PROXY_BASES
                 or img_base in _EXEC_INTERPRETER_BASES
-                or decode_ps_encoded_command(ev.command_line or "") != ""
+                or decode_ps_encoded_command(raw_cmd) != ""
             )
         )
     ):
         tactics.append("TA0002")
 
     if (
-        (src in {"web_access", "zeek_http"} and ip_class(ev.src_ip) == "ext" and ev.url and _WEB_EXPLOIT_URI_RE.search(ev.url))
+        _has_rule_ta("TA0001")
+        or (src in {"web_access", "zeek_http"} and ip_class(ev.src_ip) == "ext" and ev.url and _WEB_EXPLOIT_URI_RE.search(ev.url))
         or (src == "zeek_smtp" and ip_class(ev.src_ip) == "ext")
         or (
             src == "zeek_files"
@@ -671,6 +796,11 @@ def _classify_event_tactics(
             and str(ev.extra.get("LogonType") or "").strip() in {"10", "3"}
             and ip_class(ev.src_ip) == "ext"
         )
+        or (et == "WinTS:1149" and ip_class(ev.src_ip) == "ext")
+        or (
+            et in {"WinApp:1040", "WinApp:1042"}
+            and has_external_url_or_ip(f"{ev.url} {ev.target_path} {raw_cmd}")
+        )
         or (
             src == "syslog"
             and ev.action.lower() == "sshd"
@@ -680,13 +810,14 @@ def _classify_event_tactics(
     ):
         tactics.append("TA0001")
 
-    is_eventlog_reg = "\\services\\eventlog" in tgt_low
+    is_sec_svc_reg = any(tok in tgt_low for tok in _SEC_SERVICE_REG_TOKENS)
     if (
-        et in _PERSIST_EVENT_TYPES
+        _has_rule_ta("TA0003")
+        or et in _PERSIST_EVENT_TYPES
         or (
             (et.startswith("eCAR:REGISTRY:") or et in {"Sysmon:12", "Sysmon:13", "Sysmon:14"})
-            and not is_eventlog_reg
-            and any(tok in tgt_low for tok in ("\\currentversion\\run", "\\services\\", "image file execution"))
+            and not is_sec_svc_reg
+            and any(tok in tgt_low for tok in _PERSIST_REG_TOKENS)
         )
         or (
             et in {"eCAR:FILE:WRITE", "eCAR:FILE:CREATE", "eCAR:FILE:MODIFY", "Sysmon:11"}
@@ -706,14 +837,35 @@ def _classify_event_tactics(
     ldap_attr = str(ev.extra.get("AttributeLDAPDisplayName") or "").strip().lower()
     ldap_obj = f"{ev.target_path} {ev.extra.get('ObjectDN', '')} {ev.summary}".lower()
     grp_text = f"{ev.target_path} {ev.extra.get('target_user', '')} {ev.summary}".lower()
+    is_sudo_syslog_priv = (
+        src == "syslog"
+        and ev.action.lower() == "sudo"
+        and "user=root" in sum_low
+        and any(tok in sum_low for tok in _SUDO_SYSLOG_SUSP_TOKENS)
+    )
+    is_su_syslog_priv = (
+        src == "syslog"
+        and ev.action.lower() == "su"
+        and "to root" in sum_low
+        and has_rule_hit
+    )
+    is_sc_binpath_priv = (
+        ("sc config " in cmd_low or "sc.exe config " in cmd_low)
+        and "binpath=" in cmd_low
+        and not any(sec_tok in cmd_low for sec_tok in _SECURITY_SVC_TOKENS)
+    )
     if (
-        (src == "syslog" and ev.action.lower() in {"sudo", "su"})
-        or "sudo " in cmd_low
+        _has_rule_ta("TA0004")
+        or is_sudo_syslog_priv
+        or is_su_syslog_priv
+        or bool(_SUDO_SUSP_PRIV_RE.search(raw_cmd))
         or "chmod +s" in cmd_low
         or "chmod u+s" in cmd_low
+        or "chmod 4755" in cmd_low
+        or "chmod 4777" in cmd_low
+        or "setcap " in cmd_low
         or "/etc/sudoers" in cmd_low
-        or ("sc config " in cmd_low and "binpath=" in cmd_low)
-        or ("sc.exe config " in cmd_low and "binpath=" in cmd_low)
+        or is_sc_binpath_priv
         or (
             et == "WinSec:5136"
             and (
@@ -723,7 +875,7 @@ def _classify_event_tactics(
         )
         or (et in {"WinSec:4728", "WinSec:4732", "WinSec:4756"} and any(tok in grp_text for tok in PRIV_GROUP_TOKENS))
         or img_base in {"fodhelper.exe", "eventvwr.exe", "computerdefaults.exe", "sdclt.exe", "slui.exe"}
-        or any(tok in cmd_low for tok in ("getsystem", "token::elevate", "sedebugprivilege", "seimpersonateprivilege", "ms-settings\\shell\\open\\command"))
+        or any(tok in cmd_low for tok in _PRIV_POTATO_TOKENS)
     ):
         tactics.append("TA0004")
 
@@ -763,7 +915,7 @@ def _classify_event_tactics(
     )
     is_artifact_del = (
         (et == "eCAR:FILE:DELETE" and any(tok in tgt_low for tok in ("bash_history", "\\var\\log\\", ".evtx")))
-        or bool(_TOOL_CLEANUP_RE.search(ev.command_line or ""))
+        or bool(_TOOL_CLEANUP_RE.search(raw_cmd))
     )
     orig_fn = str(ev.extra.get("OriginalFileName") or ev.extra.get("original_file_name") or "").strip()
     is_masq = et in {"Sysmon:1", "eCAR:PROCESS:CREATE"} and is_masqueraded_orig_name(orig_fn, img_base)
@@ -773,7 +925,9 @@ def _classify_event_tactics(
     is_lolbin_proxy = img_base in _LOLBIN_PROXY_BASES or any(tok in cmd_low for tok in _LOLBIN_PROXY_CMDS)
     is_obf_ps = _has_non_ops_obfuscated_ps(ev, cmd_low)
     if (
-        is_remote_thread
+        _has_rule_ta("TA0005")
+        or et == "Sysmon:25"
+        or is_remote_thread
         or is_sideload_mod
         or is_artifact_del
         or is_masq
@@ -806,6 +960,11 @@ def _classify_event_tactics(
             and not ev.user.strip().endswith("$")
         )
     )
+    is_pth_logon = (
+        et == "WinSec:4624"
+        and str(ev.extra.get("LogonType") or "").strip() == "9"
+        and "seclogo" in str(ev.extra.get("LogonProcessName") or "").lower()
+    )
     lsass_mask = parse_access_mask(
         str(ev.extra.get("GrantedAccess") or ev.extra.get("granted_access") or ev.extra.get("access_mask") or "")
     )
@@ -820,7 +979,9 @@ def _classify_event_tactics(
         tok in tgt_low.replace("\\", "/") for tok in ("/etc/shadow", "/.ssh/id_rsa", "/.ssh/id_ed25519", "/.aws/credentials")
     )
     if (
-        is_kerb_cred
+        _has_rule_ta("TA0006")
+        or is_kerb_cred
+        or is_pth_logon
         or is_lsass_cred
         or is_cred_file
         or (src == "zeek_dce_rpc" and ("drsuapi" in str(ev.extra.get("endpoint") or "").lower() or "drsgetncchanges" in str(ev.extra.get("operation") or "").lower()))
@@ -828,7 +989,7 @@ def _classify_event_tactics(
     ):
         tactics.append("TA0006")
 
-    if any(tok in cmd_low for tok in _DISCOVERY_CMD_TOKENS):
+    if _has_rule_ta("TA0007") or any(tok in cmd_low for tok in _DISCOVERY_CMD_TOKENS):
         tactics.append("TA0007")
 
     pipe_low = str(ev.extra.get("PipeName") or ev.extra.get("pipe_name") or ev.target_path or "").strip().lower()
@@ -836,19 +997,22 @@ def _classify_event_tactics(
         sig in pipe_low for sig in ("psexesvc", "paexec", "remcom_communicat", "csexecsvc")
     )
     is_non_ops_wsmprov = pimg_base == "wsmprovhost.exe" and not is_benign_ops_ps_wrapper(
-        ev, (decode_ps_encoded_command(ev.command_line or "") or "").lower()
+        ev, (decode_ps_encoded_command(raw_cmd) or "").lower()
     )
     is_remote_exec_parent = pimg_base in {"wmiprvse.exe", "psexesvc.exe", "winrshost.exe"}
-    share_blob = f"{tgt_low} {str(ev.extra.get('ShareName') or '').replace('/', chr(92)).lower()}"
-    is_admin_share = any(sh in share_blob for sh in ("\\admin$", "\\c$", "\\ipc$"))
     dce_ep = str(ev.extra.get("endpoint") or "").lower()
     dce_op = str(ev.extra.get("operation") or "").lower()
     is_dcerpc_lateral = src == "zeek_dce_rpc" and (
         ("svcctl" in dce_ep and any(tok in dce_op for tok in ("createservice", "startservice", "changeserviceconfig")))
         or (("atsvc" in dce_ep or "itaskschedulerservice" in dce_ep) and any(tok in dce_op for tok in ("registertask", "jobadd")))
     )
+    share_blob = f"{tgt_low} {str(ev.extra.get('ShareName') or '').replace('/', chr(92)).lower()}"
+    is_admin_share = any(sh in share_blob for sh in ("\\admin$", "\\c$")) or (
+        "\\ipc$" in share_blob and (has_rule_hit or is_lateral_pipe or is_dcerpc_lateral)
+    )
     if (
-        is_non_ops_wsmprov
+        _has_rule_ta("TA0008")
+        or is_non_ops_wsmprov
         or is_remote_exec_parent
         or is_lateral_pipe
         or is_dcerpc_lateral
@@ -858,7 +1022,26 @@ def _classify_event_tactics(
         or (
             is_multi_host
             and (
-                (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS)
+                (
+                    et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}
+                    and ip_class(ev.dst_ip) == "int"
+                    and (
+                        (
+                            ev.dst_port in {"445", "135", "139"}
+                            and (
+                                has_rule_hit
+                                or is_admin_share
+                                or is_remote_exec_parent
+                                or is_non_ops_wsmprov
+                                or img_base in _LATERAL_FLOW_TOOLS
+                            )
+                        )
+                        or (
+                            ev.dst_port in {"22", "3389", "5985", "5986"}
+                            and (has_rule_hit or img_base in _LATERAL_REMOTE_CLIENTS)
+                        )
+                    )
+                )
                 or (src == "zeek_conn" and ip_class(ev.src_ip) == "int" and ip_class(ev.dst_ip) == "int" and ev.dst_port in LATERAL_PORTS and has_rule_hit)
                 or (et == "WinSec:4624" and str(ev.extra.get("LogonType") or "") in {"3", "10"} and ip_class(ev.src_ip) == "int" and has_rule_hit)
                 or (et == "eCAR:USER_SESSION:LOGIN" and ip_class(ev.src_ip) == "int" and has_rule_hit)
@@ -869,15 +1052,21 @@ def _classify_event_tactics(
     ):
         tactics.append("TA0008")
 
-    if any(tok in cmd_low for tok in _COLLECT_CMD_TOKENS):
+    if (
+        _has_rule_ta("TA0009")
+        or bool(_TAR_CREATE_RE.search(raw_cmd))
+        or bool(_COLLECT_ARCHIVE_CMD_RE.search(raw_cmd))
+        or (src == "syslog" and "entered promiscuous mode" in sum_low)
+    ):
         tactics.append("TA0009")
 
     orig_b = safe_int(ev.extra.get("orig_bytes")) or safe_int(ev.extra.get("orig_ip_bytes"))
     resp_b = safe_int(ev.extra.get("resp_bytes")) or safe_int(ev.extra.get("resp_ip_bytes"))
     bytes_sent = safe_int(ev.extra.get("bytes_sent"))
     bytes_recv = safe_int(ev.extra.get("bytes_received"))
+    is_strict_infra_dom = bool(ev.domain and is_strict_benign_infra_domain(ev.domain))
     is_infra_dom = bool(ev.domain and is_benign_infra_domain(ev.domain))
-    is_big_ext_upload = not is_infra_dom and (
+    is_big_ext_upload = not is_strict_infra_dom and (
         (src == "zeek_conn" and ip_class(ev.dst_ip) == "ext" and (orig_b >= EXFIL_CONN_LARGE_BYTES or (orig_b >= EXFIL_CONN_ASYM_MIN_BYTES and orig_b >= 5 * max(resp_b, 1))))
         or (src == "zeek_http" and ev.action.upper() in {"POST", "PUT"} and ip_class(ev.dst_ip) == "ext" and safe_int(ev.extra.get("request_body_len")) >= EXFIL_HTTP_POST_MIN_BYTES)
         or (
@@ -886,11 +1075,11 @@ def _classify_event_tactics(
             and (bytes_sent >= EXFIL_CONN_LARGE_BYTES or (bytes_sent >= EXFIL_CONN_ASYM_MIN_BYTES and bytes_sent >= 5 * max(bytes_recv, 1)))
         )
     )
-    raw_cmd = ev.command_line or ""
     is_scp_ext = bool((m_scp := _SCP_EXT_IP_RE.search(raw_cmd)) is not None and ip_class(m_scp.group(1)) == "ext")
     is_ext_webdav = bool(_WEBDAV_MOUNT_RE.search(raw_cmd) and has_external_url_or_ip(raw_cmd))
     if (
-        is_big_ext_upload
+        _has_rule_ta("TA0010")
+        or is_big_ext_upload
         or bool(_CURL_UPLOAD_FLAG_RE.search(raw_cmd))
         or bool(_RCLONE_EXFIL_FLAG_RE.search(raw_cmd))
         or is_external_ps_post_exfil(raw_cmd)
@@ -905,24 +1094,53 @@ def _classify_event_tactics(
     subj = str(ev.extra.get("certificate.subject") or "").strip()
     iss = str(ev.extra.get("certificate.issuer") or "").strip()
     is_self_signed_ip_x509 = src == "zeek_x509" and bool(subj and iss and subj == iss and _IP_CN_RE.search(subj))
+    dur_val = ev.extra.get("duration")
+    is_long_ext_conn = isinstance(dur_val, (int, float)) and dur_val >= 120.0
+    dom_host = (ev.domain or "").strip().split(":", 1)[0]
+    is_bare_ip_domain = bool(dom_host and _IPV4_IN_TEXT_RE.fullmatch(dom_host))
     is_ext_c2_flow = (
-        (et in {"eCAR:FLOW:CONNECT", "Sysmon:3"} or src in {"zeek_conn", "zeek_http", "zeek_ssl"})
-        and ip_class(ev.dst_ip) == "ext"
+        ip_class(ev.dst_ip) == "ext"
         and not is_infra_dom
         and not is_big_ext_upload
         and img_base not in _BROWSER_OR_PKG_PROCS
+        and (
+            (src in {"zeek_ssl", "zeek_http"} and (not ev.domain or is_bare_ip_domain))
+            or (
+                src == "zeek_conn"
+                and (
+                    is_long_ext_conn
+                    or ev.dst_port in _C2_SUSP_PORTS
+                    or (
+                        ev.dst_port not in _C2_ROUTINE_EXT_PORTS
+                        and isinstance(dur_val, (int, float))
+                        and dur_val >= 30.0
+                    )
+                )
+            )
+            or (
+                et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}
+                and (not ev.domain or is_bare_ip_domain)
+                and (
+                    ev.dst_port in _C2_SUSP_PORTS
+                    or has_novel_image
+                    or img_base in _EXEC_INTERPRETER_BASES
+                    or img_base in _LOLBIN_PROXY_BASES
+                    or any(tok in img_low for tok in _FLOW_TEMP_IMG_MARKERS)
+                )
+            )
+        )
     )
     if (
-        is_self_signed_ip_x509
+        _has_rule_ta("TA0011")
+        or is_self_signed_ip_x509
         or is_c2_pipe
         or is_ext_c2_flow
         or bool(_TUNNEL_TOOL_RE.search(cmd_low))
-        or (et == "WinBits:59" and has_external_url_or_ip(f"{ev.url} {ev.target_path} {ev.command_line}"))
-        or (has_rule_hit and any(h.primary_tactic == "TA0011" or "TA0011" in h.tactics for h in rule_hits or ()))
+        or (et == "WinBits:59" and has_external_url_or_ip(f"{ev.url} {ev.target_path} {raw_cmd}"))
     ):
         tactics.append("TA0011")
 
-    if any(tok in cmd_low for tok in _IMPACT_CMD_TOKENS):
+    if _has_rule_ta("TA0040") or any(tok in cmd_low for tok in _IMPACT_CMD_TOKENS):
         tactics.append("TA0040")
 
     cmd_sp = " ".join(cmd_low.split())
@@ -937,7 +1155,7 @@ def _classify_event_tactics(
             or "sc.exe delete" in cmd_sp
             or "net stop" in cmd_sp
             or "net.exe stop" in cmd_sp
-            or (("sc config" in cmd_sp or "sc.exe config" in cmd_sp) and ("disabled" in cmd_sp or "demand" in cmd_sp))
+            or (("sc config" in cmd_sp or "sc.exe config" in cmd_sp) and ("disabled" in cmd_sp or "demand" in cmd_sp or "binpath=" in cmd_sp))
         )
         and any(sec_tok in cmd_sp for sec_tok in _SECURITY_SVC_TOKENS)
     )
@@ -948,7 +1166,7 @@ def _classify_event_tactics(
     is_reg_impair = (
         (et.startswith("eCAR:REGISTRY:") or et in {"Sysmon:12", "Sysmon:13", "Sysmon:14"})
         and (
-            is_eventlog_reg
+            is_sec_svc_reg
             or "\\windows defender\\exclusions\\" in tgt_low
             or (
                 (
@@ -957,16 +1175,22 @@ def _classify_event_tactics(
                 )
                 and ("0x00000001" in reg_details or reg_details == "1")
             )
+            or (
+                "\\control\\crashcontrol\\crashdumpenabled" in tgt_low
+                and ("0x00000000" in reg_details or reg_details == "0")
+            )
         )
     )
     if (
-        et in {"WinSec:1102", "WinSec:4719"}
+        _has_rule_ta("TA0112")
+        or et in {"WinSec:1102", "WinSec:4719"}
         or is_sysmon_stopped
         or is_defender_impair
         or is_reg_impair
         or is_sec_svc_stop
         or is_fw_tamper
         or bool(_AUDITPOL_DISABLE_RE.search(cmd_sp))
+        or bool(_IMPAIR_KILL_SEC_RE.search(cmd_sp))
         or any(tok in cmd_sp for tok in _IMPAIR_CMD_TOKENS)
     ):
         tactics.append("TA0112")

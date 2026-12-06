@@ -49,7 +49,7 @@ SKILLS_LIBRARY: dict[str, DFIRSkill] = {
         title="Linux Host & Zeek Network Cross-Source Correlation",
         guidance=(
             "- This scenario contains both Linux host telemetry and Zeek network logs: whenever a host compromise or attacker IP is identified, proactively check list_clusters(modality=\"zeek_conn\") or search_indicator for external reconnaissance scans, non-standard-port C2, or exfiltration flows involving the victim host IP or attacker external IP within the attack window.\n"
-            "- Keep corroborated Zeek recon/C2 clusters (e.g., RECON_NET_SCAN_BURST, C2_SUSPICIOUS_PORT) alongside endpoint execution clusters so network-phase steps and TA0043/TA0011 are not dropped."
+            "- Keep corroborated Zeek network reconnaissance, suspicious non-standard-port outbound C2, and exfiltration clusters alongside endpoint execution clusters so network-phase steps and TA0043/TA0011 are not dropped."
         ),
     ),
     "benign_ops_guard": DFIRSkill(

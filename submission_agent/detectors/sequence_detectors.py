@@ -9,6 +9,7 @@ from submission_agent.schema import (
     NormalizedEvent,
     ip_class,
     is_benign_infra_domain,
+    is_strict_benign_infra_domain,
     path_basename,
     safe_int,
     short_user,
@@ -259,6 +260,7 @@ class PersistenceInstallSequenceDetector:
 
 
 _RECON_SKIP_PORTS = frozenset({53, 67, 68, 123, 137, 138, 1900, 5353, 5355})
+_HORIZ_SKIP_PORTS = _RECON_SKIP_PORTS | frozenset({88, 389, 636})
 _LOW_PORT_BURST_SKIP = frozenset({67, 68, 80, 88, 123, 137, 138, 389, 443, 445, 636, 1900, 5353, 5355})
 _RECON_FAIL_STATES = frozenset({"S0", "REJ", "RSTO", "RSTR", "SH", "SHR"})
 
@@ -269,6 +271,7 @@ class ZeekReconBurstDetector:
         self.anchor_window = anchor_window
         self._ext_to_int: dict[tuple[str, str], list[tuple[float, int, str]]] = defaultdict(list)
         self._fail_scan: dict[tuple[str, str], list[tuple[float, int, str]]] = defaultdict(list)
+        self._horiz_scan: dict[tuple[str, int], list[tuple[float, str, str]]] = defaultdict(list)
         self._low_port_burst: dict[tuple[str, str, int], list[tuple[float, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
@@ -286,16 +289,19 @@ class ZeekReconBurstDetector:
             return
         if dp <= 0 or dp >= 32768:
             return
+        orig_b = safe_int(ev.extra.get("orig_bytes")) or safe_int(ev.extra.get("orig_ip_bytes"))
+        resp_b = safe_int(ev.extra.get("resp_bytes")) or safe_int(ev.extra.get("resp_ip_bytes"))
         if s_cls == "ext" and d_cls == "int" and dp >= 1024 and dp not in _RECON_SKIP_PORTS:
             self._ext_to_int[(ev.src_ip, ev.dst_ip)].append((ev.timestamp, dp, ev.physical_id))
-        if dp < 1024 and dp not in _LOW_PORT_BURST_SKIP:
-            orig_b = safe_int(ev.extra.get("orig_bytes")) or safe_int(ev.extra.get("orig_ip_bytes"))
-            resp_b = safe_int(ev.extra.get("resp_bytes")) or safe_int(ev.extra.get("resp_ip_bytes"))
-            if orig_b <= 2048 and resp_b <= 4096:
-                self._low_port_burst[(ev.src_ip, ev.dst_ip, dp)].append((ev.timestamp, ev.physical_id))
+        if dp < 1024 and dp not in _LOW_PORT_BURST_SKIP and orig_b <= 2048 and resp_b <= 4096:
+            self._low_port_burst[(ev.src_ip, ev.dst_ip, dp)].append((ev.timestamp, ev.physical_id))
         state = str(ev.extra.get("conn_state") or "").upper()
         if state in _RECON_FAIL_STATES and dp not in _RECON_SKIP_PORTS:
             self._fail_scan[(ev.src_ip, ev.dst_ip)].append((ev.timestamp, dp, ev.physical_id))
+        if d_cls == "int" and dp not in _HORIZ_SKIP_PORTS and (
+            state in _RECON_FAIL_STATES or (orig_b <= 1024 and resp_b <= 2048)
+        ):
+            self._horiz_scan[(ev.src_ip, dp)].append((ev.timestamp, ev.dst_ip, ev.physical_id))
 
     def finalize(
         self,
@@ -391,19 +397,80 @@ class ZeekReconBurstDetector:
                         )
                     )
 
+        for (src_ip, dp), h_rows in self._horiz_scan.items():
+            if len(h_rows) < 6:
+                continue
+            h_rows.sort(key=lambda x: (x[0], x[2]))
+            left = 0
+            best_l = 0
+            best_r = -1
+            best_dsts = 0
+            dst_counts: Counter[str] = Counter()
+            for right in range(len(h_rows)):
+                dst_counts[h_rows[right][1]] += 1
+                while h_rows[right][0] - h_rows[left][0] > 60.0:
+                    old_d = h_rows[left][1]
+                    dst_counts[old_d] -= 1
+                    if dst_counts[old_d] <= 0:
+                        del dst_counts[old_d]
+                    left += 1
+                cur_dsts = len(dst_counts)
+                if cur_dsts >= 6 and cur_dsts > best_dsts:
+                    best_dsts = cur_dsts
+                    best_l = left
+                    best_r = right
+            if best_dsts < 6:
+                continue
+            best_h_win = h_rows[best_l : best_r + 1]
+            win_start = best_h_win[0][0]
+            win_end = best_h_win[-1][0]
+            distinct_dsts = {dip for _, dip, _ in best_h_win}
+            if anchor_ips_ts is not None and not (
+                _near_anchor(src_ip, win_start, win_end)
+                or any(_near_anchor(dip, win_start, win_end) for dip in distinct_dsts)
+            ):
+                continue
+            tactics = ("TA0043",) if ip_class(src_ip) == "ext" else ("TA0007",)
+            seen_h_dsts: set[str] = set()
+            picked_h: list[str] = []
+            for _, dip, pid in best_h_win:
+                if dip not in seen_h_dsts and pid in valid_pids and pid not in emitted:
+                    seen_h_dsts.add(dip)
+                    picked_h.append(pid)
+                if len(picked_h) >= 6:
+                    break
+            for pid in picked_h:
+                emitted.add(pid)
+                hits.append(
+                    CandidateHit(
+                        physical_id=pid,
+                        detector="sequence_detectors",
+                        rule_id="RECON_NET_SCAN_BURST",
+                        score=0.83,
+                        tactics=tactics,
+                        reason=f"Horizontal network sweep ({best_dsts} distinct internal hosts on port {dp} in 60s) from {src_ip}",
+                    )
+                )
+
         for (src_ip, dst_ip, dp), lp_rows in self._low_port_burst.items():
-            if len(lp_rows) < 8 or len(lp_rows) > 40:
+            if len(lp_rows) < 8:
                 continue
             lp_rows.sort(key=lambda x: (x[0], x[1]))
-            best_lp_win: list[tuple[float, str]] = []
             left = 0
+            best_l = 0
+            best_r = -1
+            best_len = 0
             for right in range(len(lp_rows)):
                 while lp_rows[right][0] - lp_rows[left][0] > 60.0:
                     left += 1
-                if (right - left + 1) >= 8 and (right - left + 1) > len(best_lp_win):
-                    best_lp_win = lp_rows[left : right + 1]
-            if not best_lp_win:
+                wlen = right - left + 1
+                if wlen >= 8 and wlen > best_len:
+                    best_len = wlen
+                    best_l = left
+                    best_r = right
+            if best_len < 8:
                 continue
+            best_lp_win = lp_rows[best_l : best_r + 1]
             if novel_pids is not None:
                 novel_in_win = [item for item in best_lp_win if item[1] in novel_pids]
                 if len(novel_in_win) < 8:
@@ -457,7 +524,8 @@ _LOTL_DISC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 class LotlDiscoveryBurstDetector:
     def __init__(self, *, window_seconds: float = 90.0) -> None:
         self.window_seconds = window_seconds
-        self._events_by_group: dict[tuple[str, str], list[tuple[float, str, str, str]]] = defaultdict(list)
+        self._events_by_ppid: dict[tuple[str, str], list[tuple[float, str, str, str]]] = defaultdict(list)
+        self._events_by_user: dict[tuple[str, str], list[tuple[float, str, str, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.timestamp is None or not ev.host:
@@ -475,13 +543,22 @@ class LotlDiscoveryBurstDetector:
         if not cat:
             return
         cmd_norm = " ".join(text.strip().lower().split())[:120]
-        actor_key = ev.ppid or short_user(ev.user) or "-"
-        self._events_by_group[(ev.host.lower(), actor_key)].append((ev.timestamp, cat, cmd_norm, ev.physical_id))
+        host_low = ev.host.lower()
+        row = (ev.timestamp, cat, cmd_norm, ev.physical_id)
+        if ev.ppid:
+            self._events_by_ppid[(host_low, ev.ppid)].append(row)
+        su = short_user(ev.user) or "-"
+        self._events_by_user[(host_low, su)].append(row)
 
-    def finalize(self, valid_pids: set[str], *, novel_pids: set[str] | None = None) -> list[CandidateHit]:
-        hits: list[CandidateHit] = []
-        emitted: set[str] = set()
-        for (host, actor), raw_rows in self._events_by_group.items():
+    def _scan_group_map(
+        self,
+        groups: dict[tuple[str, str], list[tuple[float, str, str, str]]],
+        valid_pids: set[str],
+        novel_pids: set[str] | None,
+        emitted: set[str],
+        hits: list[CandidateHit],
+    ) -> None:
+        for (host, actor), raw_rows in groups.items():
             deduped: list[tuple[float, str, str, bool]] = []
             by_dkey: dict[tuple[int, str, str], int] = {}
             for ts, cat, cmd_norm, pid in sorted(raw_rows, key=lambda x: (x[0], x[3])):
@@ -502,7 +579,8 @@ class LotlDiscoveryBurstDetector:
                         deduped[ex_idx] = (old_ts, old_cat, old_pid, True)
             if len(deduped) < 4:
                 continue
-            best_win: list[tuple[float, str, str, bool]] = []
+            best_l = 0
+            best_r = -1
             best_cats = 0
             left = 0
             cat_counts: Counter[str] = Counter()
@@ -516,9 +594,11 @@ class LotlDiscoveryBurstDetector:
                     left += 1
                 if len(cat_counts) >= 4 and len(cat_counts) > best_cats:
                     best_cats = len(cat_counts)
-                    best_win = deduped[left : right + 1]
-            if not best_win:
+                    best_l = left
+                    best_r = right
+            if best_cats < 4:
                 continue
+            best_win = deduped[best_l : best_r + 1]
             if novel_pids is not None and not any(is_nov for _, _, _, is_nov in best_win):
                 continue
             picked: list[str] = []
@@ -541,91 +621,37 @@ class LotlDiscoveryBurstDetector:
                         reason=f"Multi-command LOTL discovery burst ({best_cats} distinct categories in 90s) on {host} ({actor})",
                     )
                 )
+
+    def finalize(self, valid_pids: set[str], *, novel_pids: set[str] | None = None) -> list[CandidateHit]:
+        hits: list[CandidateHit] = []
+        emitted: set[str] = set()
+        self._scan_group_map(self._events_by_ppid, valid_pids, novel_pids, emitted, hits)
+        self._scan_group_map(self._events_by_user, valid_pids, novel_pids, emitted, hits)
         return hits
 
 
-_RANSOM_EXTS = (".locked", ".enc", ".encrypted", ".crypt", ".crypted", ".ransom", ".wcry", ".lockbit", ".blackcat", ".ryuk")
+_RANSOM_EXTS = (
+    ".locked",
+    ".enc",
+    ".encrypted",
+    ".crypt",
+    ".crypted",
+    ".ransom",
+    ".wcry",
+    ".wannacry",
+    ".lockbit",
+    ".blackcat",
+    ".ryuk",
+    ".conti",
+    ".akira",
+    ".clop",
+    ".revil",
+    ".darkside",
+    ".blackbasta",
+    ".medusa",
+)
 _RANSOM_SKIP_PROCS = frozenset(
     {"trustedinstaller.exe", "tiworker.exe", "msiexec.exe", "msmpeng.exe", "searchindexer.exe", "dpkg", "apt", "yum", "rpm", "tar", "unzip"}
-)
-_RANSOM_DEV_BUILD_PROCS = _RANSOM_SKIP_PROCS | frozenset(
-    {
-        "gcc",
-        "g++",
-        "cc",
-        "clang",
-        "clang++",
-        "ld",
-        "as",
-        "ar",
-        "make",
-        "cmake",
-        "ninja",
-        "rustc",
-        "cargo",
-        "go",
-        "javac",
-        "java",
-        "mvn",
-        "gradle",
-        "dotnet",
-        "msbuild.exe",
-        "cl.exe",
-        "link.exe",
-        "csc.exe",
-        "node",
-        "node.exe",
-        "npm",
-        "yarn",
-        "pnpm",
-        "webpack",
-        "esbuild",
-        "vite",
-        "tsc",
-        "python",
-        "python2",
-        "python3",
-        "python.exe",
-        "pip",
-        "pip3",
-        "uv",
-        "git",
-        "git.exe",
-        "rsync",
-        "cp",
-        "robocopy.exe",
-        "xcopy.exe",
-        "7z.exe",
-        "7za.exe",
-        "winrar.exe",
-        "zip",
-        "gzip",
-        "bzip2",
-        "xz",
-        "zstd",
-        "code.exe",
-        "devenv.exe",
-        "idea64.exe",
-        "pycharm64.exe",
-        "chrome.exe",
-        "msedge.exe",
-        "firefox.exe",
-        "onedrive.exe",
-    }
-)
-_RANSOM_USER_DATA_DIRS = (
-    "/users/",
-    "/home/",
-    "/documents/",
-    "/desktop/",
-    "/downloads/",
-    "/pictures/",
-    "/srv/",
-    "/var/www/",
-    "/data/",
-    "/shared/",
-    "/shares/",
-    "/finance/",
 )
 _RANSOM_SKIP_PATH_TOKENS = (
     "/appdata/",
@@ -649,34 +675,10 @@ _RANSOM_SKIP_PATH_TOKENS = (
 )
 
 
-_ROUTINE_EXTS = frozenset(
-    {
-        ".txt", ".log", ".json", ".xml", ".yaml", ".yml", ".csv", ".md", ".py", ".js", ".ts",
-        ".jsx", ".tsx", ".vue", ".css", ".scss", ".less", ".html", ".htm", ".png", ".jpg",
-        ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp", ".tiff", ".pdf", ".doc", ".docx",
-        ".xls", ".xlsx", ".ppt", ".pptx", ".rtf", ".odt", ".ods", ".zip", ".tar", ".gz",
-        ".tgz", ".bz2", ".xz", ".7z", ".rar", ".exe", ".dll", ".so", ".o", ".a", ".lib",
-        ".obj", ".pdb", ".pyc", ".pyo", ".class", ".jar", ".war", ".whl", ".deb", ".rpm",
-        ".msi", ".tmp", ".temp", ".bak", ".sqlite", ".db", ".sql", ".wal", ".shm", ".journal",
-        ".c", ".h", ".cpp", ".hpp", ".cc", ".go", ".rs", ".java", ".kt", ".rb", ".php",
-        ".sh", ".bat", ".ps1", ".cmd", ".ini", ".cfg", ".conf", ".toml", ".env", ".lock",
-        ".map", ".wasm", ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".wav", ".avi",
-        ".mov", ".bin", ".dat", ".idx", ".pak", ".cache", ".part", ".crdownload", ".swp",
-        ".swo", ".orig", ".patch", ".diff", ".pem", ".crt", ".key", ".cer", ".pfx", ".p12",
-        ".lnk", ".url", ".reg", ".inf", ".sys", ".drv", ".sln", ".csproj", ".vcxproj",
-        ".props", ".targets", ".pb", ".proto", ".parquet", ".npy", ".npz", ".pt", ".pth",
-        ".onnx", ".h5", ".pkl", ".ipynb",
-    }
-)
-_RANSOM_UNKNOWN_EVENT_TYPES = frozenset(
-    {"eCAR:FILE:RENAME", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY", "Sysmon:11"}
-)
-
-
 class RansomwareFileBurstDetector:
     def __init__(self, *, window_seconds: float = 60.0) -> None:
         self.window_seconds = window_seconds
-        self._ops_by_proc: dict[tuple[str, str], list[tuple[float, str, str, bool, bool, str]]] = defaultdict(list)
+        self._ops_by_proc: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.timestamp is None or not ev.host:
@@ -690,34 +692,10 @@ class RansomwareFileBurstDetector:
         tgt_norm = tgt.replace("\\", "/")
         if not tgt_norm or any(tok in tgt_norm for tok in _RANSOM_SKIP_PATH_TOKENS):
             return
-        ext = ""
-        base = tgt_norm.rsplit("/", 1)[-1]
-        if "." in base:
-            ext = "." + base.rsplit(".", 1)[-1]
-        is_known = tgt_norm.endswith(_RANSOM_EXTS)
-        is_unknown_cand = False
-        if not is_known:
-            ext_body = ext[1:] if ext.startswith(".") else ""
-            is_valid_unknown_ext = (
-                bool(ext_body)
-                and 1 <= len(ext_body) <= 15
-                and ext not in _ROUTINE_EXTS
-                and not ext_body.isdigit()
-                and ext_body.replace("_", "").replace("-", "").isalnum()
-            )
-            if (
-                is_valid_unknown_ext
-                and ev.event_type in _RANSOM_UNKNOWN_EVENT_TYPES
-                and img_base not in _RANSOM_DEV_BUILD_PROCS
-                and any(d in tgt_norm for d in _RANSOM_USER_DATA_DIRS)
-            ):
-                is_unknown_cand = True
-            else:
-                return
+        if not tgt_norm.endswith(_RANSOM_EXTS):
+            return
         proc_k = ev.pid or img_base or "-"
-        self._ops_by_proc[(ev.host.lower(), proc_k)].append(
-            (ev.timestamp, tgt_norm, ext, is_known, is_unknown_cand, ev.physical_id)
-        )
+        self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt_norm, ev.physical_id))
 
     def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
         hits: list[CandidateHit] = []
@@ -725,42 +703,30 @@ class RansomwareFileBurstDetector:
         for (host, proc_k), rows in self._ops_by_proc.items():
             if len(rows) < 6:
                 continue
-            rows.sort(key=lambda x: (x[0], x[5]))
-            best_known_win: list[tuple[float, str, str, bool, bool, str]] = []
-            best_unk_win: list[tuple[float, str, str, bool, bool, str]] = []
-            best_unk_ext = ""
-            best_unk_files = 0
+            rows.sort(key=lambda x: (x[0], x[2]))
             left = 0
+            best_l = 0
+            best_r = -1
+            best_len = 0
+            target_counts: Counter[str] = Counter()
             for right in range(len(rows)):
+                target_counts[rows[right][1]] += 1
                 while rows[right][0] - rows[left][0] > self.window_seconds:
+                    old_t = rows[left][1]
+                    target_counts[old_t] -= 1
+                    if target_counts[old_t] <= 0:
+                        del target_counts[old_t]
                     left += 1
-                win = rows[left : right + 1]
-                known_rows = [r for r in win if r[3]]
-                if len(known_rows) >= 6:
-                    known_targets = {r[1] for r in known_rows}
-                    if len(known_targets) >= 6 and len(known_rows) > len(best_known_win):
-                        best_known_win = known_rows
-                if not best_known_win and len(win) >= 10:
-                    unk_by_ext: dict[str, set[str]] = defaultdict(set)
-                    for _, t, e, _, is_unk, _ in win:
-                        if is_unk and e:
-                            unk_by_ext[e].add(t)
-                    for ext_k, tset in unk_by_ext.items():
-                        if len(tset) >= 10 and len(tset) > best_unk_files:
-                            best_unk_files = len(tset)
-                            best_unk_ext = ext_k
-                            best_unk_win = [r for r in win if r[4] and r[2] == ext_k]
-            if best_known_win:
-                chosen = best_known_win
-                score = 0.90
-                reason = f"High-frequency ransomware file encryption/destruction burst ({len(chosen)} ops in 60s) on {host} ({proc_k})"
-            elif best_unk_win:
-                chosen = best_unk_win
-                score = 0.88
-                reason = f"High-frequency unknown-extension ({best_unk_ext}) file burst ({best_unk_files} files in 60s) on {host} ({proc_k})"
-            else:
+                wlen = right - left + 1
+                if len(target_counts) >= 6 and wlen > best_len:
+                    best_len = wlen
+                    best_l = left
+                    best_r = right
+            if best_len < 6:
                 continue
-            reps = [chosen[0][5], chosen[len(chosen) // 2][5], chosen[-1][5]]
+            chosen = rows[best_l : best_r + 1]
+            reason = f"High-frequency ransomware file encryption/destruction burst ({len(chosen)} ops in 60s) on {host} ({proc_k})"
+            reps = [chosen[0][2], chosen[len(chosen) // 2][2], chosen[-1][2]]
             for pid in reps:
                 if pid in valid_pids and pid not in emitted:
                     emitted.add(pid)
@@ -769,7 +735,7 @@ class RansomwareFileBurstDetector:
                             physical_id=pid,
                             detector="sequence_detectors",
                             rule_id="IMPACT_RANSOMWARE_BURST",
-                            score=score,
+                            score=0.90,
                             tactics=("TA0040",),
                             reason=reason,
                         )
@@ -803,14 +769,15 @@ _BEACON_SUSP_PORTS = frozenset({"4444", "4445", "6666", "1337", "31337"})
 class C2BeaconDetector:
     def __init__(self, *, min_hits: int = 6) -> None:
         self.min_hits = min_hits
-        self._flows: dict[tuple[str, str, str], list[tuple[float, str, bool, str]]] = defaultdict(list)
+        self._flows: dict[tuple[str, str, str], list[tuple[float, str, bool, str, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.timestamp is None or not ev.dst_ip or ip_class(ev.dst_ip) != "ext":
             return
         if ev.event_type not in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ev.source_type != "zeek_conn":
             return
-        if ev.domain and is_benign_infra_domain(ev.domain):
+        dom_clean = (ev.domain or "").strip().lower().rstrip(".")
+        if dom_clean and is_strict_benign_infra_domain(dom_clean):
             return
         img_base = path_basename(ev.image_path)
         if img_base in _BEACON_SKIP_PROCS:
@@ -828,9 +795,9 @@ class C2BeaconDetector:
             if not src_key:
                 return
             actor = img_base or ev.pid or "-"
-        bare_ip_target = not ev.domain
+        bare_ip_target = not dom_clean
         self._flows[(src_key, actor, ev.dst_ip)].append(
-            (ev.timestamp, ev.physical_id, bare_ip_target, str(ev.dst_port or ""))
+            (ev.timestamp, ev.physical_id, bare_ip_target, str(ev.dst_port or ""), dom_clean)
         )
 
     def finalize(
@@ -848,8 +815,11 @@ class C2BeaconDetector:
                 continue
             if known_infra_ips and dst_ip in known_infra_ips:
                 continue
-            doms = ip_domains.get(dst_ip, set()) if ip_domains else set()
-            if doms and all(is_benign_infra_domain(d) for d in doms):
+            doms = set(ip_domains.get(dst_ip, ())) if ip_domains else set()
+            for _, _, _, _, d_item in rows:
+                if d_item:
+                    doms.add(d_item)
+            if doms and all(is_strict_benign_infra_domain(d) for d in doms):
                 continue
             rows.sort(key=lambda x: (x[0], x[1]))
             gaps = [rows[i + 1][0] - rows[i][0] for i in range(len(rows) - 1)]
@@ -859,17 +829,22 @@ class C2BeaconDetector:
             med_gap = statistics.median(pos_gaps)
             mean_gap = sum(pos_gaps) / len(pos_gaps)
             cv = (statistics.pstdev(pos_gaps) / mean_gap) if mean_gap > 1e-6 else 1.0
-            all_bare = all(b for _, _, b, _ in rows)
+            all_bare = all(b for _, _, b, _, _ in rows)
             is_true_bare = all_bare and not doms
-            has_susp_port = any(p in _BEACON_SUSP_PORTS for _, _, _, p in rows)
-            if actor == "-":
-                if not is_true_bare:
-                    continue
-                if rare_ext_ips is not None and dst_ip not in rare_ext_ips and not has_susp_port:
-                    continue
-            elif rare_ext_ips is not None and dst_ip not in rare_ext_ips and not is_true_bare and not has_susp_port:
+            has_non_strict_dom = bool(doms and any(not is_strict_benign_infra_domain(d) for d in doms))
+            all_cloud_only = bool(doms and all(is_benign_infra_domain(d) for d in doms))
+            has_susp_port = any(p in _BEACON_SUSP_PORTS for _, _, _, p, _ in rows)
+            is_rare_ip = rare_ext_ips is None or dst_ip in rare_ext_ips
+            if all_cloud_only and not ((rare_ext_ips is not None and dst_ip in rare_ext_ips) or has_susp_port):
                 continue
-            if med_gap >= 10.0 and cv <= 0.25 and (is_true_bare or actor != "-"):
+            if actor == "-":
+                if not (is_true_bare or has_non_strict_dom):
+                    continue
+                if not is_rare_ip and not has_susp_port:
+                    continue
+            elif not is_rare_ip and not is_true_bare and not has_susp_port:
+                continue
+            if med_gap >= 10.0 and cv <= 0.35:
                 reps = [rows[0][1], rows[len(rows) // 2][1], rows[-1][1]]
                 score = 0.78 if is_true_bare else 0.74
                 for pid in reps:

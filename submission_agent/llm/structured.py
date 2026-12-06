@@ -106,6 +106,8 @@ def _extract_valid_tactic_id(raw: Any) -> str:
 
 
 def _clamp_confidence(raw: Any, default: float = 0.8) -> float:
+    if isinstance(raw, bool):
+        return default
     try:
         val = float(raw)
     except (TypeError, ValueError):
@@ -113,6 +115,13 @@ def _clamp_confidence(raw: Any, default: float = 0.8) -> float:
     if val != val:
         return default
     return max(0.0, min(1.0, val))
+
+
+def _extract_raw_evidence(item: dict[str, Any]) -> Any:
+    for key in ("evidence_aliases", "evidence_ids", "evidence", "aliases"):
+        if item.get(key) is not None:
+            return item.get(key)
+    return None
 
 
 def _normalize_draft_tactics(
@@ -130,13 +139,7 @@ def _normalize_draft_tactics(
         ta = _extract_valid_tactic_id(item.get("ta") or item.get("tactic"))
         if not ta:
             continue
-        raw_ev = item.get("evidence")
-        if raw_ev is None:
-            raw_ev = item.get("evidence_aliases")
-        if raw_ev is None:
-            raw_ev = item.get("evidence_ids")
-        if raw_ev is None:
-            raw_ev = item.get("aliases")
+        raw_ev = _extract_raw_evidence(item)
         ev_list = _normalize_alias_tokens(raw_ev)
         if valid_aliases is not None:
             ev_list = [a for a in ev_list if a in valid_aliases]
@@ -271,12 +274,22 @@ def validate_role_output(
                         and valid_clusters is not None
                         and len(valid_clusters) == 0
                     )
-                    if not allow_empty_attack and not cids and not eids:
+                    if role_low == "adjudicator":
+                        if not allow_empty_attack and not cids:
+                            errors.append(
+                                'verdict="attack" requires at least one valid cluster ID in confirmed_clusters or selected_clusters.'
+                            )
+                    elif not cids and not eids:
                         errors.append('verdict="attack" requires at least one valid cluster ID or registered E# event alias.')
                     norm["confirmed_clusters"] = cids
                     norm["include_event_aliases"] = eids
+                if role_low == "adjudicator":
+                    norm["confidence"] = _clamp_confidence(data.get("confidence"), default=0.70)
                 if "exclude_event_aliases" in data:
-                    norm["exclude_event_aliases"] = _normalize_alias_tokens(data.get("exclude_event_aliases"))
+                    excl_e = _normalize_alias_tokens(data.get("exclude_event_aliases"))
+                    if valid_aliases is not None:
+                        excl_e = [e for e in excl_e if e in valid_aliases]
+                    norm["exclude_event_aliases"] = excl_e
                 if role_low == "investigator":
                     norm["draft_tactics"] = _normalize_draft_tactics(
                         data.get("draft_tactics"),
@@ -302,23 +315,21 @@ def validate_role_output(
                 ta = _extract_valid_tactic_id(item.get("ta") or item.get("tactic"))
                 if not ta:
                     continue
+                raw_ev = _extract_raw_evidence(item)
+                ev_list = _normalize_alias_tokens(raw_ev)
+                if valid_aliases is not None:
+                    ev_list = [a for a in ev_list if a in valid_aliases]
+                if not ev_list:
+                    continue
                 cleaned_item = dict(item)
                 cleaned_item["ta"] = ta
-                raw_ev = (
-                    item.get("evidence_aliases")
-                    if item.get("evidence_aliases") is not None
-                    else item.get("evidence_ids")
-                )
-                if raw_ev is not None:
-                    ev_list = _normalize_alias_tokens(raw_ev)
-                    if valid_aliases is not None:
-                        ev_list = [a for a in ev_list if a in valid_aliases]
-                        if not ev_list:
-                            continue
-                    cleaned_item["evidence_aliases"] = ev_list
+                cleaned_item["evidence_aliases"] = ev_list
+                cleaned_item["confidence"] = _clamp_confidence(item.get("confidence"), default=0.70)
                 cleaned_list.append(cleaned_item)
             if not cleaned_list:
-                errors.append('Field "tactics" must contain at least one valid ATT&CK v19 tactic object.')
+                errors.append(
+                    'Field "tactics" must contain at least one valid ATT&CK v19 tactic object with valid evidence_aliases.'
+                )
             else:
                 norm["tactics"] = cleaned_list
         elif not raw_tas:
@@ -330,13 +341,7 @@ def validate_role_output(
                 if not ta:
                     continue
                 if isinstance(raw_val, dict):
-                    raw_ev = (
-                        raw_val.get("evidence_aliases")
-                        if raw_val.get("evidence_aliases") is not None
-                        else raw_val.get("evidence_ids")
-                    )
-                    if raw_ev is None:
-                        raw_ev = raw_val.get("aliases")
+                    raw_ev = _extract_raw_evidence(raw_val)
                     ev_list = _normalize_alias_tokens(raw_ev)
                     if valid_aliases is not None:
                         ev_list = [a for a in ev_list if a in valid_aliases]
@@ -345,8 +350,7 @@ def validate_role_output(
                     entry = dict(raw_val)
                     entry["ta"] = ta
                     entry["evidence_aliases"] = ev_list
-                    if "confidence" not in entry:
-                        entry["confidence"] = 0.85
+                    entry["confidence"] = _clamp_confidence(raw_val.get("confidence"), default=0.70)
                     cleaned_from_dict.append(entry)
                 elif isinstance(raw_val, (list, str)):
                     ev_list = _normalize_alias_tokens(raw_val)
@@ -357,7 +361,7 @@ def validate_role_output(
                     cleaned_from_dict.append(
                         {
                             "ta": ta,
-                            "confidence": 0.85,
+                            "confidence": 0.70,
                             "evidence_aliases": ev_list,
                         }
                     )

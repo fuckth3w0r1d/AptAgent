@@ -53,6 +53,10 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> tuple[
     if role.endswith("_repair"):
         return ("deepseek-v4.1-flash", "none")
     if r == "triage":
+        if "glm-5.3-flash" in low_m:
+            return ("glm-5.3-flash", "low")
+        if "hy4" in low_m:
+            return ("hy4-flash", "low")
         slots = [
             ("deepseek-v4.1-flash", "none"),
             ("deepseek-v4.1-flash", "none"),
@@ -95,6 +99,8 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> tuple[
         return (m, "none" if m == "hy4" else "low")
     if r == "ta_specialist":
         if "glm-5.3" in low_m and "flash" not in low_m:
+            if slot_idx % 5 == 4:
+                return ("glm-5.3-flash", "low")
             return ("glm-5.3", "low")
         if "glm-5.3-flash" in low_m:
             return ("glm-5.3-flash", "low")
@@ -107,7 +113,7 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> tuple[
             ("glm-5.3", "low"),
             ("hy4", "none"),
             ("deepseek-v4.1-flash", "low"),
-            ("hy4", "none"),
+            ("glm-5.3-flash", "low"),
         ]
         return slots[slot_idx % len(slots)]
     if "glm-5.3-flash" in low_m:
@@ -262,12 +268,20 @@ def _replay_21_scenarios(
             if tier >= 3 and _strip_repair_suffix(rc.role) in {"challenge"}:
                 continue
             target_model, target_eff = _map_five_model_target(rc.role, rc.local_model, s_idx)
-            if (tier >= 3 or (alloc - scen_spent) < 0.08) and target_model in {"glm-5.3", "hy4"}:
+            eff_rem = min(max(0.0, alloc - scen_spent), tracker.remaining_cny)
+            if (tier >= 3 or eff_rem < 0.08) and target_model in {"glm-5.3", "hy4"}:
                 target_model = "glm-5.3-flash" if target_model == "glm-5.3" else "hy4-flash"
+                target_eff = "low"
                 downgrades_to_flash += 1
             if rc.is_timeout:
                 call_cost = _scale_timeout_cost(rc.local_cost, rc.local_model, target_model)
                 res = tracker.reserve(call_cost, min_remaining_seconds=0.0)
+                if res is None and target_model in {"glm-5.3", "hy4"} and not tracker.is_hard_fused():
+                    target_model = "glm-5.3-flash" if target_model == "glm-5.3" else "hy4-flash"
+                    target_eff = "low"
+                    downgrades_to_flash += 1
+                    call_cost = _scale_timeout_cost(rc.local_cost, rc.local_model, target_model)
+                    res = tracker.reserve(call_cost, min_remaining_seconds=0.0)
                 if res is None:
                     continue
                 tracker.release(res)
@@ -292,6 +306,12 @@ def _replay_21_scenarios(
             )
             call_cost = estimate_cost_cny(target_model, rc.prompt_tokens, sim_ct)
             res = tracker.reserve(call_cost, min_remaining_seconds=0.0)
+            if res is None and target_model in {"glm-5.3", "hy4"} and not tracker.is_hard_fused():
+                target_model = "glm-5.3-flash" if target_model == "glm-5.3" else "hy4-flash"
+                target_eff = "low"
+                downgrades_to_flash += 1
+                call_cost = estimate_cost_cny(target_model, rc.prompt_tokens, sim_ct)
+                res = tracker.reserve(call_cost, min_remaining_seconds=0.0)
             if res is None:
                 continue
             tracker.settle(

@@ -188,9 +188,9 @@ def _make_state(
 
 class TestV23Features(unittest.TestCase):
     def test_v23_single_truth_cost_and_fit_panel_to_budget(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v23")
+        self.assertEqual(cfg.analyzer, "aptagent_v24")
         models = [
             "deepseek-v4.1-flash",
             "glm-5.3",
@@ -433,11 +433,16 @@ class TestV23Features(unittest.TestCase):
             {"role": "user", "content": "<TOOL_OUTPUT>\n" + ("more tool output\n" * 300) + "</TOOL_OUTPUT>"},
         ]
         compacted = compact_messages(msgs, ledger=ledger, max_total_chars=11000)
+        self.assertEqual(compacted[0], msgs[0])
+        self.assertEqual(compacted[1], msgs[1])
         head_user = compacted[1]["content"]
-        self.assertIn("collapsed", head_user)
         self.assertIn(lead_block, head_user)
         self.assertIn("E1 | Sysmon:1", head_user)
         self.assertIn("E44 | Sysmon:3", head_user)
+        self.assertLess(
+            sum(len(m["content"]) for m in compacted),
+            sum(len(m["content"]) for m in msgs),
+        )
 
     def test_v23_schema_templates_and_baseline(self) -> None:
         self.assertFalse(hasattr(schema_mod, "ROUTINE_CLOUD_CDN_SUFFIXES"))
@@ -518,6 +523,7 @@ class TestV23Features(unittest.TestCase):
         self.assertFalse(bl_sparse_lnx.is_novel_image("sc_lnx", lnx_common, source_family="auditd"))
         self.assertTrue(bl_sparse_lnx.is_novel_image("sc_lnx", lnx_unique, source_family="auditd"))
 
+        daemon_below = hash_template("daemon_below")
         daemon_multi = hash_template("daemon_multi")
         daemon_single = hash_template("daemon_single")
         slow_apt = hash_template("slow_apt_12h")
@@ -526,10 +532,11 @@ class TestV23Features(unittest.TestCase):
         bl_daemon = CrossScenarioBaseline(
             num_online_scenarios=2,
             per_scenario_counts={
-                "sc0": {daemon_multi: 18, daemon_single: 24, slow_apt: 2, temp_daemon: 30}
+                "sc0": {daemon_below: 18, daemon_multi: 20, daemon_single: 30, slow_apt: 2, temp_daemon: 30}
             },
             per_scenario_tpl_hours={
                 "sc0": {
+                    daemon_below: {10, 11, 12, 13},
                     daemon_multi: {10, 11, 12, 13},
                     daemon_single: {10, 11, 12, 13, 14, 15},
                     slow_apt: {10, 22},
@@ -538,6 +545,7 @@ class TestV23Features(unittest.TestCase):
             },
             per_scenario_tpl_hosts={
                 "sc0": {
+                    daemon_below: {"wks-01", "wks-02"},
                     daemon_multi: {"wks-01", "wks-02"},
                     daemon_single: {"wks-01"},
                     slow_apt: {"wks-01"},
@@ -548,13 +556,14 @@ class TestV23Features(unittest.TestCase):
             online_entity_df=Counter({scarce_ent: 1}),
             temp_tpl_hashes={temp_daemon},
         )
+        self.assertFalse(bl_daemon.is_single_scenario_daemon("sc0", daemon_below))
         self.assertTrue(bl_daemon.is_single_scenario_daemon("sc0", daemon_multi))
         self.assertTrue(bl_daemon.is_single_scenario_daemon("sc0", daemon_single))
         self.assertFalse(bl_daemon.is_single_scenario_daemon("sc0", slow_apt))
         self.assertFalse(bl_daemon.is_single_scenario_daemon("sc0", temp_daemon))
         self.assertFalse(bl_daemon.is_single_scenario_daemon("sc0", daemon_multi, entity_hash=scarce_ent))
         self.assertTrue(bl_daemon.should_suppress_rule("sc0", daemon_multi))
-        self.assertEqual(bl_daemon.novelty_score("sc0", daemon_multi, local_count=18), 0.0)
+        self.assertEqual(bl_daemon.novelty_score("sc0", daemon_multi, local_count=20), 0.0)
         self.assertGreaterEqual(bl_daemon.novelty_score("sc0", slow_apt, local_count=2), 0.80)
 
     def test_v23_detectors_rules_and_sequences(self) -> None:
@@ -633,7 +642,26 @@ class TestV23Features(unittest.TestCase):
                 )
             )
         unk_hits = ran_unk.finalize(ran_unk_ids)
-        self.assertTrue(any(h.rule_id == "IMPACT_RANSOMWARE_BURST" and math.isclose(h.score, 0.88) for h in unk_hits))
+        self.assertEqual(unk_hits, [])
+
+        ran_known = RansomwareFileBurstDetector()
+        ran_known_ids: set[str] = set()
+        for i in range(6):
+            pid = f"rk-{i}"
+            ran_known_ids.add(pid)
+            ran_known.observe(
+                _ev(
+                    pid,
+                    source_type="ecar",
+                    event_type="eCAR:FILE:WRITE",
+                    action="WRITE",
+                    ts=1704100000.0 + i * 2.0,
+                    image_path="/tmp/locker",
+                    target_path=f"/home/alice/documents/report_{i}.locked",
+                )
+            )
+        known_hits = ran_known.finalize(ran_known_ids)
+        self.assertTrue(any(h.rule_id == "IMPACT_RANSOMWARE_BURST" and math.isclose(h.score, 0.90) for h in known_hits))
 
         ev_java_sh = _ev("ws-java", image_path="/bin/sh", parent_image="/usr/bin/java", command_line="sh -c echo ok")
         ev_node_sh = _ev("ws-node", image_path="/bin/sh", parent_image="/usr/bin/node", command_line="sh -c echo ok")
@@ -1097,7 +1125,7 @@ class TestV23Features(unittest.TestCase):
         comps = find_companion_clusters(g_comp, [c_anc])
         self.assertEqual([c.cluster_id for c in comps], ["C003"])
 
-        def _run_comp_adj(conflict: bool) -> list[str]:
+        def _run_comp_adj(conflict: bool, *, partial_support: bool = False) -> list[str]:
             st_c = _make_state(g_comp, [c_anc, c_60], tier=1, rem_budget=1.0)
             st_c.proposal = InvestigationProposal(verdict="attack", confirmed_clusters=[c_anc], confidence=0.90)
             st_c.challenge.ran = True
@@ -1109,12 +1137,26 @@ class TestV23Features(unittest.TestCase):
                 model="deepseek-v4.1-flash",
                 cost_cny=0.001,
             )
-            with mock.patch.object(st_c.router, "call_structured", return_value=ok_res):
+            ok_with_c3 = StructuredCallResult(
+                ok=True,
+                data={"action": "verdict", "verdict": "attack", "confirmed_clusters": ["C001", "C003"], "confidence": 0.90},
+                response=LLMResponse("{}", "deepseek-v4.1-flash", "low", 10, 10, 0.001),
+                model="deepseek-v4.1-flash",
+                cost_cny=0.001,
+            )
+
+            def _vote_fn(**kwargs: object) -> StructuredCallResult:
+                if partial_support and kwargs.get("model") == "deepseek-v4.1-flash":
+                    return ok_with_c3
+                return ok_res
+
+            with mock.patch.object(st_c.router, "call_structured", side_effect=_vote_fn):
                 adjudicate_node(st_c)
             return [c.cluster_id for c in st_c.final_clusters]
 
-        self.assertEqual(_run_comp_adj(conflict=False), ["C001", "C003"])
-        self.assertEqual(_run_comp_adj(conflict=True), ["C001"])
+        self.assertEqual(_run_comp_adj(conflict=False, partial_support=False), ["C001"])
+        self.assertEqual(_run_comp_adj(conflict=False, partial_support=True), ["C001", "C003"])
+        self.assertEqual(_run_comp_adj(conflict=True, partial_support=True), ["C001"])
 
         g_ta = ScenarioEntityGraph("v23-ta-step")
         m1 = _ev("m1", source_type="ecar", event_type="eCAR:PROCESS:CREATE", action="CREATE", host="wks-01", ts=1704100001.0, proc_pid="1234", actor_id="ecar-a1", image_path=r"C:\Temp\a.exe", command_line="a.exe -x")

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import random
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
@@ -22,6 +21,7 @@ from submission_agent.schema import (
     SKELETON_EVENT_TYPES,
     TERM_EVENT_TYPES,
     NormalizedEvent,
+    normalize_alias_token,
     path_basename,
 )
 
@@ -83,12 +83,8 @@ def build_triage_messages(
                     emitted += 1
         sections.append("<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>")
     else:
+        del shuffle_tail_seed, fixed_head
         ordered = list(initial_clusters)
-        if shuffle_tail_seed is not None and len(ordered) > fixed_head:
-            head = ordered[:fixed_head]
-            tail = ordered[fixed_head:]
-            random.Random(shuffle_tail_seed).shuffle(tail)
-            ordered = head + tail
         cards = graph.render_cluster_cards(clusters=ordered)
         sections.append(
             f"Stratified candidate clusters shown: {len(ordered)} / {len(graph.clusters)} "
@@ -97,8 +93,7 @@ def build_triage_messages(
         sections.append("<TELEMETRY_DATA>\n" + cards + "\n</TELEMETRY_DATA>")
         if supplemental_focus:
             sections.append(
-                "Additional focus: pay close attention to lower-rule multi-host, NEW_BIN, rare external TLS/HTTP, "
-                "auditd/bash/WMI/BITS, and secondary-host cards that might be missed by top-rule scanning alone."
+                "Additional focus: carefully inspect lower-ranked secondary-host, NEW_BIN, rare external TLS/HTTP, and auditd/bash/WMI/BITS cards."
             )
     sections.append(
         "Submit your independent first-pass JSON verdict (verdict, confirmed_clusters, suspect_clusters, attack_summary, confidence)."
@@ -115,9 +110,18 @@ def build_blindspot_audit_messages(
     basket: EvidenceBasket,
     pid_to_clusters: dict[str, list[str]],
     reason: str = "",
+    rare_entities: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, str]]:
     overview = graph.render_scenario_overview()
-    rare = graph.store.get_top_rare_entities(limit=24)
+    rare = (
+        rare_entities
+        if rare_entities is not None
+        else graph.store.get_top_rare_entities(
+            limit=24,
+            baseline=graph.baseline,
+            scenario_name=graph.scenario_name,
+        )
+    )
     lines: list[str] = []
     for section_title, key in (
         ("RARE COMMANDS IN RAW STORE", "rare_commands"),
@@ -545,9 +549,9 @@ def _render_flat_cluster_bundle(
     pid_to_clusters: dict[str, list[str]],
     det_anchor_cids: set[str] | None = None,
     companion_cids: set[str] | None = None,
-    max_events: int = 150,
+    max_events: int = 180,
     max_line_len: int = 360,
-) -> str:
+) -> tuple[str, set[str]]:
     for pid in extra_pids:
         if pid not in excluded_pids and pid not in graph.events and graph.store.has_pid(pid):
             graph.get_event_or_hydrate(pid)
@@ -624,6 +628,7 @@ def _render_flat_cluster_bundle(
         allocated += 1
 
     lines: list[str] = []
+    visible_pids: set[str] = set()
     for c, picked, orig_clean, pos_map in zip(
         active_clusters,
         picked_per_cluster,
@@ -667,6 +672,7 @@ def _render_flat_cluster_bundle(
             )
             if ev_line:
                 lines.append("  " + ev_line)
+                visible_pids.add(pid)
 
     if picked_extra:
         ordered_extra = sorted(
@@ -689,8 +695,36 @@ def _render_flat_cluster_bundle(
             )
             if ev_line:
                 lines.append("  " + ev_line)
+                visible_pids.add(pid)
 
-    return "\n".join(lines)
+    return "\n".join(lines), visible_pids
+
+
+def render_flat_bundle_with_visibility(
+    *,
+    graph: ScenarioEntityGraph,
+    basket: EvidenceBasket,
+    confirmed_clusters: list[EntityCluster],
+    extra_pids: list[str],
+    excluded_pids: set[str],
+    pid_to_clusters: dict[str, list[str]],
+    det_anchor_cids: set[str] | None = None,
+    companion_cids: set[str] | None = None,
+    max_events: int = 180,
+    max_line_len: int = 360,
+) -> tuple[str, set[str]]:
+    return _render_flat_cluster_bundle(
+        graph=graph,
+        basket=basket,
+        confirmed_clusters=confirmed_clusters,
+        extra_pids=extra_pids,
+        excluded_pids=excluded_pids,
+        pid_to_clusters=pid_to_clusters,
+        det_anchor_cids=det_anchor_cids,
+        companion_cids=companion_cids,
+        max_events=max_events,
+        max_line_len=max_line_len,
+    )
 
 
 def build_challenge_messages(
@@ -707,12 +741,13 @@ def build_challenge_messages(
     ledger_summary: str = "",
     baseline_stats: str = "",
     trigger_reason: str = "",
-    max_events: int = 150,
+    triage_note: str = "",
+    max_events: int = 180,
 ) -> list[dict[str, str]]:
     overview = graph.render_scenario_overview()
     comp_set = set(companion_cids or ())
     det_set = set(det_anchor_cids or ())
-    bundle = _render_flat_cluster_bundle(
+    bundle, _ = _render_flat_cluster_bundle(
         graph=graph,
         basket=basket,
         confirmed_clusters=confirmed_clusters,
@@ -731,11 +766,13 @@ def build_challenge_messages(
         else ""
     )
     trig_line = f"Challenge trigger: {trigger_reason}\n" if trigger_reason else ""
+    triage_line = f"First-pass triage context: {triage_note}\n" if triage_note else ""
     led_blk = f"\n<INVESTIGATION_LEDGER>\n{ledger_summary[:900]}\n</INVESTIGATION_LEDGER>\n" if ledger_summary else ""
     base_blk = f"\n<BASELINE_STATS>\n{baseline_stats[:1800]}\n</BASELINE_STATS>\n" if baseline_stats else ""
     user_text = (
         f"{overview}\n\n"
         f"{trig_line}"
+        f"{triage_line}"
         f"Preliminary hypothesis: {attack_summary or '-'}\n"
         f"Candidate clusters: {[c.cluster_id for c in confirmed_clusters]} | Extra: {len(extra_pids)}"
         f"{comp_note}"
@@ -749,7 +786,7 @@ def build_challenge_messages(
     ]
 
 
-def build_adjudicator_bundle(
+def build_adjudicator_bundle_with_visibility(
     *,
     graph: ScenarioEntityGraph,
     basket: EvidenceBasket,
@@ -765,8 +802,9 @@ def build_adjudicator_bundle(
     baseline_stats: str = "",
     challenge_summary: str = "",
     triage_dissent: bool = False,
-    max_events: int = 150,
-) -> tuple[list[dict[str, str]], bool]:
+    triage_note: str = "",
+    max_events: int = 180,
+) -> tuple[list[dict[str, str]], bool, set[str]]:
     del triage_dissent
     overview = graph.render_scenario_overview()
     det_set = set(det_anchor_cids or ())
@@ -785,7 +823,7 @@ def build_adjudicator_bundle(
     )
     has_weak_anchor_only = not has_strong_rule
 
-    bundle = _render_flat_cluster_bundle(
+    bundle, visible_pids = _render_flat_cluster_bundle(
         graph=graph,
         basket=basket,
         confirmed_clusters=confirmed_clusters,
@@ -823,9 +861,11 @@ def build_adjudicator_bundle(
         if challenge_summary
         else ""
     )
+    triage_block = f"\nFirst-pass triage context: {triage_note}" if triage_note else ""
     header_block = (
         f"Proposed attack summary: {attack_summary or '-'}\n"
         f"Proposed clusters: {[c.cluster_id for c in confirmed_clusters]} | Extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
+        f"{triage_block}"
         f"{anchor_note}"
         f"{comp_note}"
         f"{ledger_block}"
@@ -845,7 +885,48 @@ def build_adjudicator_bundle(
             {"role": "user", "content": user_text},
         ],
         has_weak_anchor_only,
+        visible_pids,
     )
+
+
+def build_adjudicator_bundle(
+    *,
+    graph: ScenarioEntityGraph,
+    basket: EvidenceBasket,
+    confirmed_clusters: list[EntityCluster],
+    extra_pids: list[str],
+    excluded_pids: set[str],
+    attack_summary: str,
+    pid_to_clusters: dict[str, list[str]],
+    det_anchor_cids: set[str] | None = None,
+    companion_cids: set[str] | None = None,
+    proposal_cids: set[str] | None = None,
+    ledger_summary: str = "",
+    baseline_stats: str = "",
+    challenge_summary: str = "",
+    triage_dissent: bool = False,
+    triage_note: str = "",
+    max_events: int = 180,
+) -> tuple[list[dict[str, str]], bool]:
+    msgs, has_weak_anchor_only, _ = build_adjudicator_bundle_with_visibility(
+        graph=graph,
+        basket=basket,
+        confirmed_clusters=confirmed_clusters,
+        extra_pids=extra_pids,
+        excluded_pids=excluded_pids,
+        attack_summary=attack_summary,
+        pid_to_clusters=pid_to_clusters,
+        det_anchor_cids=det_anchor_cids,
+        companion_cids=companion_cids,
+        proposal_cids=proposal_cids,
+        ledger_summary=ledger_summary,
+        baseline_stats=baseline_stats,
+        challenge_summary=challenge_summary,
+        triage_dissent=triage_dissent,
+        triage_note=triage_note,
+        max_events=max_events,
+    )
+    return msgs, has_weak_anchor_only
 
 
 def _ta_action_fingerprint(ev: NormalizedEvent) -> tuple[str, str, str]:
@@ -1082,15 +1163,7 @@ def build_ta_specialist_messages(
 
         ordered = [pid for pid in full_ordered if pid in keep_set][:max_events]
 
-    pid_sem_tas: dict[str, list[str]] = defaultdict(list)
-    ordered_set = set(ordered)
-    for ta, pids in full_semantic_pool.items():
-        for pid in pids:
-            if pid in ordered_set and ta not in pid_sem_tas[pid]:
-                pid_sem_tas[pid].append(ta)
-
     rule_anchored_tas: set[str] = set()
-    sem_only_tas: set[str] = set()
     buckets: list[tuple[tuple[str, str, int], list[str]]] = []
     bucket_idx_map: dict[tuple[str, str, int], int] = {}
     for pid in ordered:
@@ -1106,38 +1179,26 @@ def build_ta_specialist_messages(
             buckets[idx][1].append(pid)
 
     lines: list[str] = []
+    shown_aliases: set[str] = set()
     for step_no, ((b_host, _, _), bpids) in enumerate(buckets, start=1):
         step_rule_tas: list[str] = []
-        step_sem_tas: list[str] = []
         first_ts = graph.events[bpids[0]].timestamp
         for pid in bpids:
             for hit in graph.rule_hits_by_id.get(pid, ()):
+                if hit.score < 0.80:
+                    continue
                 prim = hit.primary_tactic or (hit.tactics[0] if hit.tactics else "")
-                secs = hit.secondary_tactics or (hit.tactics[1:] if len(hit.tactics) > 1 else ())
                 if prim:
                     rule_anchored_tas.add(prim)
                     if prim not in step_rule_tas:
                         step_rule_tas.append(prim)
-                for ta in secs:
-                    if ta not in step_rule_tas and ta not in step_sem_tas:
-                        step_sem_tas.append(ta)
-            for ta in pid_sem_tas.get(pid, ()):
-                if ta not in step_rule_tas and ta not in step_sem_tas:
-                    step_sem_tas.append(ta)
-        for ta in step_sem_tas:
-            if ta not in rule_anchored_tas:
-                sem_only_tas.add(ta)
-        step_tags = []
-        if step_rule_tas:
-            step_tags.append(f"rule_tactics={','.join(step_rule_tas)}")
-        if step_sem_tas:
-            step_tags.append(f"cand_tactics={','.join(step_sem_tas)}")
-        tag_part = " | " + " | ".join(step_tags) if step_tags else ""
+        tag_part = f" | rule_tactics={','.join(step_rule_tas)}" if step_rule_tas else ""
         lines.append(f"[STEP {step_no:02d}] t={_fmt_step_time(first_ts)} host={b_host} events={len(bpids)}{tag_part}")
         for pid in bpids:
             ev = graph.events[pid]
             alias = basket.register_event(pid, is_discovery=False)
-            rh = graph.rule_hits_by_id.get(pid, ())
+            shown_aliases.add(alias)
+            rh = [h for h in graph.rule_hits_by_id.get(pid, ()) if h.score >= 0.80]
             tags: list[str] = []
             cids = pid_to_clusters.get(pid)
             if cids:
@@ -1149,17 +1210,21 @@ def build_ta_specialist_messages(
             tag_str = f" [{' '.join(tags)}]" if tags else ""
             lines.append("  " + ev.to_prompt_line(max_len=520, alias=alias) + tag_str)
 
-    sem_only_tas -= rule_anchored_tas
     cand_summary = (
-        "Heuristic hints (NOT an exhaustive list — independently nominate any ATT&CK v19 tactic directly evidenced by a concrete E# event): "
-        f"Rule-anchored candidate tactics: {sorted(rule_anchored_tas) or ['none']} | "
-        f"Semantic-only candidate tactics (require strict direct evidence to accept): {sorted(sem_only_tas) or ['none']}"
+        "Rule-anchored tactics (reference only — independently verify all ATT&CK v19 tactics directly evidenced by concrete E# events): "
+        f"{sorted(rule_anchored_tas) or ['none']}"
     )
     findings_block = (
         f"<OBJECTIVE_CONTEXT>\n{ledger_summary[:700]}\n</OBJECTIVE_CONTEXT>\n\n"
         if ledger_summary
         else ""
     )
+    confirmed_set = set(confirmed_ids)
+    valid_draft_aliases = {
+        al
+        for al in shown_aliases
+        if (mpid := basket.alias_to_pid.get(al)) is not None and mpid in confirmed_set
+    }
     draft_suffix = ""
     if include_draft and draft_tactics:
         draft_parts: list[str] = []
@@ -1169,27 +1234,34 @@ def build_ta_specialist_messages(
             ta_code = str(item.get("ta") or item.get("tactic") or "").strip().upper()
             if not ta_code:
                 continue
-            raw_evs = (
-                item.get("evidence_aliases")
-                if item.get("evidence_aliases") is not None
-                else (item.get("evidence") if item.get("evidence") is not None else item.get("evidence_ids"))
-            )
+            raw_evs = None
+            for ev_key in ("evidence_aliases", "evidence", "evidence_ids", "aliases"):
+                if item.get(ev_key) is not None:
+                    raw_evs = item.get(ev_key)
+                    break
+            raw_items: list[str] = []
             if isinstance(raw_evs, str):
-                evs = [raw_evs.strip()] if raw_evs.strip() else []
+                raw_items = [p.strip() for p in raw_evs.replace(";", ",").split(",") if p.strip()]
             elif isinstance(raw_evs, list):
-                evs = [str(x).strip() for x in raw_evs if str(x).strip()]
-            else:
-                evs = []
+                for x in raw_evs:
+                    for p in str(x or "").replace(";", ",").split(","):
+                        if p.strip():
+                            raw_items.append(p.strip())
+            evs: list[str] = []
+            seen_d_ev: set[str] = set()
+            for tok in raw_items:
+                norm_al = normalize_alias_token(tok)
+                if norm_al and norm_al in valid_draft_aliases and norm_al not in seen_d_ev:
+                    seen_d_ev.add(norm_al)
+                    evs.append(norm_al)
+            if not evs:
+                continue
             conf_raw = item.get("confidence")
             conf_tag = f"{float(conf_raw):.2f}" if isinstance(conf_raw, (int, float)) else ""
-            if evs and conf_tag:
+            if conf_tag:
                 draft_parts.append(f"{ta_code}({conf_tag}:{','.join(evs[:3])})")
-            elif evs:
-                draft_parts.append(f"{ta_code}({','.join(evs[:3])})")
-            elif conf_tag:
-                draft_parts.append(f"{ta_code}({conf_tag})")
             else:
-                draft_parts.append(ta_code)
+                draft_parts.append(f"{ta_code}({','.join(evs[:3])})")
         if draft_parts:
             draft_suffix = (
                 "Investigator draft tactics hint (verify critically against the timeline; drop unsupported tactics, add missed ones): "

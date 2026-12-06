@@ -10,6 +10,7 @@ from submission_agent.schema import (
     TERM_EVENT_TYPES,
     ip_class,
     norm_path,
+    safe_int,
 )
 
 if TYPE_CHECKING:
@@ -44,6 +45,10 @@ _CORE_DIRECT_TYPES = frozenset(
         "WinApp:1040",
         "WinApp:1042",
         "WinBits:59",
+        "WinTS:1149",
+        "WinTS:21",
+        "WinTS:24",
+        "WinTS:25",
         "bash_history",
     }
 )
@@ -108,13 +113,11 @@ _NOISY_FILE_READ_EXTS = (
     ".nls",
     ".cat",
     ".etl",
-    ".evtx",
     ".ldb",
     ".sst",
     ".log",
     ".tmp",
     ".cache",
-    ".dat",
     ".ico",
     ".png",
     ".jpg",
@@ -282,6 +285,10 @@ _ROUTINE_PIPE_PREFIXES = (
     "\\spoolss",
 )
 _FILE_DROP_ONLY_TYPES = frozenset({"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE"})
+_SUSP_ZEEK_PORTS = frozenset({"4444", "4445", "6666", "1337", "31337", "8080", "8443", "9001", "9050"})
+_HIGH_VAL_ZEEK_SOURCES = frozenset(
+    {"zeek_pe", "zeek_x509", "zeek_smtp", "zeek_dce_rpc", "zeek_smb_files", "zeek_smb_mapping"}
+)
 
 
 def _fold_path(path: str) -> str:
@@ -436,9 +443,11 @@ def classify_process_events(
                 _add_ambient(aid)
             continue
         if aev.event_type == "Sysmon:22":
-            if not is_container and (
-                (aev.domain and graph.is_rare_ext_domain(aev.domain))
-                or (is_strong_non_container and graph.novelty_scores.get(aid, 0.0) >= 0.65)
+            has_rare_dom = bool(aev.domain and graph.is_rare_ext_domain(aev.domain))
+            if has_rare_dom or (
+                not is_container
+                and is_strong_non_container
+                and graph.novelty_scores.get(aid, 0.0) >= 0.55
             ):
                 _add_core(aid)
             else:
@@ -552,8 +561,8 @@ def classify_process_events(
                 )
                 novel_ordinary_drops.append((-nscore, dist, aid))
                 continue
-            if nscore >= 0.65 or (
-                is_strong_non_container and len(node.action_ids) <= 8 and nscore >= 0.50
+            if nscore >= 0.55 or (
+                is_strong_non_container and len(node.action_ids) <= 8 and nscore >= 0.45
             ):
                 _add_core(aid)
             else:
@@ -567,7 +576,7 @@ def classify_process_events(
         can_promote = (
             not is_container
             and (node.is_create_seed or is_strong_non_container)
-            and dist <= 120.0
+            and dist <= 300.0
         )
         ordinary_actions.append((dist, aid, can_promote))
 
@@ -761,23 +770,69 @@ def classify_process_events(
         else:
             _add_ambient(fev.physical_id)
 
+    ranked_zeek_uids: list[tuple[tuple[int, float, int, int, int, int, float, str], str, list[str], bool]] = []
+    for zuid in node.zeek_uids:
+        zpids = graph._expand_zeek_uid(zuid)
+        max_rule_score = 0.0
+        has_rare_ext = 0
+        has_lateral_port = 0
+        has_anom_port_or_src = 0
+        max_bytes = 0
+        max_ts: float | None = None
+        for zpid in zpids:
+            hits = graph.rule_hits_by_id.get(zpid)
+            if hits:
+                r_sc = max(h.score for h in hits)
+                if r_sc > max_rule_score:
+                    max_rule_score = r_sc
+            zev = graph.events.get(zpid)
+            if zev is None:
+                continue
+            if zev.timestamp is not None and (max_ts is None or zev.timestamp > max_ts):
+                max_ts = zev.timestamp
+            if (
+                graph.is_rare_ext_ip(zev.dst_ip)
+                or graph.is_rare_ext_ip(zev.src_ip)
+                or bool(graph.is_rare_ext_domain(zev.domain))
+            ):
+                has_rare_ext = 1
+            if ip_class(zev.dst_ip) == "int" and zev.dst_port in _CORE_LATERAL_PORTS:
+                has_lateral_port = 1
+                has_anom_port_or_src = 1
+            elif zev.dst_port in _SUSP_ZEEK_PORTS or zev.source_type in _HIGH_VAL_ZEEK_SOURCES:
+                has_anom_port_or_src = 1
+            for bkey in (
+                "orig_bytes",
+                "resp_bytes",
+                "orig_ip_bytes",
+                "resp_ip_bytes",
+                "seen_bytes",
+                "total_bytes",
+                "request_body_len",
+                "response_body_len",
+            ):
+                bval = safe_int(zev.extra.get(bkey))
+                if bval > max_bytes:
+                    max_bytes = bval
+        has_rule = 1 if max_rule_score > 0.0 else 0
+        is_large_bytes = 1 if max_bytes >= 100_000 else 0
+        has_sig = bool(has_rule or has_rare_ext or has_lateral_port)
+        sort_key = (
+            -has_rule,
+            -round(max_rule_score, 4),
+            -has_rare_ext,
+            -has_anom_port_or_src,
+            -is_large_bytes,
+            -max_bytes,
+            -(max_ts if max_ts is not None else -1.0),
+            zuid,
+        )
+        ranked_zeek_uids.append((sort_key, zuid, zpids, has_sig))
+    ranked_zeek_uids.sort(key=lambda item: item[0])
+
     sig_uid_count = 0
     nonsig_uid_count = 0
-    for zuid in sorted(node.zeek_uids):
-        zpids = graph._expand_zeek_uid(zuid)
-        has_sig = any(
-            zpid in graph.rule_hits_by_id
-            or (
-                (zev := graph.events.get(zpid)) is not None
-                and (
-                    graph.is_rare_ext_ip(zev.dst_ip)
-                    or graph.is_rare_ext_ip(zev.src_ip)
-                    or bool(graph.is_rare_ext_domain(zev.domain))
-                    or (ip_class(zev.dst_ip) == "int" and zev.dst_port in _CORE_LATERAL_PORTS)
-                )
-            )
-            for zpid in zpids
-        )
+    for _, _, zpids, has_sig in ranked_zeek_uids:
         if is_container and not has_sig:
             for zpid in zpids:
                 _add_ambient(zpid)
@@ -791,6 +846,8 @@ def classify_process_events(
         else:
             sig_cap = 6 if is_container else 24
             if sig_uid_count >= sig_cap:
+                for zpid in zpids:
+                    _add_ambient(zpid)
                 continue
             sig_uid_count += 1
         for zpid in zpids:

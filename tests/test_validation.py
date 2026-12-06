@@ -1,5 +1,3 @@
-"""Tests for prediction sanitization and scorer v2 schema validation."""
-
 from __future__ import annotations
 
 import unittest

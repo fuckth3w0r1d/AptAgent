@@ -57,45 +57,57 @@ _IIS_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+")
 
 
 def sniff_log_format(filepath: str, sample_lines: list[str]) -> str:
-    non_empty = [ln.strip() for ln in sample_lines if ln and ln.strip()]
-    if not non_empty:
+    head = [ln.strip() for ln in sample_lines if ln and ln.strip()][:16]
+    if not head:
         return "syslog"
-    for ln in non_empty[:5]:
+    for ln in head:
         if ln.startswith("#Fields:") or ln.startswith("#Software: Microsoft Internet Information Services"):
             return "iis_w3c"
-    first = non_empty[0]
-    if is_auditd_line(first):
-        return "auditd"
-    if _SURICATA_FAST_RE.match(first):
-        return "suricata_fast"
-    if first.startswith("#separator"):
+    has_zeek_fields = False
+    has_zeek_types = False
+    for ln in head:
+        if ln.startswith("#separator"):
+            return "zeek_tsv"
+        if ln.startswith("#fields"):
+            has_zeek_fields = True
+        elif ln.startswith("#types"):
+            has_zeek_types = True
+    if has_zeek_fields and has_zeek_types:
         return "zeek_tsv"
-    if first.startswith("{") and first.endswith("}"):
-        try:
-            obj = json.loads(first)
-            if isinstance(obj, dict):
-                if "rule" in obj and ("agent" in obj or "full_log" in obj or "manager" in obj):
-                    return "wazuh_json"
-                if "event_type" in obj and ("alert" in obj or "src_ip" in obj or "dest_ip" in obj):
-                    return "suricata_eve"
-                if "ts" in obj and any(k in obj for k in ("id.orig_h", "id.resp_h", "conn_uids", "uid")):
-                    return "zeek_json"
-                if "object" in obj or "properties" in obj or "timestamp_ms" in obj:
-                    return "ecar_json"
-                return "jsonl_generic"
-        except json.JSONDecodeError:
-            pass
-    if _CLF_WEB_RE.match(first):
-        return "web_access"
-    if _IIS_DATE_RE.match(first) and any(m in first for m in (" GET ", " POST ", " PUT ", " HEAD ", " OPTIONS ")):
-        return "iis_w3c"
-    if _APACHE_ERR_RE.match(first) or _NGINX_ERR_RE.match(first):
-        return "apache_error"
-    if _SYSLOG_PREFIX_RE.match(first):
+    data_lines = [ln for ln in head if not ln.startswith(("#", "//", ";"))]
+    if not data_lines:
         return "syslog"
-    if "audit" in filepath.lower() and any(is_auditd_line(ln) for ln in non_empty):
+    for ln in data_lines:
+        if is_auditd_line(ln):
+            return "auditd"
+        if _SURICATA_FAST_RE.match(ln):
+            return "suricata_fast"
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict):
+                    if "rule" in obj and ("agent" in obj or "full_log" in obj or "manager" in obj):
+                        return "wazuh_json"
+                    if "event_type" in obj and ("alert" in obj or "src_ip" in obj or "dest_ip" in obj):
+                        return "suricata_eve"
+                    if "ts" in obj and any(k in obj for k in ("id.orig_h", "id.resp_h", "conn_uids", "uid")):
+                        return "zeek_json"
+                    if "object" in obj or "properties" in obj or "timestamp_ms" in obj:
+                        return "ecar_json"
+                    return "jsonl_generic"
+            except json.JSONDecodeError:
+                pass
+        if _CLF_WEB_RE.match(ln):
+            return "web_access"
+        if _IIS_DATE_RE.match(ln) and any(m in ln for m in (" GET ", " POST ", " PUT ", " HEAD ", " OPTIONS ")):
+            return "iis_w3c"
+        if _APACHE_ERR_RE.match(ln) or _NGINX_ERR_RE.match(ln):
+            return "apache_error"
+        if _SYSLOG_PREFIX_RE.match(ln):
+            return "syslog"
+    if "audit" in filepath.lower() and any(is_auditd_line(ln) for ln in data_lines):
         return "auditd"
-    if len(_KV_TOKEN_RE.findall(first)) >= 3:
+    if len(_KV_TOKEN_RE.findall(data_lines[0])) >= 3:
         return "kv_generic"
     return "syslog"
 
@@ -268,7 +280,8 @@ def parse_wazuh_json_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
     rule_id = clean_str(rule.get("id"))
     rule_desc = clean_str(rule.get("description"))
     full_log = clean_str(obj.get("full_log"))
-    src_ip = normalize_ip(data.get("srcip") or data.get("src_ip") or agent.get("ip"))
+    src_ip = normalize_ip(data.get("srcip") or data.get("src_ip"))
+    agent_ip = normalize_ip(agent.get("ip"))
     dst_ip = normalize_ip(data.get("dstip") or data.get("dst_ip"))
     user = clean_str(data.get("srcuser") or data.get("dstuser") or data.get("user"))
     audit_obj = data.get("audit")
@@ -294,6 +307,8 @@ def parse_wazuh_json_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
     if not user and win_user:
         user = win_user
     extra: dict[str, Any] = {}
+    if agent_ip:
+        extra["agent_ip"] = agent_ip
     if rule_id:
         extra["rule_id"] = rule_id
     if rule.get("level") is not None:
@@ -371,8 +386,16 @@ def parse_suricata_eve_record(ref: IndexedRef, raw: dict[str, Any]) -> Normalize
     dst_ip = normalize_ip(obj.get("dest_ip") or obj.get("dst_ip"))
     src_port = clean_str(obj.get("src_port"))
     dst_port = clean_str(obj.get("dest_port") or obj.get("dst_port"))
-    eve_type = clean_str(obj.get("event_type") or "alert").lower()
+    raw_eve_type = clean_str(obj.get("event_type")).lower()
     alert = obj.get("alert") if isinstance(obj.get("alert"), dict) else {}
+    is_alert = raw_eve_type == "alert" or bool(alert)
+    eve_type = raw_eve_type or ("alert" if is_alert else "event")
+    if is_alert:
+        source_type = "ids_alert"
+    elif eve_type in {"flow", "netflow"}:
+        source_type = "suricata_flow"
+    else:
+        source_type = f"suricata_{eve_type}"
     sig = clean_str(alert.get("signature"))
     sid = clean_str(alert.get("signature_id"))
     cat = clean_str(alert.get("category"))
@@ -380,6 +403,7 @@ def parse_suricata_eve_record(ref: IndexedRef, raw: dict[str, Any]) -> Normalize
     http_obj = obj.get("http") if isinstance(obj.get("http"), dict) else {}
     dns_obj = obj.get("dns") if isinstance(obj.get("dns"), dict) else {}
     tls_obj = obj.get("tls") if isinstance(obj.get("tls"), dict) else {}
+    flow_obj = obj.get("flow") if isinstance(obj.get("flow"), dict) else {}
     domain = clean_str(http_obj.get("hostname") or dns_obj.get("rrname") or tls_obj.get("sni"))
     url = clean_str(http_obj.get("url"))
     extra: dict[str, Any] = {"proto": clean_str(obj.get("proto"))}
@@ -394,16 +418,20 @@ def parse_suricata_eve_record(ref: IndexedRef, raw: dict[str, Any]) -> Normalize
         extra["user_agent"] = clean_str(http_obj.get("http_user_agent"))
     if http_obj.get("status") is not None:
         extra["status_code"] = http_obj.get("status")
+    if flow_obj.get("bytes_toserver") is not None:
+        extra["orig_bytes"] = flow_obj.get("bytes_toserver")
+    if flow_obj.get("bytes_toclient") is not None:
+        extra["resp_bytes"] = flow_obj.get("bytes_toclient")
     msg = sig or f"suricata:{eve_type}"
     return NormalizedEvent(
         physical_id=ref.physical_id,
         filepath=ref.filepath,
         linenumber=ref.linenumber,
-        source_type="ids_alert",
+        source_type=source_type,
         timestamp=ts_val,
         host=host,
-        event_type=f"suricata:{eve_type}" if eve_type else "suricata:alert",
-        action=sid or eve_type,
+        event_type=f"suricata:{eve_type}",
+        action=sid or clean_str(http_obj.get("http_method")) or eve_type,
         src_ip=src_ip,
         src_port=src_port,
         dst_ip=dst_ip,

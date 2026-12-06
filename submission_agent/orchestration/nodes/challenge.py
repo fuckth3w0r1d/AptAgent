@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import time
 
-from submission_agent.context.assembler import (
-    build_auto_baseline_summary,
-    build_challenge_messages,
-)
+from submission_agent.context.assembler import build_challenge_messages
 from submission_agent.env.models import cluster_core_ids
 from submission_agent.llm.router import is_flash_model
 from submission_agent.llm.structured import normalize_verdict
-from submission_agent.orchestration.cluster_selection import find_companion_clusters
+from submission_agent.orchestration.cluster_selection import (
+    collect_audit_clusters,
+    get_or_build_baseline_stats,
+)
 from submission_agent.orchestration.ledger import CounterEvidence
 from submission_agent.orchestration.state import ChallengeOutcome, InvestigationState
 from submission_agent.utils.logging_utils import get_logger
@@ -25,7 +25,13 @@ def _detect_challenge_trigger(state: InvestigationState) -> str:
     reasons: list[str] = []
     if state.blindspot_escalated:
         reasons.append("blindspot_escalated")
-    if 0 < state.triage.attack_votes < state.triage.total_valid:
+    if (
+        prop.verdict == "attack"
+        and state.triage.total_valid >= 2
+        and state.triage.benign_votes > state.triage.attack_votes
+    ):
+        reasons.append("triage_benign_override")
+    elif 0 < state.triage.attack_votes < state.triage.total_valid:
         reasons.append("disputed_triage")
     if prop.verdict == "attack":
         if not any(c.max_rule_score >= 0.85 for c in prop.confirmed_clusters):
@@ -38,11 +44,23 @@ def _detect_challenge_trigger(state: InvestigationState) -> str:
         } - {""}
         if len(hosts) >= 2:
             reasons.append("multi_host_proposal")
-        if any(
-            c.cadence_tag == "PERIODIC_BG" or len(c.ambient_ids) > len(c.core_witness_ids)
-            for c in prop.confirmed_clusters
-        ):
-            reasons.append("high_ambient_or_periodic")
+        if any(c.cadence_tag == "PERIODIC_BG" for c in prop.confirmed_clusters):
+            reasons.append("periodic_bg")
+        seen_core: set[str] = set()
+        core_pids: list[str] = []
+        for c in prop.confirmed_clusters:
+            for pid in cluster_core_ids(c):
+                if pid not in seen_core:
+                    seen_core.add(pid)
+                    core_pids.append(pid)
+        total_core = len(core_pids)
+        no_rule_ratio = (
+            sum(1 for pid in core_pids if pid not in graph.rule_hits_by_id) / total_core
+            if total_core > 0
+            else 0.0
+        )
+        if (total_core > 35 and no_rule_ratio > 0.45) or len(prop.confirmed_clusters) >= 3:
+            reasons.append("large_noisy_proposal")
     return ",".join(reasons)
 
 
@@ -90,31 +108,29 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     if not primary_clusters and not target_extra:
         return state
 
-    target_clusters = list(primary_clusters)
-    companion_cids: set[str] = set()
-    existing_cids = {c.cluster_id for c in target_clusters}
-    if prop.verdict == "attack" and any(c.max_rule_score >= 0.85 for c in primary_clusters):
-        comps = [
-            c
-            for c in find_companion_clusters(graph, primary_clusters)
-            if c.cluster_id not in existing_cids and len(cluster_core_ids(c)) <= 60
-        ]
-        if comps:
-            basket.register_visible_clusters([c.cluster_id for c in comps], is_initial=False)
-            comp_pids = {pid for c in comps for pid in c.event_ids}
-            target_excl = target_excl - comp_pids
-            for c in comps:
-                existing_cids.add(c.cluster_id)
-                companion_cids.add(c.cluster_id)
-                target_clusters.append(c)
+    if prop.verdict == "attack":
+        target_clusters, companion_cids, det_anchor_cids, target_excl = collect_audit_clusters(
+            state,
+            primary_clusters,
+            target_excl,
+        )
+    else:
+        target_clusters = list(primary_clusters)
+        companion_cids = set()
+        existing_cids = {c.cluster_id for c in target_clusters}
+        det_anchor_cids = {c.cluster_id for c in state.deterministic_clusters if c.cluster_id in existing_cids}
 
-    det_anchor_cids = {c.cluster_id for c in state.deterministic_clusters if c.cluster_id in existing_cids}
-    baseline_stats = build_auto_baseline_summary(
-        graph=graph,
-        toolbox=toolbox,
-        confirmed_clusters=target_clusters,
-        extra_pids=target_extra,
+    baseline_stats = get_or_build_baseline_stats(
+        state,
+        target_clusters,
+        target_extra,
         max_entities=8,
+    )
+    triage_note = (
+        f"First-pass triage voted {state.triage.attack_votes}/{state.triage.total_valid} attack "
+        f"({state.triage.benign_votes} benign); evaluate strictly whether concrete malicious evidence overrides the benign triage."
+        if state.triage.total_valid >= 2 and state.triage.benign_votes > state.triage.attack_votes
+        else ""
     )
     msgs = build_challenge_messages(
         graph=graph,
@@ -129,11 +145,15 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         ledger_summary=state.ledger.render_compact_summary(),
         baseline_stats=baseline_stats,
         trigger_reason=trigger,
-        max_events=min(state.max_events, 75),
+        triage_note=triage_note,
+        max_events=min(state.max_events, 180),
     )
 
     trigger_parts = {t.strip() for t in trigger.split(",") if t.strip()}
-    high_uncertainty = bool(trigger_parts & {"blindspot_escalated", "disputed_triage", "zero_strong_rule_attack"})
+    high_uncertainty = bool(
+        trigger_parts
+        & {"blindspot_escalated", "disputed_triage", "triage_benign_override", "zero_strong_rule_attack"}
+    )
     use_strong = high_uncertainty and state.tier == 1 and rem_b >= 0.25 and rem_s >= 120.0
     slot_prefs = (
         [["glm-5.3", "hy4", "glm-5.3-flash"]]
@@ -152,7 +172,7 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         "challenge",
         raw_panel,
         [msgs],
-        budget_cny=state.remaining_budget(),
+        budget_cny=min(state.remaining_budget(), router.client.budget.remaining_cny),
     )
     mdl = fitted_panel[0] if fitted_panel else None
     if not mdl:
@@ -199,7 +219,6 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     if c_verdict not in {"attack", "benign"}:
         return state
 
-    primary_cids = {c.cluster_id for c in primary_clusters}
     if c_verdict == "attack":
         conf_clusters, _ = basket.resolve_clusters(
             res.data.get("confirmed_clusters") or res.data.get("selected_clusters") or [],
@@ -217,9 +236,7 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     except (TypeError, ValueError):
         conf = 0.85
 
-    conflict = (c_verdict != prop.verdict) or (
-        prop.verdict == "attack" and bool(primary_cids - set(confirmed_cids))
-    )
+    verdict_conflict = c_verdict != prop.verdict
     used_model = res.model or mdl
     dropped_cids = sorted(target_cids - set(confirmed_cids)) if c_verdict == "attack" else sorted(target_cids)
     excl_aliases = [basket.pid_to_alias[p] for p in sorted(excl_pids) if p in basket.pid_to_alias][:12]
@@ -227,7 +244,7 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
     summary_parts = [
         f"model={used_model}",
         f"verdict={c_verdict}",
-        f"conflict={conflict}",
+        f"conflict={verdict_conflict}",
         f"trigger={trigger}",
     ]
     if confirmed_cids:
@@ -240,10 +257,12 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         summary_parts.append("objections=" + "; ".join(objections[:3]))
     summary_str = " | ".join(summary_parts)
 
+    state.challenge_verdict_conflict = verdict_conflict
+    state.challenge_rejected_cids = dropped_cids
     state.challenge = ChallengeOutcome(
         ran=True,
         verdict=c_verdict,
-        conflict=conflict,
+        conflict=verdict_conflict,
         confirmed_cids=confirmed_cids,
         exclude_pids=excl_pids,
         objections=objections,
@@ -251,7 +270,7 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
         confidence=conf,
         model=used_model,
     )
-    if conflict or objections or excl_aliases:
+    if verdict_conflict or dropped_cids or objections or excl_aliases:
         state.ledger.add_counter_evidence(
             CounterEvidence(
                 target=",".join(dropped_cids[:4]) or ",".join(c.cluster_id for c in target_clusters[:4]) or "proposal",
@@ -261,13 +280,14 @@ def challenge_node(state: InvestigationState) -> InvestigationState:
             )
         )
     logger.info(
-        "[%s] Challenge trigger=%s model=%s verdict=%s conflict=%s kept=%s excl=%d",
+        "[%s] Challenge trigger=%s model=%s verdict=%s conflict=%s kept=%s rejected=%s excl=%d",
         graph.scenario_name,
         trigger,
         used_model,
         c_verdict,
-        conflict,
+        verdict_conflict,
         confirmed_cids,
+        dropped_cids,
         len(excl_pids),
     )
     return state

@@ -178,8 +178,10 @@ class TestOrchestrationAndTA(unittest.TestCase):
                 build_env_node(state)
             init_ids = [c.cluster_id for c in state.initial_clusters]
             self.assertIn("C078", init_ids)
-            for tail_id in [f"C{i:03d}" for i in range(51, 76)]:
-                self.assertIn(tail_id, init_ids)
+            self.assertNotIn("C075", init_ids)
+            self.assertEqual(len(init_ids), 75)
+            for protected_id in [f"C{i:03d}" for i in range(36, 51)]:
+                self.assertIn(protected_id, init_ids)
 
     def test_blindspot_audit_benign_exit_and_escalation(self) -> None:
         graph = ScenarioEntityGraph("bs-test")

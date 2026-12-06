@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import re
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 
 _ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$")
@@ -90,6 +91,7 @@ def _short_host_name(value: str) -> str:
     return cand
 
 
+@lru_cache(maxsize=4096)
 def extract_dir_host(filepath: str) -> str:
     if not filepath:
         return ""
@@ -143,9 +145,12 @@ _GENERIC_NON_HOST_DIRS = frozenset(
 )
 
 
+@lru_cache(maxsize=8192)
 def normalize_host(raw_host: str | None, fallback_filepath: str = "") -> str:
     dir_host = extract_dir_host(fallback_filepath)
-    rec_host = _short_host_name(raw_host or "")
+    if not raw_host:
+        return dir_host
+    rec_host = _short_host_name(raw_host)
     valid_rec = rec_host and rec_host not in {"localhost", "-", "unknown"} and not rec_host.replace(".", "").isdigit()
     if dir_host:
         if dir_host in _GENERIC_NON_HOST_DIRS:

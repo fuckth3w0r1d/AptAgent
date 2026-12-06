@@ -5,6 +5,7 @@ import ipaddress
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 _PRIVATE_NETWORKS = (
@@ -16,8 +17,9 @@ _PRIVATE_NETWORKS = (
 )
 
 
+@lru_cache(maxsize=8192)
 def ip_class(ip: str) -> str:
-    text = (ip or "").strip()
+    text = ip.strip() if isinstance(ip, str) else str(ip or "").strip()
     if not text or text == "-":
         return "none"
     if text.lower().startswith("::ffff:"):
@@ -34,7 +36,7 @@ def ip_class(ip: str) -> str:
 
 
 LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
-BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
+STRICT_BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".local",
     ".internal",
     ".lan",
@@ -45,16 +47,8 @@ BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".windows.com",
     ".windowsupdate.com",
     ".msftncsi.com",
-    ".office365.com",
-    ".live.com",
     ".google.com",
     ".gstatic.com",
-    ".googleapis.com",
-    ".amazonaws.com",
-    ".cloudfront.net",
-    ".cloudflare.com",
-    ".azure.com",
-    ".azureedge.net",
     ".akamai.net",
     ".akamaiedge.net",
     ".akadns.net",
@@ -71,6 +65,19 @@ BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".ubuntu.com",
     ".debian.org",
     ".redhat.com",
+)
+MULTI_TENANT_CLOUD_DOMAIN_SUFFIXES: tuple[str, ...] = (
+    ".office365.com",
+    ".live.com",
+    ".googleapis.com",
+    ".amazonaws.com",
+    ".cloudfront.net",
+    ".cloudflare.com",
+    ".azure.com",
+    ".azureedge.net",
+)
+BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = tuple(
+    dict.fromkeys(STRICT_BENIGN_INFRA_DOMAIN_SUFFIXES + MULTI_TENANT_CLOUD_DOMAIN_SUFFIXES)
 )
 TERM_EVENT_TYPES = frozenset({"eCAR:PROCESS:TERMINATE", "Sysmon:5", "WinSec:4689"})
 SKELETON_EVENT_TYPES = frozenset(
@@ -143,20 +150,41 @@ def short_user(user: str) -> str:
     return low
 
 
-def is_benign_infra_domain(domain: str) -> bool:
+def _normalize_infra_domain(domain: str) -> str:
     raw = (domain or "").strip().lower()
     if not raw or raw.startswith("["):
-        return False
+        return ""
     if raw.count(":") == 1:
         host_part, port_part = raw.rsplit(":", 1)
         if port_part.isdigit():
             raw = host_part
     elif ":" in raw:
-        return False
+        return ""
     d = raw.rstrip(".")
     if not d or "." not in d:
-        return False
+        return ""
     if ip_class(d) != "other":
+        return ""
+    return d
+
+
+def is_strict_benign_infra_domain(domain: str) -> bool:
+    d = _normalize_infra_domain(domain)
+    if not d:
+        return False
+    return any(d == sfx[1:] or d.endswith(sfx) for sfx in STRICT_BENIGN_INFRA_DOMAIN_SUFFIXES)
+
+
+def is_multi_tenant_cloud_domain(domain: str) -> bool:
+    d = _normalize_infra_domain(domain)
+    if not d:
+        return False
+    return any(d == sfx[1:] or d.endswith(sfx) for sfx in MULTI_TENANT_CLOUD_DOMAIN_SUFFIXES)
+
+
+def is_benign_infra_domain(domain: str) -> bool:
+    d = _normalize_infra_domain(domain)
+    if not d:
         return False
     return any(d == sfx[1:] or d.endswith(sfx) for sfx in BENIGN_INFRA_DOMAIN_SUFFIXES)
 

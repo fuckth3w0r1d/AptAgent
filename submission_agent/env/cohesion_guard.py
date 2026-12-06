@@ -6,7 +6,8 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from submission_agent.env.baseline import source_family
-from submission_agent.schema import TERM_EVENT_TYPES, NormalizedEvent
+from submission_agent.env.models import IPV4_RE
+from submission_agent.schema import TERM_EVENT_TYPES, NormalizedEvent, ip_class
 
 if TYPE_CHECKING:
     from submission_agent.env.graph_builder import ScenarioEntityGraph
@@ -19,8 +20,10 @@ _CMD_LATERAL_RULES = frozenset(
         "LATERAL_WMI_CHILD",
         "LATERAL_DCOM_CHILD",
         "LATERAL_DCERPC_REMOTE_EXEC",
+        "LATERAL_SSH_MOVEMENT",
     }
 )
+_INT_WEB_DB_PORTS = frozenset({"80", "443", "8080", "8443", "3306", "1433", "5432"})
 
 
 _ENDPOINT_FAMILIES = frozenset({"sysmon", "win_security", "ecar", "win_xml", "auditd", "bash_history", "syslog"})
@@ -227,6 +230,7 @@ def filter_host_cohesion(
         for eh in candidates
         if len(eh) >= 4
     ]
+
     for pid in pids:
         ev = graph.events.get(pid)
         pair = graph._event_lateral_pair(ev) if ev is not None else None
@@ -239,7 +243,7 @@ def filter_host_cohesion(
             and ev_h in candidates
             and ev.command_line
             and any(
-                h.rule_id in _CMD_LATERAL_RULES
+                h.rule_id in _CMD_LATERAL_RULES or h.rule_id.startswith("LATERAL_")
                 for h in graph.rule_hits_by_id.get(pid, ())
             )
         ):
@@ -248,6 +252,71 @@ def filter_host_cohesion(
                 if eh != ev_h and hpat.search(cmd_low):
                     link_pairs.add((ev_h, eh))
                     link_pairs.add((eh, ev_h))
+            for m_ip in IPV4_RE.finditer(ev.command_line):
+                cand_ip = m_ip.group(0)
+                if ip_class(cand_ip) != "int":
+                    continue
+                resolved_h = graph.resolve_ip_host(cand_ip, ev.timestamp)
+                canon_tgt = graph.resolve_host_name(resolved_h) if resolved_h else ""
+                if canon_tgt and canon_tgt != ev_h and canon_tgt in candidates:
+                    link_pairs.add((ev_h, canon_tgt))
+                    link_pairs.add((canon_tgt, ev_h))
+
+    lateral_rule_pair_stamps: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for pid, hits in graph.rule_hits_by_id.items():
+        if not hits:
+            continue
+        ev = graph.events.get(pid)
+        if ev is None or ev.timestamp is None:
+            continue
+        pair = graph._event_lateral_pair(ev)
+        if pair and pair[0] in candidates and pair[1] in candidates:
+            pkey = (pair[0], pair[1]) if pair[0] < pair[1] else (pair[1], pair[0])
+            lateral_rule_pair_stamps[pkey].append(ev.timestamp)
+    for stamps in lateral_rule_pair_stamps.values():
+        stamps.sort()
+
+    web_db_pair_stamps: dict[tuple[str, str], list[float]] = defaultdict(list)
+    web_db_rule_pair_stamps: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for ev in graph.events.values():
+        if ev.timestamp is None:
+            continue
+        is_web_db_ev = (
+            (ev.dst_port in _INT_WEB_DB_PORTS and ip_class(ev.dst_ip) == "int")
+            or ev.source_type in {"web_access", "web_error", "zeek_http", "zeek_mysql"}
+        )
+        if not is_web_db_ev:
+            continue
+        ev_host = graph.resolve_host_name(ev.host) if ev.host else ""
+        src_h = graph.resolve_host_name(graph.resolve_ip_host(ev.src_ip, ev.timestamp)) if (ev.src_ip and ip_class(ev.src_ip) == "int") else ""
+        dst_h = graph.resolve_host_name(graph.resolve_ip_host(ev.dst_ip, ev.timestamp)) if (ev.dst_ip and ip_class(ev.dst_ip) == "int") else ""
+        if ev.source_type in {"web_access", "web_error"}:
+            if not dst_h and ev_host and not graph.is_sensor_host(ev_host):
+                dst_h = ev_host
+        elif ev.event_type in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ev_host and not graph.is_sensor_host(ev_host):
+            is_inbound = (
+                (ev.event_type == "eCAR:FLOW:CONNECT" and str(ev.extra.get("direction", "")).upper() == "INBOUND")
+                or (ev.event_type == "Sysmon:3" and str(ev.extra.get("Initiated", "")).strip().lower() == "false")
+            )
+            if is_inbound and not dst_h:
+                dst_h = ev_host
+            elif not is_inbound and not src_h:
+                src_h = ev_host
+        if not src_h or not dst_h or src_h == dst_h:
+            continue
+        if src_h not in candidates or dst_h not in candidates:
+            continue
+        if graph.is_sensor_host(src_h) or graph.is_sensor_host(dst_h):
+            continue
+        wkey = (src_h, dst_h) if src_h < dst_h else (dst_h, src_h)
+        web_db_pair_stamps[wkey].append(ev.timestamp)
+        ev_hits = graph.rule_hits_by_id.get(ev.physical_id, ())
+        if any(h.score >= 0.78 for h in ev_hits):
+            web_db_rule_pair_stamps[wkey].append(ev.timestamp)
+    for stamps in web_db_pair_stamps.values():
+        stamps.sort()
+    for stamps in web_db_rule_pair_stamps.values():
+        stamps.sort()
 
     pair_index = (
         graph._lateral_pair_timestamps
@@ -267,9 +336,6 @@ def filter_host_cohesion(
             hb = cand_list[idx_b]
             if (ha, hb) in link_pairs:
                 continue
-            stamps = pair_index.get((ha, hb))
-            if not stamps:
-                continue
             intervals = [windows[h] for h in (ha, hb) if h in windows]
             if not intervals:
                 continue
@@ -280,49 +346,91 @@ def filter_host_cohesion(
                     merged.append((lo, hi))
                 else:
                     merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
-            total_cnt = len(stamps)
-            pair_strong = (
-                max(strength.get(ha, 0.0), strength.get(hb, 0.0)) >= 0.80
-                or bool(ext_by_host[ha] & ext_by_host[hb])
-            )
-            if total_cnt <= 4 and pair_strong:
-                wide_intervals = [
-                    (windows[h][0] - 3600.0, windows[h][1] + 600.0)
-                    for h in (ha, hb)
-                    if h in windows
-                ]
-                wide_cnt = sum(
-                    bisect.bisect_right(stamps, hi) - bisect.bisect_left(stamps, lo)
-                    for lo, hi in wide_intervals
+            win_span = sum(max(0.0, hi - lo) for lo, hi in merged)
+            stamps = pair_index.get((ha, hb))
+            if stamps:
+                total_cnt = len(stamps)
+                pair_strong = (
+                    max(strength.get(ha, 0.0), strength.get(hb, 0.0)) >= 0.80
+                    or bool(ext_by_host[ha] & ext_by_host[hb])
                 )
-                if wide_cnt > 0:
+                if total_cnt <= 4 and pair_strong:
+                    wide_intervals = [
+                        (windows[h][0] - 3600.0, windows[h][1] + 600.0)
+                        for h in (ha, hb)
+                        if h in windows
+                    ]
+                    wide_cnt = sum(
+                        bisect.bisect_right(stamps, hi) - bisect.bisect_left(stamps, lo)
+                        for lo, hi in wide_intervals
+                    )
+                    if wide_cnt > 0:
+                        link_pairs.add((ha, hb))
+                        link_pairs.add((hb, ha))
+                        continue
+                win_cnt = sum(
+                    bisect.bisect_right(stamps, hi) - bisect.bisect_left(stamps, lo)
+                    for lo, hi in merged
+                )
+                if win_cnt > 0:
+                    if total_cnt <= max_routine_pair_records:
+                        link_pairs.add((ha, hb))
+                        link_pairs.add((hb, ha))
+                        continue
+                    lat_rule_stamps = lateral_rule_pair_stamps.get((ha, hb))
+                    lat_rule_win_cnt = (
+                        sum(
+                            bisect.bisect_right(lat_rule_stamps, hi) - bisect.bisect_left(lat_rule_stamps, lo)
+                            for lo, hi in merged
+                        )
+                        if lat_rule_stamps
+                        else 0
+                    )
+                    if lat_rule_win_cnt >= 1:
+                        link_pairs.add((ha, hb))
+                        link_pairs.add((hb, ha))
+                        continue
+                    total_span = max(scenario_span, stamps[-1] - stamps[0])
+                    bg_span = max(0.0, total_span - win_span)
+                    bg_cnt = max(0, total_cnt - win_cnt)
+                    if win_cnt >= 2 and bg_span >= 600.0:
+                        if bg_cnt == 0:
+                            link_pairs.add((ha, hb))
+                            link_pairs.add((hb, ha))
+                            continue
+                        win_rate = win_cnt / max(win_span, 60.0)
+                        bg_rate = bg_cnt / bg_span
+                        if win_rate >= burst_rate_ratio * bg_rate:
+                            link_pairs.add((ha, hb))
+                            link_pairs.add((hb, ha))
+                            continue
+            wd_stamps = web_db_pair_stamps.get((ha, hb))
+            if wd_stamps:
+                wd_win_cnt = sum(
+                    bisect.bisect_right(wd_stamps, hi) - bisect.bisect_left(wd_stamps, lo)
+                    for lo, hi in merged
+                )
+                if wd_win_cnt == 0:
+                    continue
+                wd_rule_stamps = web_db_rule_pair_stamps.get((ha, hb))
+                wd_rule_win_cnt = (
+                    sum(
+                        bisect.bisect_right(wd_rule_stamps, hi) - bisect.bisect_left(wd_rule_stamps, lo)
+                        for lo, hi in merged
+                    )
+                    if wd_rule_stamps
+                    else 0
+                )
+                if wd_rule_win_cnt >= 1:
                     link_pairs.add((ha, hb))
                     link_pairs.add((hb, ha))
                     continue
-            win_cnt = sum(
-                bisect.bisect_right(stamps, hi) - bisect.bisect_left(stamps, lo)
-                for lo, hi in merged
-            )
-            if win_cnt == 0:
-                continue
-            if total_cnt <= max_routine_pair_records:
-                link_pairs.add((ha, hb))
-                link_pairs.add((hb, ha))
-                continue
-            win_span = sum(max(0.0, hi - lo) for lo, hi in merged)
-            total_span = max(scenario_span, stamps[-1] - stamps[0])
-            bg_span = max(0.0, total_span - win_span)
-            bg_cnt = max(0, total_cnt - win_cnt)
-            if win_cnt >= 2 and bg_span >= 600.0:
-                if bg_cnt == 0:
+                wd_total_cnt = len(wd_stamps)
+                both_endpoints_high = min(strength.get(ha, 0.0), strength.get(hb, 0.0)) >= 0.85
+                if both_endpoints_high and wd_total_cnt <= max_routine_pair_records:
                     link_pairs.add((ha, hb))
                     link_pairs.add((hb, ha))
-                else:
-                    win_rate = win_cnt / max(win_span, 60.0)
-                    bg_rate = bg_cnt / bg_span
-                    if win_rate >= burst_rate_ratio * bg_rate:
-                        link_pairs.add((ha, hb))
-                        link_pairs.add((hb, ha))
+                    continue
 
     changed = True
     while changed:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ class ScenarioRunContext:
     prebuilt_graph: ScenarioEntityGraph | None = None
     prebuilt_graph_seconds: float = 0.0
     checkpoint_prediction: ScenarioPrediction | None = None
+    remaining_scenarios_fn: Callable[[], int] | None = None
 
 
 @dataclass(slots=True)
@@ -86,7 +88,7 @@ class InvestigationState:
     ta_limit: int = 3
     max_physical_ids: int = 260
     max_clusters: int = 75
-    max_events: int = 150
+    max_events: int = 180
     min_time_for_llm: float = 20.0
     can_use_llm: bool = False
 
@@ -114,6 +116,11 @@ class InvestigationState:
 
     proposal: InvestigationProposal | None = None
     challenge: ChallengeOutcome = field(default_factory=ChallengeOutcome)
+    cached_baseline_stats: str = ""
+    cached_baseline_key: tuple[str, ...] = ()
+    visible_adjudicator_pids: set[str] = field(default_factory=set)
+    challenge_verdict_conflict: bool = False
+    challenge_rejected_cids: list[str] = field(default_factory=list)
 
     final_clusters: list[EntityCluster] = field(default_factory=list)
     final_confirmed_ids: list[str] = field(default_factory=list)
@@ -138,10 +145,19 @@ class InvestigationState:
             return rem_global
         return max(0.0, min(rem_global, self.scenario_deadline - time.monotonic()))
 
+    def current_remaining_scenarios(self) -> int:
+        fn = self.ctx.remaining_scenarios_fn
+        if fn is not None:
+            try:
+                return max(1, int(fn()))
+            except Exception:
+                pass
+        return max(1, int(self.ctx.remaining_scenarios))
+
     def refresh_tier(self) -> int:
         workers = max(1, int(self.ctx.config.scenario_workers))
         global_tier = self.ctx.budget.execution_tier(
-            self.ctx.remaining_scenarios,
+            self.current_remaining_scenarios(),
             scenario_workers=workers,
         )
         rem_b = self.remaining_budget()

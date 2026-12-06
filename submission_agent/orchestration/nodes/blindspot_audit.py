@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from typing import Any
 
 from submission_agent.context.assembler import build_blindspot_audit_messages
 from submission_agent.llm.structured import normalize_verdict
@@ -23,6 +24,25 @@ _AUDIT_ALLOWED_TOOLS = frozenset(
         "trace_lateral_links",
     }
 )
+
+
+_RARE_CATEGORY_THRESHOLDS: tuple[tuple[str, float], ...] = (
+    ("rare_commands", 3.6),
+    ("rare_images", 4.2),
+    ("rare_external", 3.5),
+    ("persistence_and_auth", 3.8),
+)
+
+
+def _has_high_risk_rare_leads(rare: dict[str, list[dict[str, Any]]]) -> bool:
+    for key, threshold in _RARE_CATEGORY_THRESHOLDS:
+        items = rare.get(key) or []
+        if not items:
+            continue
+        top_score = max(float(item.get("score", 0.0) or 0.0) for item in items)
+        if top_score >= threshold:
+            return True
+    return False
 
 
 def blindspot_audit_node(state: InvestigationState) -> InvestigationState:
@@ -50,6 +70,30 @@ def blindspot_audit_node(state: InvestigationState) -> InvestigationState:
         )
         return state
 
+    rare = graph.store.get_top_rare_entities(
+        limit=24,
+        baseline=graph.baseline,
+        scenario_name=graph.scenario_name,
+    )
+    if (
+        state.triage.status == "benign"
+        and state.triage.attack_votes == 0
+        and not state.strong_signal_clusters
+        and not _has_high_risk_rare_leads(rare)
+    ):
+        logger.info("[%s] BlindspotAudit fast benign skip (low rare entity risk)", graph.scenario_name)
+        state.mode = "triage_benign_fast"
+        state.final_prediction = ScenarioPrediction(
+            ta_physical_ids={},
+            physical_id_set=[],
+            metadata={
+                "mode": state.mode,
+                "triage": f"{state.triage.attack_votes}/{state.triage.total_valid}",
+                "blindspot_tools": 0,
+            },
+        )
+        return state
+
     reason = (
         "zero_candidate_clusters"
         if not graph.clusters
@@ -60,6 +104,7 @@ def blindspot_audit_node(state: InvestigationState) -> InvestigationState:
         basket=basket,
         pid_to_clusters=toolbox.pid_to_clusters,
         reason=reason,
+        rare_entities=rare,
     )
 
     max_tool_turns = 2 if (state.tier == 1 and state.remaining_seconds() >= 65.0) else 1

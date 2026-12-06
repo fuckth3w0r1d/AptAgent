@@ -1,6 +1,6 @@
 {
   "profile_name": "rule_only",
-  "analyzer": "aptagent_v23",
+  "analyzer": "aptagent_v24",
   "enable_llm": false,
   "max_budget_cny": 0.0,
   "per_scenario_budget_cny": 0.0

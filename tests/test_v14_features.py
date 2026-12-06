@@ -42,9 +42,9 @@ from submission_agent.tools.forensic_tools import ForensicToolbox
 
 class TestV15Features(unittest.TestCase):
     def test_three_family_routing_no_glm_strong_in_triage_and_low_cost_reservation(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v23")
+        self.assertEqual(cfg.analyzer, "aptagent_v24")
         self.assertEqual(calibrate_max_tokens("low", 2048), 3072)
 
         full_platform_models = [
@@ -234,7 +234,9 @@ class TestV15Features(unittest.TestCase):
         self.assertEqual(len(adj_calls), 3)
         self.assertEqual(set(adj_calls), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
         self.assertEqual(len(ta_calls), 5)
-        self.assertEqual(set(ta_calls), {"deepseek-v4.1-flash", "glm-5.3", "hy4"})
+        self.assertLessEqual(ta_calls.count("glm-5.3"), 1)
+        self.assertEqual(ta_calls.count("deepseek-v4.1-flash"), 2)
+        self.assertEqual(set(ta_calls), {"deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "hy4"})
 
     def test_exec_pid_isolation_and_no_cross_guid_process_merge(self) -> None:
         xml_a = (
@@ -665,8 +667,36 @@ class TestV15Features(unittest.TestCase):
         )
         self.assertIn("TA0003", voted)
         self.assertEqual(len(voted["TA0003"]), 3)
-        self.assertIn("r1", voted["TA0003"])
+        self.assertEqual(set(voted["TA0003"]), {"e1", "e2", "e3"})
+        self.assertNotIn("r1", voted["TA0003"])
         self.assertNotEqual(voted["TA0003"][0], "e3")
+
+        voted_partial = aggregate_voted_tactics(
+            [
+                [{"ta": "TA0003", "confidence": 0.92, "evidence_aliases": ["E3", "E1"]}],
+                [{"ta": "TA0003", "confidence": 0.90, "evidence_aliases": ["E3", "E1"]}],
+            ],
+            alias_to_pid={"E1": "e1", "E2": "e2", "E3": "e3", "E4": "r1"},
+            confirmed_ids=["e1", "e2", "e3", "r1"],
+            events_by_id=evs,
+            rule_hits_by_id=hits,
+            ta_evidence_limit=3,
+        )
+        self.assertIn("r1", voted_partial["TA0003"])
+
+        voted_with_r1 = aggregate_voted_tactics(
+            [
+                [{"ta": "TA0003", "confidence": 0.92, "evidence_aliases": ["E3", "E1", "E2", "E4"]}],
+                [{"ta": "TA0003", "confidence": 0.90, "evidence_aliases": ["E3", "E1", "E2", "E4"]}],
+            ],
+            alias_to_pid={"E1": "e1", "E2": "e2", "E3": "e3", "E4": "r1"},
+            confirmed_ids=["e1", "e2", "e3", "r1"],
+            events_by_id=evs,
+            rule_hits_by_id=hits,
+            ta_evidence_limit=3,
+        )
+        self.assertIn("r1", voted_with_r1["TA0003"])
+        self.assertNotIn("e3", voted_with_r1["TA0003"])
 
     def test_remote_budget_exceeded_fuses_and_blocks_unverified_triage_fallback(self) -> None:
         budget = BudgetTracker(max_budget_cny=5.0, total_time_limit_seconds=600.0)

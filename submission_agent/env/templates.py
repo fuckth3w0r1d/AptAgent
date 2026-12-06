@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Iterable
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -11,6 +12,7 @@ from submission_agent.schema import (
     NormalizedEvent,
     ip_class,
     is_benign_infra_domain,
+    is_strict_benign_infra_domain,
     safe_int,
     short_user,
 )
@@ -40,6 +42,7 @@ _DOC_RND_RE = re.compile(
 _OFFICE_DOC_TAIL_RE = re.compile(r"/[^/]+\.(pdf|docx?|xlsx?|pptx?|txt|csv)$")
 _NUM_RE = re.compile(r"\d+")
 _SPACE_RE = re.compile(r"\s+")
+_IP_CN_RE = re.compile(r"CN=(?:\d{1,3}\.){3}\d{1,3}\b", re.IGNORECASE)
 _PRIV_USER_NAMES = frozenset({"root", "0", "system", "nt authority\\system"})
 _SENSITIVE_CRED_MARKERS = (
     "/etc/shadow",
@@ -213,6 +216,82 @@ def discover_scenario_host_pattern(data_dir: Path) -> re.Pattern[str] | None:
     return compile_host_pattern(names)
 
 
+@lru_cache(maxsize=512)
+def _host_token_re(h_low: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9_-]){re.escape(h_low)}(?![a-z0-9_-])")
+
+
+@lru_cache(maxsize=512)
+def _user_token_re(su: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9_]){re.escape(su)}(?![a-z0-9_])")
+
+
+def _win_user_sub(match: re.Match[str]) -> str:
+    val = match.group(1)
+    return val if val in _PRESERVED_WIN_USERS else "<u>"
+
+
+def _normalize_core(
+    s: str,
+    eff_host: str,
+    eff_user: str,
+    max_len: int,
+    host_pattern: re.Pattern[str] | None,
+) -> str:
+    if "//" in s:
+        s = _LINUX_ROOT_MULTI_SLASH_RE.sub("/", s)
+        if "///" in s:
+            s = _TRIPLE_SLASH_RE.sub("//", s)
+        if "://" in s:
+            s = _DRIVE_MULTI_SLASH_RE.sub(r"\1/", s)
+        if "//" in s:
+            s = _INNER_MULTI_SLASH_RE.sub("/", s)
+        if "//" in s:
+            s = _UNC_HOST_RE.sub("//<h>/", s)
+    if "." in s and (".local" in s or ".internal" in s or ".lan" in s or ".home.arpa" in s):
+        s = _LOCAL_DOMAIN_RE.sub("<h>", s)
+    if host_pattern is not None:
+        s = host_pattern.sub("<h>", s)
+    if eff_host and eff_host in s:
+        s = _host_token_re(eff_host).sub("<h>", s)
+    if eff_user and eff_user in s:
+        s = _user_token_re(eff_user).sub("<u>", s)
+    if "/users/" in s:
+        s = _USERS_SEG_RE.sub(_win_user_sub, s)
+    if "/home/" in s:
+        s = _LNX_HOME_RE.sub("<u>", s)
+    if ".default" in s:
+        s = _PROFILE_DIR_RE.sub("/<prof>.default", s)
+    if "roamcache/" in s:
+        s = _CACHE_DAT_RE.sub("<cache>.dat", s)
+    if "-" in s and len(s) >= 36:
+        s = _GUID_RE.sub("<guid>", s)
+    if s.count(".") >= 3:
+        s = _IPV4_RE.sub(_replace_ipv4, s)
+    if "0x" in s:
+        s = _HEX_PREFIX_RE.sub("<hex>", s)
+    if len(s) >= 8:
+        s = _LONG_HEX_RE.sub("<hex>", s)
+    if "." in s and ("-" in s or "_" in s):
+        s = _DOC_RND_RE.sub(r"\1.<rnd>.\2", s)
+    s = _NUM_RE.sub("#", s)
+    if not s.isascii() or "  " in s or "\t" in s or "\n" in s or "\r" in s:
+        s = _SPACE_RE.sub(" ", s)
+    s = s.strip()
+    return s[:max_len]
+
+
+@lru_cache(maxsize=32768)
+def _normalize_core_cached(
+    s: str,
+    eff_host: str,
+    eff_user: str,
+    max_len: int,
+    host_pattern: re.Pattern[str] | None,
+) -> str:
+    return _normalize_core(s, eff_host, eff_user, max_len, host_pattern)
+
+
 def normalize_text(
     text: str,
     *,
@@ -224,44 +303,28 @@ def normalize_text(
     if not text:
         return ""
     s = text.strip().lower().replace("\\", "/")
-    s = _LINUX_ROOT_MULTI_SLASH_RE.sub("/", s)
-    s = _TRIPLE_SLASH_RE.sub("//", s)
-    s = _DRIVE_MULTI_SLASH_RE.sub(r"\1/", s)
-    s = _INNER_MULTI_SLASH_RE.sub("/", s)
-    s = _UNC_HOST_RE.sub("//<h>/", s)
-    s = _LOCAL_DOMAIN_RE.sub("<h>", s)
-    if host_pattern is not None:
-        s = host_pattern.sub("<h>", s)
+    if not s:
+        return ""
+    eff_host = ""
     if host and len(host) >= 3:
         h_low = host.lower()
-        if host_pattern is None or not host_pattern.fullmatch(h_low):
-            s = re.sub(rf"(?<![a-z0-9_-]){re.escape(h_low)}(?![a-z0-9_-])", "<h>", s)
-    su = short_user(user)
-    if (
-        su
-        and len(su) >= 3
-        and su not in _SYSTEM_USERS
-        and su not in _PRESERVED_WIN_USERS
-        and su not in _PROTECTED_PATH_TOKENS
-    ):
-        s = re.sub(rf"(?<![a-z0-9_]){re.escape(su)}(?![a-z0-9_])", "<u>", s)
-
-    def _win_u(m: re.Match[str]) -> str:
-        val = m.group(1)
-        return val if val in _PRESERVED_WIN_USERS else "<u>"
-
-    s = _USERS_SEG_RE.sub(_win_u, s)
-    s = _LNX_HOME_RE.sub("<u>", s)
-    s = _PROFILE_DIR_RE.sub("/<prof>.default", s)
-    s = _CACHE_DAT_RE.sub("<cache>.dat", s)
-    s = _GUID_RE.sub("<guid>", s)
-    s = _IPV4_RE.sub(_replace_ipv4, s)
-    s = _HEX_PREFIX_RE.sub("<hex>", s)
-    s = _LONG_HEX_RE.sub("<hex>", s)
-    s = _DOC_RND_RE.sub(r"\1.<rnd>.\2", s)
-    s = _NUM_RE.sub("#", s)
-    s = _SPACE_RE.sub(" ", s).strip()
-    return s[:max_len]
+        if h_low in s and (host_pattern is None or not host_pattern.fullmatch(h_low)):
+            eff_host = h_low
+    eff_user = ""
+    if user:
+        su = short_user(user)
+        if (
+            su
+            and len(su) >= 3
+            and su in s
+            and su not in _SYSTEM_USERS
+            and su not in _PRESERVED_WIN_USERS
+            and su not in _PROTECTED_PATH_TOKENS
+        ):
+            eff_user = su
+    if len(s) <= 256:
+        return _normalize_core_cached(s, eff_host, eff_user, max_len, host_pattern)
+    return _normalize_core(s, eff_host, eff_user, max_len, host_pattern)
 
 
 def build_image_key(
@@ -285,6 +348,7 @@ def build_image_key(
     return f"img|{norm_img}"
 
 
+@lru_cache(maxsize=4096)
 def _port_bucket(port: str) -> str:
     p = (port or "").strip()
     if not p:
@@ -358,6 +422,7 @@ def _reg_value_feature_tag(
     return "str"
 
 
+@lru_cache(maxsize=16384)
 def _norm_domain(domain: str) -> str:
     d = (domain or "").strip().lower().rstrip(".")
     if not d:
@@ -405,6 +470,18 @@ def _norm_ua(ua: str) -> str:
     return normalize_text(low, max_len=60)
 
 
+@lru_cache(maxsize=8192)
+def _clean_entity_domain(raw: str) -> str:
+    dom = (raw or "").strip().lower().rstrip(".")
+    if not dom:
+        return ""
+    if dom.count(":") == 1:
+        h_part, p_part = dom.rsplit(":", 1)
+        if p_part.isdigit():
+            dom = h_part
+    return dom
+
+
 def build_entity_key(event: NormalizedEvent) -> str | None:
     src = event.source_type
     if src == "zeek_x509":
@@ -413,20 +490,36 @@ def build_entity_key(event: NormalizedEvent) -> str | None:
         if subj:
             return f"ent:cert|{subj[:120]}|{iss[:80]}"
         return None
+    if src == "zeek_dns" or event.event_type == "Sysmon:22":
+        dom = _clean_entity_domain(event.domain)
+        if (
+            dom
+            and "." in dom
+            and ip_class(dom) == "other"
+            and not dom.endswith((".local", ".internal", ".lan", ".home.arpa", ".in-addr.arpa", ".ip6.arpa"))
+            and not is_strict_benign_infra_domain(dom)
+        ):
+            return f"ent:dns|{dom}"
+        return None
     if src in {"zeek_ssl", "zeek_conn", "zeek_http"} or event.event_type in {"eCAR:FLOW:CONNECT", "Sysmon:3"}:
         if src == "zeek_http":
             u_low = (event.url or "").lower()
             if u_low.endswith(".crl") or "/ocsp" in u_low or "/crl/" in u_low:
                 return None
         if event.dst_ip and ip_class(event.dst_ip) == "ext":
+            orig_b = (
+                safe_int(event.extra.get("orig_bytes"))
+                or safe_int(event.extra.get("orig_ip_bytes"))
+                or safe_int(event.extra.get("bytes_sent"))
+                or safe_int(event.extra.get("request_body_len"))
+            )
+            is_high_upload = orig_b >= 500_000
             if event.domain:
-                dom = event.domain.strip().lower().rstrip(".")
-                if dom.count(":") == 1:
-                    h_part, p_part = dom.rsplit(":", 1)
-                    if p_part.isdigit():
-                        dom = h_part
+                dom = _clean_entity_domain(event.domain)
                 if dom and ip_class(dom) == "other" and not dom.endswith((".local", ".internal", ".lan")):
-                    if is_benign_infra_domain(dom):
+                    if is_strict_benign_infra_domain(dom):
+                        return None
+                    if is_benign_infra_domain(dom) and not is_high_upload:
                         return None
                     return f"ent:dom|{dom}"
             return f"ent:ip|{event.dst_ip}"
@@ -506,6 +599,9 @@ def build_template_key(
             dcls = ip_class(event.dst_ip)
             dp = event.dst_port
             if dcls == "ext" and event.domain and is_benign_infra_domain(event.domain):
+                bytes_sent = safe_int(event.extra.get("bytes_sent"))
+                if bytes_sent >= 500_000 and not is_strict_benign_infra_domain(event.domain):
+                    return f"sys:3|{img}|cloud:{_port_bucket(dp)}|big"
                 return f"sys:3|{img}|infra:{_port_bucket(dp)}"
             if dcls == "int" and dp in LATERAL_PORTS:
                 return f"sys:3|{img}|int:{dp}:lat"
@@ -578,6 +674,8 @@ def build_template_key(
             dp = event.dst_port
             if dcls == "ext":
                 if event.domain and is_benign_infra_domain(event.domain):
+                    if orig_b >= 500_000 and not is_strict_benign_infra_domain(event.domain):
+                        return f"zeek:conn|{scls}|cloud:{_port_bucket(dp)}|big"
                     return f"zeek:conn|{scls}|infra:{_port_bucket(dp)}"
                 size_b = "big" if orig_b >= 500_000 else "std"
                 return f"zeek:conn|{scls}|{dcls}:{_port_bucket(dp)}|{size_b}"
@@ -601,7 +699,7 @@ def build_template_key(
             subj = str(event.extra.get("certificate.subject", "")).strip()
             iss = str(event.extra.get("certificate.issuer", "")).strip()
             self_signed = bool(subj and iss and subj == iss)
-            cn_is_ip = bool(re.search(r"CN=(?:\d{1,3}\.){3}\d{1,3}\b", subj, re.IGNORECASE))
+            cn_is_ip = bool(_IP_CN_RE.search(subj))
             if self_signed and cn_is_ip:
                 return f"zeek:x509|self_signed_ip|{subj.lower()[:60]}"
             tag = "self" if self_signed else "ca"
@@ -639,5 +737,6 @@ def build_template_key(
     return f"other|{src}|{_nt(event.summary, 140, use_hp=True)}{priv_sfx}"
 
 
+@lru_cache(maxsize=65536)
 def hash_template(template_key: str) -> str:
     return hashlib.blake2b(template_key.encode("utf-8"), digest_size=8).hexdigest()

@@ -1,5 +1,3 @@
-"""Tests for multi-source log parsers and file-grouped index loader."""
-
 from __future__ import annotations
 
 import json

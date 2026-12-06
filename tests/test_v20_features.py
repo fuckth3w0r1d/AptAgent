@@ -191,7 +191,7 @@ def _make_state(
 
 class TestV20Features(unittest.TestCase):
     def test_defense1_baseline_21_scenario_monotonic_and_prior_archive(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v24")
         tpl_h = hash_template("v20_grid_template")
         lcnt_grid = (1, 2, 3, 5, 8, 12, 16, 25, 30, 40)
         for avg_other in (1, 2, 4):

@@ -444,13 +444,14 @@ class ForensicToolbox:
 
         is_hidden = cluster.cluster_id not in self.basket.initial_cluster_ids
         new_c = self.basket.register_visible_clusters([cluster.cluster_id], is_initial=False)
-        self.basket.mark_inspected(cluster.cluster_id)
 
         off = max(0, int(offset))
         lim = max(1, min(40, int(limit)))
         source_ids = cluster.event_ids if include_ambient else cluster_core_ids(cluster)
         total = len(source_ids)
         sliced = source_ids[off : off + lim]
+        if total == 0 or off + len(sliced) >= total or (len(sliced) / total) >= 0.70:
+            self.basket.mark_inspected(cluster.cluster_id)
         before_ev = len(self.basket.alias_to_pid)
         rule_tags = sorted({h.rule_id for h in cluster.rule_hits})
         amb_note = f" | ambient_omitted={len(cluster.ambient_ids)}" if (not include_ambient and cluster.ambient_ids) else ""
@@ -949,9 +950,18 @@ class ForensicToolbox:
         seen_baseline_pids: set[str] = set()
         matched_count = 0
 
-        for pid, ev in self.graph.events.items():
-            if h_q and not self._host_matches(h_q, ev.host):
-                continue
+        if h_q:
+            matched_hosts = [h for h in self.events_by_host if self._host_matches(h_q, h)]
+            ev_iter = (
+                (pid, self.graph.events[pid])
+                for mh in matched_hosts
+                for _, pid in self.events_by_host[mh]
+                if pid in self.graph.events
+            )
+        else:
+            ev_iter = self.graph.events.items()
+
+        for pid, ev in ev_iter:
             ev_img = (ev.image_path or "").replace("\\", "/").lower()
             ev_tgt = (ev.target_path or "").replace("\\", "/").lower()
             ev_dom = (ev.domain or "").strip().lower().rstrip(".")
@@ -994,15 +1004,25 @@ class ForensicToolbox:
                 if ek:
                     ent_hashes[hash_template(ek)] += 1
 
-        primary_tok = ip_q or dom_q or (img_q.rsplit("/", 1)[-1] if img_q else "") or (tgt_q.rsplit("/", 1)[-1] if tgt_q else "")
+        store_inv = self.graph.store.inverted
+        if ip_q:
+            primary_tok = ip_q
+        elif dom_q:
+            primary_tok = dom_q
+        elif img_q and img_q in store_inv:
+            primary_tok = img_q
+        elif tgt_q and tgt_q in store_inv:
+            primary_tok = tgt_q
+        else:
+            primary_tok = (img_q.rsplit("/", 1)[-1] if img_q else "") or (tgt_q.rsplit("/", 1)[-1] if tgt_q else "")
         needs_strict_store_filter = (
-            ("/" in img_q)
-            or ("/" in tgt_q)
+            ("/" in img_q and primary_tok != img_q)
+            or ("/" in tgt_q and primary_tok != tgt_q)
             or (sum(bool(x) for x in (img_q, tgt_q, ip_q, dom_q)) > 1)
         )
         store_matches = 0
         if primary_tok and len(primary_tok) >= 3 and len(self.graph.store) > 0:
-            fetch_lim = min(max(250, len(self.graph.store)), 5000) if needs_strict_store_filter else 250
+            fetch_lim = min(max(250, len(self.graph.store)), 1500) if needs_strict_store_filter else 250
             s_slots, raw_store_matches = self.graph.store.search_indicator(primary_tok, host=h_q, limit=fetch_lim)
             if needs_strict_store_filter:
                 img_need = img_q[:100]
@@ -1139,17 +1159,78 @@ class ForensicToolbox:
             return f"read_event_detail({alias!r}): unknown alias.", 0, 0
         cap = max(400, min(4000, int(max_chars)))
         raw_text = self.graph.store.read_raw_record(pid, max_chars=cap)
-        ev = self.graph.events.get(pid)
-        extras: list[str] = []
-        if ev is not None and ev.command_line:
-            dec = decode_ps_encoded_command(ev.command_line)
-            if dec:
-                extras.append(f"decoded_powershell: {dec[:1000]}")
+        ev = self.graph.get_event_or_hydrate(pid)
+        field_lines: list[str] = []
+        if ev is not None:
+            meta_parts = [
+                f"type={ev.event_type or ev.source_type}",
+                f"host={ev.host or '-'}",
+                f"ts={ev.ts_iso()}",
+            ]
+            if ev.user:
+                meta_parts.append(f"user={ev.user}")
+            if ev.pid:
+                meta_parts.append(f"pid={ev.pid}")
+            if ev.ppid:
+                meta_parts.append(f"ppid={ev.ppid}")
+            field_lines.append("  fields: " + " | ".join(meta_parts))
+            if ev.image_path:
+                field_lines.append(f"  image: {ev.image_path[:260]}")
+            if ev.parent_image:
+                field_lines.append(f"  parent: {ev.parent_image[:260]}")
+            if ev.target_path:
+                field_lines.append(f"  target: {ev.target_path[:300]}")
+            if ev.src_ip or ev.dst_ip or ev.domain or ev.url:
+                net_parts: list[str] = []
+                if ev.src_ip or ev.dst_ip:
+                    endpoint = f"{ev.src_ip or '-'}->{ev.dst_ip or '-'}"
+                    if ev.dst_port:
+                        endpoint += f":{ev.dst_port}"
+                    net_parts.append(endpoint)
+                if ev.domain:
+                    net_parts.append(f"domain={ev.domain[:160]}")
+                if ev.url:
+                    net_parts.append(f"url={ev.url[:260]}")
+                field_lines.append("  network: " + " | ".join(net_parts))
+            if ev.command_line:
+                cmd_cap = min(cap, 1800)
+                field_lines.append(f"  command_line: {' '.join(ev.command_line.split())[:cmd_cap]}")
+                dec = decode_ps_encoded_command(ev.command_line)
+                if dec:
+                    field_lines.append(f"  decoded_powershell: {dec[:1000]}")
+            for ek in (
+                "ScriptBlockText",
+                "TaskName",
+                "TaskContent",
+                "ServiceName",
+                "Details",
+                "OriginalFileName",
+                "LogonType",
+                "AuthenticationPackageName",
+                "Status",
+                "mailfrom",
+                "rcptto",
+                "subject",
+                "certificate.subject",
+                "certificate.issuer",
+            ):
+                val = ev.extra.get(ek)
+                if val is None:
+                    continue
+                sval = " ".join(str(val).split())
+                if sval:
+                    field_lines.append(f"  {ek}: {sval[:600]}")
         if not raw_text and ev is not None:
             raw_text = ev.to_prompt_line(max_len=cap, alias=alias)
-        header = f"read_event_detail({alias}) | chars={len(raw_text)}"
-        parts = [header, raw_text]
-        parts.extend(extras)
+        compact_raw = " ".join(raw_text.split()) if raw_text else ""
+        used_fields = sum(len(ln) + 1 for ln in field_lines)
+        raw_budget = max(240, cap - used_fields) if field_lines else cap
+        parts = [f"read_event_detail({alias}) | chars={len(raw_text)}"]
+        parts.extend(field_lines)
+        if compact_raw:
+            raw_covered = bool(ev is not None and ev.command_line and compact_raw in "\n".join(field_lines))
+            if not raw_covered:
+                parts.append(f"  raw: {compact_raw[:raw_budget]}")
         return "\n".join(parts), 0, 0
 
     def execute_batch(

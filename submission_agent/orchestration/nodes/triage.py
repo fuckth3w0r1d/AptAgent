@@ -26,6 +26,23 @@ def _select_triage_k(state: InvestigationState) -> int:
     return 1
 
 
+def _resolve_triage_slot_params(
+    model: str,
+) -> tuple[str, int, float]:
+    low_m = (model or "").strip().lower().rsplit("/", 1)[-1]
+    if "deepseek" in low_m:
+        return ("none", 2048, 40.0)
+    if low_m.startswith("hy4") or "hunyuan" in low_m:
+        if "flash" in low_m:
+            return ("low", 4096, 45.0)
+        return ("none", 2048, 40.0)
+    if "glm" in low_m:
+        if "flash" in low_m:
+            return ("low", 4096, 42.0)
+        return ("none", 2048, 40.0)
+    return ("none", 2048, 40.0)
+
+
 def triage_node(state: InvestigationState) -> InvestigationState:
     state.refresh_tier()
     graph = state.graph
@@ -46,8 +63,6 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         is_compact=state.is_compact,
         pid_to_clusters=toolbox.pid_to_clusters,
         max_compact_events=min(state.max_events, 120),
-        shuffle_tail_seed=None,
-        fixed_head=35,
         supplemental_focus=False,
     )
     focus_msgs = (
@@ -58,27 +73,9 @@ def triage_node(state: InvestigationState) -> InvestigationState:
             is_compact=state.is_compact,
             pid_to_clusters=toolbox.pid_to_clusters,
             max_compact_events=min(state.max_events, 120),
-            shuffle_tail_seed=48,
-            fixed_head=35,
             supplemental_focus=True,
         )
         if k >= 3 and not state.is_compact
-        else shared_msgs
-    )
-
-    alt_msgs = (
-        build_triage_messages(
-            graph=graph,
-            basket=basket,
-            initial_clusters=state.initial_clusters,
-            is_compact=state.is_compact,
-            pid_to_clusters=toolbox.pid_to_clusters,
-            max_compact_events=min(state.max_events, 120),
-            shuffle_tail_seed=31,
-            fixed_head=35,
-            supplemental_focus=False,
-        )
-        if k >= 4 and not state.is_compact
         else shared_msgs
     )
 
@@ -89,11 +86,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
             ["hy4-flash", "hy4"],
             ["glm-5.3-flash"],
         ]
-        slot_messages = [shared_msgs, alt_msgs, focus_msgs, shared_msgs]
-        base_efforts = ["none", "none", "low", "low"]
-        slot_max_tokens = [2048, 2048, 3072, 3072]
-        slot_waits = [40.0, 40.0, 48.0, 38.0]
-        hy4_slot_idx = 2
+        slot_messages = [shared_msgs, focus_msgs, focus_msgs, shared_msgs]
     elif k == 3:
         slot_prefs = [
             ["deepseek-v4.1-flash"],
@@ -101,27 +94,15 @@ def triage_node(state: InvestigationState) -> InvestigationState:
             ["glm-5.3-flash"],
         ]
         slot_messages = [shared_msgs, focus_msgs, shared_msgs]
-        base_efforts = ["none", "low", "low"]
-        slot_max_tokens = [2048, 3072, 3072]
-        slot_waits = [40.0, 50.0, 38.0]
-        hy4_slot_idx = 1
     elif k == 2:
         slot_prefs = [
             ["deepseek-v4.1-flash"],
             ["hy4-flash", "hy4"],
         ]
         slot_messages = [shared_msgs, shared_msgs]
-        base_efforts = ["none", "low"]
-        slot_max_tokens = [2048, 3072]
-        slot_waits = [40.0, 50.0]
-        hy4_slot_idx = 1
     else:
         slot_prefs = [["deepseek-v4.1-flash"]]
         slot_messages = [shared_msgs]
-        base_efforts = ["none"]
-        slot_max_tokens = [2048]
-        slot_waits = [40.0]
-        hy4_slot_idx = -1
 
     raw_panel = router.pick_diverse_panel(
         "triage",
@@ -130,33 +111,27 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         slot_preferences=slot_prefs,
     )
     n_slots = len(raw_panel)
+    rem_b_now = state.remaining_budget()
     slot_efforts: list[str] = []
+    slot_max_tokens: list[int] = []
     for idx in range(n_slots):
-        mdl = raw_panel[idx]
-        low_m = (mdl or "").lower()
-        eff = base_efforts[idx]
-        if idx == hy4_slot_idx and "hy4" in low_m and "flash" not in low_m:
-            eff = "none"
+        eff, max_toks, _ = _resolve_triage_slot_params(raw_panel[idx])
         slot_efforts.append(eff)
+        slot_max_tokens.append(max_toks)
 
     fitted_panel, fitted_costs = router.fit_panel_to_budget(
         "triage",
         raw_panel,
         slot_messages[:n_slots],
-        budget_cny=state.remaining_budget(),
+        budget_cny=min(rem_b_now, router.client.budget.remaining_cny),
         effort_overrides=slot_efforts,
-        max_tokens_overrides=slot_max_tokens[:n_slots],
+        max_tokens_overrides=slot_max_tokens,
     )
     active_slots: list[tuple[int, str, str, int, float, list[dict[str, str]], float]] = []
     for idx, (mdl, est_c) in enumerate(zip(fitted_panel, fitted_costs, strict=False)):
         if not mdl:
             continue
-        low_m = mdl.lower()
-        eff = slot_efforts[idx]
-        if idx == hy4_slot_idx and "hy4" in low_m and "flash" not in low_m:
-            eff = "none"
-        max_toks = slot_max_tokens[idx]
-        wait_cap = 38.0 if "glm" in low_m else slot_waits[idx]
+        eff, max_toks, wait_cap = _resolve_triage_slot_params(mdl)
         resv = state.reserve_up_to(est_c)
         active_slots.append((idx, mdl, eff, max_toks, wait_cap, slot_messages[idx], resv))
 
@@ -247,7 +222,12 @@ def triage_node(state: InvestigationState) -> InvestigationState:
         ]
         avg_b = sum(benign_confs) / len(benign_confs) if benign_confs else 0.85
         min_valid_fast = min(k, 3)
-        if state.strong_signal_clusters or attack_votes >= 1 or total_valid < min_valid_fast:
+        needs_benign_check = (
+            attack_votes >= 1
+            or total_valid < min_valid_fast
+            or bool(state.deterministic_clusters)
+        )
+        if needs_benign_check:
             state.triage = TriageOutcome(
                 status="benign_strong_check",
                 attack_votes=attack_votes,
@@ -266,7 +246,7 @@ def triage_node(state: InvestigationState) -> InvestigationState:
                 confidence=avg_b,
             )
     else:
-        cluster_thresh = max(2, math.ceil(attack_votes * 0.6)) if attack_votes >= 2 else 1
+        cluster_thresh = max(2, math.ceil(attack_votes / 2)) if attack_votes >= 2 else 1
         ranked_confirm = sorted(confirm_votes.items(), key=lambda item: (-item[1], item[0]))
         consensus_ids = [cid for cid, cnt in ranked_confirm if cnt >= cluster_thresh]
         if not consensus_ids:

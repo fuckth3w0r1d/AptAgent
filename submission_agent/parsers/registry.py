@@ -92,6 +92,24 @@ _ZEEK_INDICATOR_KEYS = (
 )
 
 
+def _parse_ecar_auto(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
+    obj = raw
+    if (
+        isinstance(raw, dict)
+        and "raw_text" in raw
+        and (len(raw) == 1 or not any(k in raw for k in ("object", "properties", "timestamp_ms", "action")))
+    ):
+        raw_txt = raw.get("raw_text")
+        if isinstance(raw_txt, str):
+            try:
+                parsed = json.loads(raw_txt)
+                if isinstance(parsed, dict):
+                    obj = parsed
+            except json.JSONDecodeError:
+                pass
+    return parse_ecar_record(ref, obj)
+
+
 def _parse_json_auto(ref: IndexedRef, raw: dict[str, Any], *, stream_hint: str) -> NormalizedEvent:
     obj = raw
     if "raw_text" in raw and len(raw) == 1:
@@ -122,6 +140,8 @@ _ZEEK_SET_FIELDS = frozenset(
         "conn_uids",
         "orig_fuids",
         "resp_fuids",
+        "orig_mime_types",
+        "resp_mime_types",
         "san.dns",
         "san.ip",
         "proxied",
@@ -129,10 +149,14 @@ _ZEEK_SET_FIELDS = frozenset(
         "cert_chain_fuids",
         "fuids",
         "answers",
+        "TTLs",
+        "tunnel_parents",
+        "attributes",
+        "section_names",
     }
 )
 _ZEEK_FLOAT_FIELDS = frozenset(
-    {"ts", "duration", "certificate.not_valid_before", "certificate.not_valid_after"}
+    {"ts", "duration", "compile_ts", "certificate.not_valid_before", "certificate.not_valid_after"}
 )
 _ZEEK_INT_FIELDS = frozenset(
     {
@@ -142,6 +166,8 @@ _ZEEK_INT_FIELDS = frozenset(
         "resp_bytes",
         "orig_ip_bytes",
         "resp_ip_bytes",
+        "orig_pkts",
+        "resp_pkts",
         "request_body_len",
         "response_body_len",
         "seen_bytes",
@@ -149,7 +175,23 @@ _ZEEK_INT_FIELDS = frozenset(
         "missed_bytes",
         "status_code",
         "trans_depth",
+        "auth_attempts",
+        "request.p",
+        "bound.p",
         "certificate.version",
+    }
+)
+_ZEEK_BOOL_FIELDS = frozenset(
+    {
+        "is_orig",
+        "established",
+        "local_orig",
+        "local_resp",
+        "rejected",
+        "has_cert_table",
+        "success",
+        "auth_success",
+        "is_exe",
     }
 )
 
@@ -173,6 +215,37 @@ def _decode_zeek_sep(raw_sep: str, default: str) -> str:
     return val
 
 
+def _split_zeek_header_cols(text: str, sep: str) -> list[str]:
+    return [c.strip() for c in text.strip().split(sep if sep != "\t" else None) if c.strip()]
+
+
+def _apply_zeek_tsv_header_line(
+    line: str,
+    sep: str,
+    set_sep: str,
+    fields: list[str] | None,
+    types: list[str] | None,
+    stream: str,
+) -> tuple[str, str, list[str] | None, list[str] | None, str]:
+    if line.startswith("#separator"):
+        sep = _decode_zeek_sep(line[len("#separator") :], "\t")
+    elif line.startswith("#set_separator"):
+        set_sep = _decode_zeek_sep(line[len("#set_separator") :], ",")
+    elif line.startswith("#path"):
+        parsed_s = _normalize_zeek_stream(line[len("#path") :].strip())
+        if parsed_s:
+            stream = parsed_s
+    elif line.startswith("#fields"):
+        cols = _split_zeek_header_cols(line[len("#fields") :], sep)
+        if cols:
+            fields = cols
+    elif line.startswith("#types"):
+        t_cols = _split_zeek_header_cols(line[len("#types") :], sep)
+        if t_cols:
+            types = t_cols
+    return sep, set_sep, fields, types, stream
+
+
 def _parse_zeek_tsv_header(
     sample_lines: list[str],
 ) -> tuple[str, str, list[str] | None, list[str] | None, str]:
@@ -182,20 +255,9 @@ def _parse_zeek_tsv_header(
     types: list[str] | None = None
     stream = ""
     for ln in sample_lines:
-        if ln.startswith("#separator"):
-            sep = _decode_zeek_sep(ln[len("#separator") :], "\t")
-        elif ln.startswith("#set_separator"):
-            set_sep = _decode_zeek_sep(ln[len("#set_separator") :], ",")
-        elif ln.startswith("#path"):
-            stream = _normalize_zeek_stream(ln[len("#path") :].strip())
-        elif ln.startswith("#fields"):
-            cols = [c.strip() for c in ln[len("#fields") :].strip().split(sep if sep != "\t" else None) if c.strip()]
-            if cols:
-                fields = cols
-        elif ln.startswith("#types"):
-            t_cols = [c.strip() for c in ln[len("#types") :].strip().split(sep if sep != "\t" else None) if c.strip()]
-            if t_cols:
-                types = t_cols
+        sep, set_sep, fields, types, stream = _apply_zeek_tsv_header_line(
+            ln, sep, set_sep, fields, types, stream
+        )
     return sep, set_sep, fields, types, stream
 
 
@@ -225,7 +287,7 @@ def _coerce_zeek_tsv_value(
                 return float(raw_val)
             except ValueError:
                 return raw_val
-    if low_t == "bool":
+    if low_t == "bool" or col in _ZEEK_BOOL_FIELDS:
         if raw_val in {"T", "true", "True"}:
             return True
         if raw_val in {"F", "false", "False"}:
@@ -297,7 +359,7 @@ class ParserRegistry:
         suffix = path.suffix.lower()
 
         if name == "ecar.json":
-            return parse_ecar_record, "ecar"
+            return _parse_ecar_auto, "ecar"
         norm_zeek = _normalize_zeek_stream(stem)
         if suffix in {".json", ".jsonl", ".ndjson"} and norm_zeek in ZEEK_STREAMS:
             return (lambda ref, raw, _s=norm_zeek: parse_zeek_record(ref, raw, zeek_stream=_s)), f"zeek_{norm_zeek}"
@@ -329,13 +391,13 @@ class ParserRegistry:
             if sniffed == "suricata_fast":
                 return parse_suricata_fast_record, "suricata_fast"
             if sniffed == "suricata_eve":
-                return parse_suricata_eve_record, "ids_alert"
+                return parse_suricata_eve_record, "suricata_eve"
             if sniffed == "wazuh_json":
                 return parse_wazuh_json_record, "wazuh_json"
             if sniffed == "zeek_json":
                 return (lambda ref, raw, _s=stem: _parse_json_auto(ref, raw, stream_hint=_s)), "json_auto"
             if sniffed == "ecar_json":
-                return parse_ecar_record, "ecar"
+                return _parse_ecar_auto, "ecar"
             if sniffed == "apache_error":
                 return parse_apache_error_record, "apache_error"
             if sniffed == "web_access":
@@ -402,6 +464,7 @@ def iter_normalized_events(
     zeek_tsv_types: list[str] | None = None
     zeek_tsv_stream = ""
     year_votes: Counter[int] = Counter()
+    year_samples = 0
     inferred_year: int | None = None
     anchor_ts: float | None = None
     last_syslog_ts: float | None = None
@@ -457,30 +520,21 @@ def iter_normalized_events(
                 event = parse_iis_w3c_record(ref, raw, fields=iis_fields)
             elif format_tag == "zeek_tsv":
                 raw_txt = str(raw.get("raw_text", ""))
-                if raw_txt.startswith("#separator"):
-                    zeek_tsv_sep = _decode_zeek_sep(raw_txt[len("#separator") :], "\t")
-                elif raw_txt.startswith("#set_separator"):
-                    zeek_tsv_set_sep = _decode_zeek_sep(raw_txt[len("#set_separator") :], ",")
-                elif raw_txt.startswith("#path"):
-                    parsed_s = _normalize_zeek_stream(raw_txt[len("#path") :].strip())
-                    if parsed_s:
-                        zeek_tsv_stream = parsed_s
-                elif raw_txt.startswith("#fields"):
-                    cols = [
-                        c.strip()
-                        for c in raw_txt[len("#fields") :].strip().split(zeek_tsv_sep if zeek_tsv_sep != "\t" else None)
-                        if c.strip()
-                    ]
-                    if cols:
-                        zeek_tsv_fields = cols
-                elif raw_txt.startswith("#types"):
-                    t_cols = [
-                        c.strip()
-                        for c in raw_txt[len("#types") :].strip().split(zeek_tsv_sep if zeek_tsv_sep != "\t" else None)
-                        if c.strip()
-                    ]
-                    if t_cols:
-                        zeek_tsv_types = t_cols
+                if raw_txt.startswith("#"):
+                    (
+                        zeek_tsv_sep,
+                        zeek_tsv_set_sep,
+                        zeek_tsv_fields,
+                        zeek_tsv_types,
+                        zeek_tsv_stream,
+                    ) = _apply_zeek_tsv_header_line(
+                        raw_txt,
+                        zeek_tsv_sep,
+                        zeek_tsv_set_sep,
+                        zeek_tsv_fields,
+                        zeek_tsv_types,
+                        zeek_tsv_stream,
+                    )
                 event = _parse_zeek_tsv_record(
                     ref,
                     raw,
@@ -501,16 +555,17 @@ def iter_normalized_events(
                     last_syslog_ts = event.timestamp
             else:
                 event = parser(ref, raw)
-                if event.timestamp is not None and len(year_votes) < 256:
-                    try:
-                        yr = datetime.fromtimestamp(event.timestamp, tz=UTC).year
-                        if 2000 <= yr <= 2035:
-                            year_votes[yr] += 1
-                            inferred_year = year_votes.most_common(1)[0][0]
-                            if anchor_ts is None:
-                                anchor_ts = event.timestamp
-                    except (OverflowError, OSError, ValueError):
-                        pass
+            if parser is not parse_syslog_record and event.timestamp is not None and year_samples < 256:
+                try:
+                    yr = datetime.fromtimestamp(event.timestamp, tz=UTC).year
+                    if 2000 <= yr <= 2035:
+                        year_votes[yr] += 1
+                        year_samples += 1
+                        inferred_year = year_votes.most_common(1)[0][0]
+                        if anchor_ts is None:
+                            anchor_ts = event.timestamp
+                except (OverflowError, OSError, ValueError):
+                    pass
         except Exception as err:
             logger.warning("跳过解析异常记录 %s (%s:%d): %s", ref.physical_id, ref.filepath, ref.linenumber, err)
             continue

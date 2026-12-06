@@ -380,7 +380,7 @@ class ModelRouter:
         max_tokens_overrides: Sequence[int | None] | None = None,
     ) -> tuple[list[str | None], list[float]]:
         fitted: list[str | None] = list(panel)
-        budget = max(0.0, float(budget_cny))
+        budget = min(max(0.0, float(budget_cny)), self.client.budget.remaining_cny)
 
         def _slot_msgs(idx: int) -> list[dict[str, str]]:
             if idx < len(messages_by_slot):
@@ -542,7 +542,7 @@ class ModelRouter:
         last_outcome: CallOutcome | None = None
         last_resp: LLMResponse | None = None
 
-        max_attempts = 3 if allow_fallback else 1
+        max_attempts = 2 if allow_fallback else 1
         same_model_downgrades = 0
         cross_model_switches = 0
 
@@ -593,13 +593,14 @@ class ModelRouter:
             if not allow_fallback or attempt + 1 >= max_attempts:
                 break
             err_low = (outcome.error or "").lower()
-            if err_low == "scenario_budget_exhausted" and not self.client.budget.is_hard_fused():
+            if err_low in {"scenario_budget_exhausted", "global_budget_exhausted"} and not self.client.budget.is_hard_fused():
                 rem_scen_b = (
                     max(0.0, scenario_budget_remaining_cny - total_cost)
                     if scenario_budget_remaining_cny is not None
                     else self.client.budget.remaining_cny
                 )
-                if not is_flash_model(current_model) and rem_scen_b > 0.005:
+                rem_avail = min(rem_scen_b, self.client.budget.remaining_cny)
+                if not is_flash_model(current_model) and rem_avail > 0.005:
                     alt_flash = self.pick_fallback_model(
                         role,
                         current_model,
@@ -707,11 +708,12 @@ class ModelRouter:
             )
 
         rem_time = (deadline - time.monotonic()) if deadline is not None else self.client.budget.remaining_seconds
-        rem_budget = (
+        rem_scen_b = (
             max(0.0, scenario_budget_remaining_cny - total_cost)
             if scenario_budget_remaining_cny is not None
             else self.client.budget.remaining_cny
         )
+        rem_budget = min(rem_scen_b, self.client.budget.remaining_cny)
         if self.client.budget.is_hard_fused() or rem_time <= 18.0 or rem_budget <= 0.008:
             return StructuredCallResult(
                 ok=False,
@@ -727,14 +729,7 @@ class ModelRouter:
             (str(m.get("content", "")) for m in messages if m.get("role") == "system"),
             "",
         )
-        raw_user = next(
-            (str(m.get("content", "")) for m in reversed(messages) if m.get("role") != "system"),
-            "",
-        )
-        if len(raw_user) <= 6000:
-            user_ctx = raw_user
-        else:
-            user_ctx = raw_user[:2000] + "\n...\n" + raw_user[-4000:]
+        user_ctx = _build_repair_user_context(role, messages)
         constraint_hints: list[str] = []
         if valid_clusters:
             constraint_hints.append("Valid cluster IDs: " + ", ".join(sorted(valid_clusters)[:32]))
@@ -833,3 +828,40 @@ class ModelRouter:
             error=err_msg,
             cost_cny=total_cost,
         )
+
+
+def _truncate_repair_text(text: str, *, limit: int = 16000, head: int = 5000, tail: int = 11000) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:head] + "\n...\n" + text[-tail:]
+
+
+def _build_repair_user_context(role: str, messages: Sequence[dict[str, str]]) -> str:
+    user_msgs = [
+        str(m.get("content", ""))
+        for m in messages
+        if m.get("role") == "user" and str(m.get("content", "")).strip()
+    ]
+    if not user_msgs:
+        raw_user = next(
+            (str(m.get("content", "")) for m in reversed(messages) if m.get("role") != "system"),
+            "",
+        )
+        return _truncate_repair_text(raw_user)
+    if role.strip().lower() == "investigator" and len(user_msgs) >= 2:
+        first_user = user_msgs[0]
+        last_user = user_msgs[-1]
+        latest_tool = next((u for u in reversed(user_msgs) if "<TOOL_OUTPUT>" in u), "")
+        if latest_tool and latest_tool != last_user:
+            parts = [
+                _truncate_repair_text(first_user, limit=5000, head=3500, tail=1500),
+                _truncate_repair_text(latest_tool, limit=8000, head=2500, tail=5500),
+                _truncate_repair_text(last_user, limit=3000, head=1000, tail=2000),
+            ]
+        else:
+            parts = [
+                _truncate_repair_text(first_user, limit=5000, head=3500, tail=1500),
+                _truncate_repair_text(last_user, limit=11000, head=3500, tail=7500),
+            ]
+        return "\n\n".join(p for p in parts if p)
+    return _truncate_repair_text(user_msgs[-1])

@@ -73,6 +73,10 @@ _EXEC_BRIDGE_SKIP_CONTAINER_TYPES = frozenset({"WinSys:7045", "WinWMI:5861", "Wi
 _GENERIC_PERSIST_FILENAMES = frozenset(
     {"config.xml", "update.exe", "setup.exe", "index.html", "default.xml", "settings.json"}
 )
+_REMOTE_EXEC_BRIDGE_PARENTS = frozenset(
+    {"services.exe", "psexesvc.exe", "wmiprvse.exe", "wsmprovhost.exe", "sshd"}
+)
+_SYS_ACCOUNT_USERS = frozenset({"system", "root", "local service", "network service"})
 
 
 def attach_exec_pid_host_bridges(graph: ScenarioEntityGraph) -> None:
@@ -336,6 +340,7 @@ def apply_smb_ad_and_slow_session_bridges(
 
     seed_by_host_user: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
     seed_by_user: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
+    strong_seed_by_host: dict[str, list[tuple[float, str]]] = defaultdict(list)
     for pkey in seed_proc_keys:
         node = graph.procs[pkey]
         if path_basename(node.image) in _CONTAINER_NAMES:
@@ -345,7 +350,8 @@ def apply_smb_ad_and_slow_session_bridges(
             continue
         su = short_user(node.user)
         ts = node.create_ts if node.create_ts is not None else 0.0
-        if su and su not in {"system", "root", "local service", "network service"}:
+        strong_seed_by_host[node.host].append((ts, pkey))
+        if su and su not in _SYS_ACCOUNT_USERS:
             seed_by_host_user[(node.host, su)].append((ts, pkey))
             seed_by_user[su].append((ts, node.host, pkey))
 
@@ -471,6 +477,79 @@ def apply_smb_ad_and_slow_session_bridges(
                             }
                         )
 
+    for pid, ev in graph.events.items():
+        if ev.event_type != "WinSec:4648" or ev.timestamp is None:
+            continue
+        if pid not in graph.novelty_scores and pid not in graph.rule_hits_by_id:
+            continue
+        src_h = graph.resolve_host_name(ev.host)
+        if not src_h or graph.is_sensor_host(src_h):
+            continue
+        dst_h = graph.resolve_ip_host(ev.dst_ip, ev.timestamp) if ev.dst_ip else ""
+        if not dst_h:
+            raw_target = str(ev.extra.get("TargetServerName") or ev.domain or "").strip().lower()
+            if raw_target and raw_target not in {"-", "localhost", "127.0.0.1", "::1"}:
+                dst_h = graph.resolve_ip_host(raw_target, ev.timestamp) or graph.resolve_host_name(raw_target)
+        dst_h = graph.resolve_host_name(dst_h)
+        if not dst_h or dst_h == src_h or graph.is_sensor_host(dst_h):
+            continue
+        subj_su = short_user(str(ev.extra.get("subject_user") or ""))
+        targ_su = short_user(str(ev.extra.get("target_user") or ev.user or ""))
+        src_cands: list[tuple[int, float, str]] = []
+        for ts, pk in strong_seed_by_host.get(src_h, ()):
+            if not (-60.0 <= (ev.timestamp - ts) <= 180.0):
+                continue
+            pnode = graph.procs[pk]
+            psu = short_user(pnode.user)
+            if psu in _SYS_ACCOUNT_USERS and not (
+                pnode.has_novel_image or any(h.score >= 0.85 for h in pnode.rule_hits)
+            ):
+                continue
+            prio = 0 if (ev.pid and pnode.pid == ev.pid) else (1 if (subj_su and psu == subj_su) else 2)
+            src_cands.append((prio, abs(ev.timestamp - ts), pk))
+        dst_tight: list[tuple[int, float, str]] = []
+        dst_wide: list[tuple[float, str]] = []
+        for ts, pk in strong_seed_by_host.get(dst_h, ()):
+            delta = ts - ev.timestamp
+            if not (-10.0 <= delta <= 1800.0):
+                continue
+            dnode = graph.procs[pk]
+            dst_su = short_user(dnode.user)
+            dpbase = path_basename(dnode.parent_image)
+            user_match = bool(targ_su and dst_su == targ_su and targ_su not in _SYS_ACCOUNT_USERS)
+            remote_exec_match = dpbase in _REMOTE_EXEC_BRIDGE_PARENTS
+            if user_match:
+                dst_wide.append((abs(delta), pk))
+            if -10.0 <= delta <= 180.0 and (
+                user_match
+                or remote_exec_match
+                or (
+                    bool(targ_su and dst_su == targ_su)
+                    and (dnode.has_novel_image or any(h.score >= 0.85 for h in dnode.rule_hits))
+                )
+            ):
+                prio = 0 if user_match else (1 if remote_exec_match else 2)
+                dst_tight.append((prio, abs(delta), pk))
+        if src_cands and dst_tight:
+            src_cands.sort(key=lambda item: (item[0], item[1], item[2]))
+            dst_tight.sort(key=lambda item: (item[0], item[1], item[2]))
+            src_pk = src_cands[0][2]
+            dst_pk = dst_tight[0][2]
+            dsu.union(f"P:{src_pk}", f"P:{dst_pk}")
+            if pid not in graph.procs[src_pk].aux_ids and pid not in graph.procs[src_pk].action_ids:
+                graph.procs[src_pk].aux_ids.append(pid)
+                graph.procs[src_pk].rule_hits.extend(graph.rule_hits_by_id.get(pid, ()))
+            claimed_event_ids.add(pid)
+        if (src_cands and (dst_tight or dst_wide)) or (pid in graph.rule_hits_by_id and (src_cands or dst_tight)):
+            slow_links.append(
+                {
+                    "src_host": src_h,
+                    "dst_host": dst_h,
+                    "type": "explicit_cred_4648",
+                    "indicator": f"{src_h}->{dst_h}:{targ_su or 'cred'}",
+                }
+            )
+
     for (dst_h, src_ip), login_pids in graph.logins_by_host_src_ip.items():
         if graph.is_sensor_host(dst_h):
             continue
@@ -482,35 +561,105 @@ def apply_smb_ad_and_slow_session_bridges(
             if not src_h or src_h == dst_h or graph.is_sensor_host(src_h):
                 continue
             su = short_user(lev.user)
-            if not su or su in {"system", "root", "local service", "network service"}:
+            did_same_user_union = False
+            if su and su not in _SYS_ACCOUNT_USERS:
+                src_procs = [
+                    (ts, pk)
+                    for ts, pk in seed_by_host_user.get((src_h, su), ())
+                    if -60.0 <= (lev.timestamp - ts) <= 10800.0
+                ]
+                dst_procs = [
+                    (ts, pk)
+                    for ts, pk in seed_by_host_user.get((dst_h, su), ())
+                    if -30.0 <= (ts - lev.timestamp) <= 1800.0
+                ]
+                if src_procs and dst_procs:
+                    src_procs.sort(key=lambda x: abs(lev.timestamp - x[0]))
+                    dst_procs.sort(key=lambda x: abs(x[0] - lev.timestamp))
+                    src_ts, src_pk = src_procs[0]
+                    dst_ts, dst_pk = dst_procs[0]
+                    if abs(lev.timestamp - src_ts) <= 300.0 and abs(dst_ts - lev.timestamp) <= 300.0:
+                        dsu.union(f"P:{src_pk}", f"P:{dst_pk}")
+                        if lpid not in graph.procs[dst_pk].aux_ids:
+                            graph.procs[dst_pk].aux_ids.append(lpid)
+                        claimed_event_ids.add(lpid)
+                        did_same_user_union = True
+                    slow_links.append(
+                        {
+                            "src_host": src_h,
+                            "dst_host": dst_h,
+                            "type": "slow_session_lateral",
+                            "indicator": f"{src_h}->{dst_h}:{su}",
+                        }
+                    )
+            if did_same_user_union:
                 continue
-            src_procs = [
-                (ts, pk)
-                for ts, pk in seed_by_host_user.get((src_h, su), ())
-                if -60.0 <= (lev.timestamp - ts) <= 10800.0
-            ]
-            dst_procs = [
-                (ts, pk)
-                for ts, pk in seed_by_host_user.get((dst_h, su), ())
-                if -30.0 <= (ts - lev.timestamp) <= 1800.0
-            ]
-            if not src_procs or not dst_procs:
+            if su in {"anonymous logon", "anonymous"} or su.endswith("$"):
                 continue
-            src_procs.sort(key=lambda x: abs(lev.timestamp - x[0]))
-            dst_procs.sort(key=lambda x: abs(x[0] - lev.timestamp))
-            src_ts, src_pk = src_procs[0]
-            dst_ts, dst_pk = dst_procs[0]
-            if abs(lev.timestamp - src_ts) <= 300.0 and abs(dst_ts - lev.timestamp) <= 300.0:
+            login_has_rule = lpid in graph.rule_hits_by_id
+            login_has_signal = login_has_rule or lpid in graph.novelty_scores
+            src_tight: list[tuple[int, float, str]] = []
+            for ts, pk in strong_seed_by_host.get(src_h, ()):
+                if not (-60.0 <= (lev.timestamp - ts) <= 180.0):
+                    continue
+                snode = graph.procs[pk]
+                ssu = short_user(snode.user)
+                has_lat = any(h.rule_id.startswith("LATERAL_") for h in snode.rule_hits)
+                has_src_rule = has_lat or any(h.score >= 0.80 for h in snode.rule_hits)
+                if not (has_src_rule or login_has_rule):
+                    continue
+                if ssu in _SYS_ACCOUNT_USERS and not (
+                    has_lat or any(h.score >= 0.85 for h in snode.rule_hits)
+                ):
+                    continue
+                prio = 0 if has_lat else (1 if (su and ssu == su) else 2)
+                src_tight.append((prio, abs(lev.timestamp - ts), pk))
+            if not src_tight:
+                continue
+            dst_tight: list[tuple[int, float, str]] = []
+            for ts, pk in strong_seed_by_host.get(dst_h, ()):
+                if not (-10.0 <= (ts - lev.timestamp) <= 180.0):
+                    continue
+                dnode = graph.procs[pk]
+                dpbase = path_basename(dnode.parent_image)
+                dsu_name = short_user(dnode.user)
+                dst_has_rule = any(h.score >= 0.78 for h in dnode.rule_hits)
+                is_remote_parent = dpbase in _REMOTE_EXEC_BRIDGE_PARENTS and (
+                    dst_has_rule
+                    or (
+                        dnode.has_novel_image
+                        and dpbase != "services.exe"
+                    )
+                    or (
+                        dnode.has_novel_image
+                        and dpbase == "services.exe"
+                        and not dnode.image_path.replace("\\", "/").lower().startswith("c:/program files/")
+                    )
+                )
+                is_high_same_user = (
+                    bool(su and dsu_name == su)
+                    and login_has_signal
+                    and (dnode.has_novel_image or any(h.score >= 0.85 for h in dnode.rule_hits))
+                )
+                if is_remote_parent or is_high_same_user:
+                    prio = 0 if is_remote_parent else 1
+                    dst_tight.append((prio, abs(ts - lev.timestamp), pk))
+            if dst_tight:
+                src_tight.sort(key=lambda item: (item[0], item[1], item[2]))
+                dst_tight.sort(key=lambda item: (item[0], item[1], item[2]))
+                src_pk = src_tight[0][2]
+                dst_pk = dst_tight[0][2]
                 dsu.union(f"P:{src_pk}", f"P:{dst_pk}")
                 if lpid not in graph.procs[dst_pk].aux_ids:
                     graph.procs[dst_pk].aux_ids.append(lpid)
-            slow_links.append(
-                {
-                    "src_host": src_h,
-                    "dst_host": dst_h,
-                    "type": "slow_session_lateral",
-                    "indicator": f"{src_h}->{dst_h}:{su}",
-                }
-            )
+                claimed_event_ids.add(lpid)
+                slow_links.append(
+                    {
+                        "src_host": src_h,
+                        "dst_host": dst_h,
+                        "type": "cred_switch_lateral",
+                        "indicator": f"{src_h}->{dst_h}:{su or 'remote'}",
+                    }
+                )
 
     return slow_links

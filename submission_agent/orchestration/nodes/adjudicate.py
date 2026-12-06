@@ -5,23 +5,22 @@ import time
 from collections import Counter
 from typing import Any
 
-from submission_agent.context.assembler import (
-    build_adjudicator_bundle,
-    build_auto_baseline_summary,
-)
+from submission_agent.context.assembler import build_adjudicator_bundle_with_visibility
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
-from submission_agent.env.models import cluster_core_ids
+from submission_agent.env.models import CONTAINER_BASENAMES, cluster_core_ids
 from submission_agent.env.witness_extractor import cap_physical_ids, is_security_sensitive_registry
 from submission_agent.llm.router import is_flash_model, model_family
 from submission_agent.llm.structured import normalize_verdict
 from submission_agent.orchestration.cluster_selection import (
+    collect_audit_clusters,
     find_companion_clusters,
+    get_or_build_baseline_stats,
     is_corroborated_deterministic_stage,
     is_overlapping_same_host_newbin_stage,
     run_parallel_slots,
 )
 from submission_agent.orchestration.state import InvestigationProposal, InvestigationState
-from submission_agent.schema import ScenarioPrediction, ip_class
+from submission_agent.schema import ScenarioPrediction, ip_class, path_basename
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.orchestration.adjudicate")
@@ -30,6 +29,123 @@ _SPRAWL_CORE_STEP_TYPES = frozenset(
     {"WinSec:4625", "Sysmon:13", "WinSec:4697", "WinSec:4698", "WinSec:4769"}
 )
 _FILE_DROP_TYPES = frozenset({"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE"})
+_PROC_CREATE_TYPES = frozenset({"eCAR:PROCESS:CREATE", "Sysmon:1", "WinSec:4688"})
+_STARTUP_DLL_TYPES = frozenset({"eCAR:MODULE:LOAD", "Sysmon:7"})
+_OVERFLOW_AUTH_TYPES = frozenset(
+    {
+        "WinSec:4624",
+        "WinSec:4625",
+        "WinSec:4648",
+        "WinSec:4768",
+        "WinSec:4769",
+        "WinSec:4776",
+        "eCAR:USER_SESSION:LOGIN",
+        "WinTS:1149",
+        "WinTS:21",
+        "WinTS:24",
+        "WinTS:25",
+    }
+)
+
+
+def _is_container_basename(image_path: str) -> bool:
+    return path_basename(image_path) in CONTAINER_BASENAMES
+
+
+def _resolved_host(graph: ScenarioEntityGraph, raw_host: str) -> str:
+    return graph.resolve_host_name(raw_host) or (raw_host or "").strip().lower()
+
+
+def _identify_excluded_processes(
+    graph: ScenarioEntityGraph,
+    clusters: list[EntityCluster],
+    excluded_pids: set[str],
+) -> tuple[set[str], dict[tuple[str, str], float | None]]:
+    excluded_proc_keys: set[str] = set()
+    excluded_host_pids: dict[tuple[str, str], float | None] = {}
+    if not excluded_pids:
+        return excluded_proc_keys, excluded_host_pids
+    for epid in excluded_pids:
+        ev = graph.events.get(epid)
+        if ev is None or ev.event_type not in _PROC_CREATE_TYPES:
+            continue
+        if _is_container_basename(ev.image_path):
+            continue
+        h_k = _resolved_host(graph, ev.host)
+        p_k = str(ev.pid or "").strip()
+        if h_k and p_k:
+            hk = (h_k, p_k)
+            prev_ts = excluded_host_pids.get(hk)
+            if hk not in excluded_host_pids or (
+                ev.timestamp is not None and (prev_ts is None or ev.timestamp < prev_ts)
+            ):
+                excluded_host_pids[hk] = ev.timestamp
+    for c in clusters:
+        for pkey in c.process_keys:
+            node = graph.procs.get(pkey)
+            if node is None or _is_container_basename(node.image):
+                continue
+            if any(cid in excluded_pids for cid in node.create_ids):
+                excluded_proc_keys.add(pkey)
+                h_k = _resolved_host(graph, node.host)
+                p_k = str(node.pid or "").strip()
+                if h_k and p_k:
+                    hk = (h_k, p_k)
+                    prev_ts = excluded_host_pids.get(hk)
+                    if hk not in excluded_host_pids or (
+                        node.create_ts is not None and (prev_ts is None or node.create_ts < prev_ts)
+                    ):
+                        excluded_host_pids[hk] = node.create_ts
+    return excluded_proc_keys, excluded_host_pids
+
+
+def _cascade_bystander_exclusions(
+    graph: ScenarioEntityGraph,
+    kept_clusters: list[EntityCluster],
+    voted_excl_pids: set[str],
+) -> set[str]:
+    if not voted_excl_pids or not kept_clusters:
+        return set(voted_excl_pids)
+    excl_proc_keys, excl_host_pids = _identify_excluded_processes(graph, kept_clusters, voted_excl_pids)
+    if not excl_proc_keys and not excl_host_pids:
+        return set(voted_excl_pids)
+
+    proc_dep_pids: set[str] = set()
+    for pkey in excl_proc_keys:
+        node = graph.procs.get(pkey)
+        if node is None:
+            continue
+        proc_dep_pids.update(node.create_ids)
+        proc_dep_pids.update(node.term_ids)
+        proc_dep_pids.update(node.action_ids)
+        proc_dep_pids.update(node.aux_ids)
+        proc_dep_pids.update(mev.physical_id for mev in node.module_events)
+        proc_dep_pids.update(fev.physical_id for fev in node.flow_events)
+
+    cascaded = set(voted_excl_pids)
+    for c in kept_clusters:
+        for pid in c.event_ids:
+            if pid in cascaded:
+                continue
+            hits = graph.rule_hits_by_id.get(pid, ())
+            if hits and max(h.score for h in hits) >= 0.85:
+                continue
+            if pid in proc_dep_pids:
+                cascaded.add(pid)
+                continue
+            ev = graph.events.get(pid)
+            if ev is None:
+                continue
+            p_k = str(ev.pid or "").strip()
+            if not p_k:
+                continue
+            hk = (_resolved_host(graph, ev.host), p_k)
+            if hk not in excl_host_pids:
+                continue
+            ref_ts = excl_host_pids[hk]
+            if ref_ts is None or ev.timestamp is None or ev.timestamp >= ref_ts - 5.0:
+                cascaded.add(pid)
+    return cascaded
 
 
 def _cluster_has_core_step_signal(graph: ScenarioEntityGraph, cluster: EntityCluster) -> bool:
@@ -49,7 +165,11 @@ def _cluster_has_core_step_signal(graph: ScenarioEntityGraph, cluster: EntityClu
 def _collect_protected_lifecycle_ids(
     graph: ScenarioEntityGraph,
     clusters: list[EntityCluster],
+    *,
+    excluded_pids: set[str] | None = None,
 ) -> set[str]:
+    excl_set = excluded_pids or set()
+    excluded_proc_keys, excluded_host_pids = _identify_excluded_processes(graph, clusters, excl_set)
     protected: set[str] = set()
     for c in clusters:
         c_core = cluster_core_ids(c)
@@ -58,21 +178,44 @@ def _collect_protected_lifecycle_ids(
             node = graph.procs.get(pkey)
             if node is None:
                 continue
-            has_strong = node.has_novel_image or any(h.score >= 0.85 for h in node.rule_hits)
-            if not has_strong:
+            if pkey in excluded_proc_keys:
                 continue
-            protected.update(node.create_ids)
-            protected.update(node.term_ids)
-            if node.has_novel_image:
-                drops = [
-                    aid
-                    for aid in node.action_ids
-                    if aid in c_core_set
-                    and (aev := graph.events.get(aid)) is not None
-                    and aev.event_type in _FILE_DROP_TYPES
-                ]
-                if 0 < len(drops) <= 3:
-                    protected.update(drops)
+            n_pid = str(node.pid or "").strip()
+            if n_pid and (_resolved_host(graph, node.host), n_pid) in excluded_host_pids:
+                continue
+            has_strong = node.has_novel_image or any(h.score >= 0.85 for h in node.rule_hits)
+            is_confirmed_attack_proc = has_strong or node.is_create_seed
+            if has_strong:
+                protected.update(node.create_ids)
+                protected.update(node.term_ids)
+                if node.has_novel_image:
+                    drops = [
+                        aid
+                        for aid in node.action_ids
+                        if aid in c_core_set
+                        and (aev := graph.events.get(aid)) is not None
+                        and aev.event_type in _FILE_DROP_TYPES
+                    ]
+                    if 0 < len(drops) <= 3:
+                        protected.update(drops)
+            if is_confirmed_attack_proc and not _is_container_basename(node.image):
+                base_ts = node.create_ts
+                if base_ts is None:
+                    c_ts = [
+                        graph.events[cid].timestamp
+                        for cid in node.create_ids
+                        if cid in graph.events and graph.events[cid].timestamp is not None
+                    ]
+                    base_ts = min(c_ts) if c_ts else None
+                if base_ts is not None:
+                    for mev in node.module_events:
+                        if (
+                            mev.physical_id in c_core_set
+                            and mev.event_type in _STARTUP_DLL_TYPES
+                            and mev.timestamp is not None
+                            and -0.5 <= (mev.timestamp - base_ts) <= 2.0
+                        ):
+                            protected.add(mev.physical_id)
         if c.has_novel_image and 0 < len(c.login_ids) + len(c.ancestor_ids) <= 8:
             has_linux_session = any(
                 (ev := graph.events.get(lid)) is not None
@@ -90,13 +233,18 @@ def _collect_protected_lifecycle_ids(
             if ev is None:
                 continue
             hits = graph.rule_hits_by_id.get(pid, ())
-            if hits and max(h.score for h in hits) >= 0.85:
+            max_h = max((h.score for h in hits), default=0.0)
+            ev_pid = str(ev.pid or "").strip()
+            in_excl_proc = bool(ev_pid and (_resolved_host(graph, ev.host), ev_pid) in excluded_host_pids)
+            if max_h >= 0.85:
                 strong_rule_pids.append(pid)
+            if in_excl_proc and max_h < 0.85:
+                continue
             if ev.event_type == "Sysmon:13" and (hits or is_security_sensitive_registry(ev.target_path)):
                 reg13_pids.append(pid)
             elif ev.event_type == "WinSec:4625":
                 auth4625_pids.append(pid)
-            elif ev.event_type.startswith("zeek:") and hits and max(h.score for h in hits) >= 0.85:
+            elif ev.event_type.startswith("zeek:") and max_h >= 0.85:
                 protected.add(pid)
         if 0 < len(reg13_pids) <= 3:
             protected.update(reg13_pids)
@@ -187,11 +335,10 @@ def _run_adjudicator_vote(
             )
         return _fallback_on_unrun("skipped_budget")
 
-    baseline_stats = build_auto_baseline_summary(
-        graph=graph,
-        toolbox=toolbox,
-        confirmed_clusters=proposal.confirmed_clusters,
-        extra_pids=proposal.extra_pids,
+    baseline_stats = get_or_build_baseline_stats(
+        state,
+        proposal.confirmed_clusters,
+        proposal.extra_pids,
         max_entities=8,
     )
     challenge_parts: list[str] = []
@@ -202,9 +349,11 @@ def _run_adjudicator_vote(
             challenge_parts.append(
                 f"verdict={state.challenge.verdict} conflict={state.challenge.conflict} model={state.challenge.model}"
             )
-        if state.challenge.confirmed_cids:
+        if state.challenge.confirmed_cids and "confirmed_clusters=" not in state.challenge.summary:
             challenge_parts.append(f"confirmed_clusters={state.challenge.confirmed_cids}")
-        if state.challenge.exclude_pids:
+        if state.challenge_rejected_cids and "rejected_clusters=" not in state.challenge.summary:
+            challenge_parts.append(f"rejected_clusters={state.challenge_rejected_cids}")
+        if state.challenge.exclude_pids and "suggested_exclude_aliases=" not in state.challenge.summary:
             excl_al = [
                 basket.pid_to_alias[p]
                 for p in sorted(state.challenge.exclude_pids)
@@ -215,7 +364,13 @@ def _run_adjudicator_vote(
         for obj in state.challenge.objections:
             challenge_parts.append(f"- {obj}")
     primary_only_cids = {c.cluster_id for c in primary_only_clusters}
-    msgs, has_weak_anchor_only = build_adjudicator_bundle(
+    triage_note = (
+        f"First-pass triage voted {state.triage.attack_votes}/{state.triage.total_valid} attack "
+        f"({state.triage.benign_votes} benign); weigh enterprise baseline carefully before confirming attack."
+        if state.triage.total_valid >= 2 and state.triage.benign_votes > state.triage.attack_votes
+        else ""
+    )
+    msgs, has_weak_anchor_only, visible_pids = build_adjudicator_bundle_with_visibility(
         graph=graph,
         basket=basket,
         confirmed_clusters=proposal.confirmed_clusters,
@@ -230,8 +385,10 @@ def _run_adjudicator_vote(
         baseline_stats=baseline_stats,
         challenge_summary="\n".join(challenge_parts),
         triage_dissent=(state.triage.benign_votes >= 1),
-        max_events=min(state.max_events, 150),
+        triage_note=triage_note,
+        max_events=min(state.max_events, 180),
     )
+    state.visible_adjudicator_pids = set(visible_pids)
 
     effective_strict = strict_attack_majority
 
@@ -257,7 +414,7 @@ def _run_adjudicator_vote(
         "adjudicator",
         raw_panel,
         [msgs] * len(raw_panel),
-        budget_cny=state.remaining_budget(),
+        budget_cny=min(state.remaining_budget(), router.client.budget.remaining_cny),
     )
     active_slots: list[tuple[str, float]] = []
     for mdl, est_c in zip(fitted_panel, fitted_costs, strict=False):
@@ -383,11 +540,13 @@ def _run_adjudicator_vote(
         len(attack_cluster_sets) >= 2
         and any(cs != attack_cluster_sets[0] for cs in attack_cluster_sets[1:])
     )
+    challenge_conflict_flag = state.challenge.conflict or state.challenge_verdict_conflict
     has_verdict_split = len(parsed_primary) >= 2 and len({p[0] for p in parsed_primary}) > 1
+    is_1v1_split = len(parsed_primary) == 2 and has_verdict_split
     has_disagreement = (
         has_verdict_split
         or has_no_cluster_intersection
-        or (state.challenge.conflict and has_any_cluster_diff)
+        or (challenge_conflict_flag and has_any_cluster_diff)
     )
     same_family_degraded = len(valid_known_fams) >= 2 and len(set(valid_known_fams)) < 2
     if primary_count >= 3:
@@ -398,7 +557,7 @@ def _run_adjudicator_vote(
         )
 
     rescue_ran = False
-    tb_min_rem_s = 30.0 if len(parsed_primary) < 2 else 55.0
+    tb_min_rem_s = 30.0 if (len(parsed_primary) < 2 or is_1v1_split) else 55.0
     if need_rescue and state.remaining_seconds() >= tb_min_rem_s and state.remaining_budget() >= 0.025:
         used_valid_fams = set(valid_known_fams)
         tb_strong = state.tier == 1 and state.remaining_budget() >= 0.20
@@ -422,7 +581,7 @@ def _run_adjudicator_vote(
                 "adjudicator",
                 tb_panel,
                 [msgs],
-                budget_cny=state.remaining_budget(),
+                budget_cny=min(state.remaining_budget(), router.client.budget.remaining_cny),
             )
             tb_model = tb_fitted[0] if tb_fitted else None
             if tb_model:
@@ -481,7 +640,10 @@ def _run_adjudicator_vote(
         else:
             veto_benign = not (attack_votes == 1 and max_attack_conf >= 0.85)
     elif v_valid >= 2:
-        veto_benign = benign_votes >= math.ceil(v_valid * 2 / 3)
+        if v_valid == 2 and attack_votes == 1 and benign_votes == 1 and has_weak_anchor_only:
+            veto_benign = True
+        else:
+            veto_benign = benign_votes >= math.ceil(v_valid * 2 / 3)
     else:
         strong_primary = any(
             c.max_rule_score >= 0.90 and (c.has_novel_image or len(c.modalities) >= 2)
@@ -534,13 +696,16 @@ def _run_adjudicator_vote(
         if votes >= comp_keep_thresh or (is_det_anchor and votes >= det_anchor_thresh):
             kept_clusters.append(c)
 
-    if kept_clusters and not state.challenge.conflict:
+    if kept_clusters and not challenge_conflict_flag:
         kept_id_set = {c.cluster_id for c in kept_clusters}
         for c in proposal.confirmed_clusters:
             if c.cluster_id in kept_id_set:
                 continue
             unanimously_rejected = v_valid >= 2 and cluster_keep_votes[c.cluster_id] == 0
-            allow_newbin = is_overlapping_same_host_newbin_stage(graph, c, kept_clusters)
+            allow_newbin = (
+                not unanimously_rejected
+                and is_overlapping_same_host_newbin_stage(graph, c, kept_clusters)
+            )
             allow_det = (
                 c.cluster_id in det_anchor_set
                 and not unanimously_rejected
@@ -570,6 +735,7 @@ def _run_adjudicator_vote(
         for pid in state.challenge.exclude_pids:
             if exclude_event_votes.get(pid, 0) >= 1:
                 voted_excl_pids.add(pid)
+    voted_excl_pids = _cascade_bystander_exclusions(graph, kept_clusters, voted_excl_pids)
 
     kept_cids = {c.cluster_id for c in kept_clusters}
     kept_cluster_pids = {pid for c in kept_clusters for pid in cluster_core_ids(c)}
@@ -689,6 +855,7 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
             force_vote=True,
             companion_cids=dispute_comp_cids,
             strict_attack_majority=True,
+            require_unanimous_attack=(prop.tool_turns >= 1 and not has_high_rule_strong),
         )
         adj_meta = {**adj_meta, "benign_disputed": True}
         clean_summary = (
@@ -708,54 +875,38 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
         prop = resolved_prop
         state.proposal = resolved_prop
     else:
-        ver_prop = prop
-        comp_cids: set[str] = set()
-        det_anchor_cids: set[str] = set()
-        extra_audit_clusters: list[EntityCluster] = []
-        existing_cids = {c.cluster_id for c in prop.confirmed_clusters}
-        if any(c.max_rule_score >= 0.85 for c in prop.confirmed_clusters):
-            for c in find_companion_clusters(graph, prop.confirmed_clusters):
-                if c.cluster_id not in existing_cids:
-                    existing_cids.add(c.cluster_id)
-                    extra_audit_clusters.append(c)
-                    comp_cids.add(c.cluster_id)
-        for dc in state.deterministic_clusters:
-            if dc.cadence_tag == "PERIODIC_BG":
-                continue
-            distinct_rules = len({h.rule_id for h in dc.rule_hits})
-            is_sensor_recon = (
-                dc.max_rule_score >= 0.83
-                and bool(dc.hosts)
-                and all(graph.is_sensor_host(h) for h in dc.hosts)
-                and any(h.rule_id == "RECON_NET_SCAN_BURST" for h in dc.rule_hits)
-            )
-            if dc.max_rule_score >= 0.85 or distinct_rules >= 2 or is_sensor_recon:
-                det_anchor_cids.add(dc.cluster_id)
-                if dc.cluster_id not in existing_cids:
-                    existing_cids.add(dc.cluster_id)
-                    extra_audit_clusters.append(dc)
-                    comp_cids.add(dc.cluster_id)
-        if extra_audit_clusters:
-            basket.register_visible_clusters([c.cluster_id for c in extra_audit_clusters], is_initial=False)
-            comp_pids = {pid for c in extra_audit_clusters for pid in c.event_ids}
-            ver_prop = InvestigationProposal(
-                verdict=prop.verdict,
-                confirmed_clusters=list(prop.confirmed_clusters) + extra_audit_clusters,
-                extra_pids=list(prop.extra_pids),
-                excluded_pids=prop.excluded_pids - comp_pids,
-                attack_summary=prop.attack_summary,
-                confidence=prop.confidence,
-                tool_turns=prop.tool_turns,
-                from_triage_fallback=prop.from_triage_fallback,
-                draft_tactics=list(prop.draft_tactics),
-            )
+        audit_clusters, comp_cids, det_anchor_cids, adj_excl = collect_audit_clusters(
+            state,
+            prop.confirmed_clusters,
+            prop.excluded_pids,
+        )
+        ver_prop = InvestigationProposal(
+            verdict=prop.verdict,
+            confirmed_clusters=audit_clusters,
+            extra_pids=list(prop.extra_pids),
+            excluded_pids=adj_excl,
+            attack_summary=prop.attack_summary,
+            confidence=prop.confidence,
+            tool_turns=prop.tool_turns,
+            from_triage_fallback=prop.from_triage_fallback,
+            draft_tactics=list(prop.draft_tactics),
+        )
+        triage_majority_benign = (
+            state.triage.total_valid >= 2 and state.triage.benign_votes > state.triage.attack_votes
+        )
+        triage_unanimous_benign = state.triage.total_valid >= 3 and state.triage.attack_votes == 0
+        has_hard_det_anchor = any(
+            c.max_rule_score >= 0.90 and c.cadence_tag != "PERIODIC_BG"
+            for c in state.deterministic_clusters
+        )
         final_clusters, final_extra, final_excluded, adj_meta = _run_adjudicator_vote(
             state,
             ver_prop,
-            force_vote=state.blindspot_escalated,
+            force_vote=(state.blindspot_escalated or triage_majority_benign),
             companion_cids=comp_cids,
             det_anchor_cids=det_anchor_cids,
-            strict_attack_majority=state.blindspot_escalated,
+            strict_attack_majority=(state.blindspot_escalated or triage_majority_benign),
+            require_unanimous_attack=(triage_unanimous_benign and not has_hard_det_anchor),
         )
 
     state.adjudicate_meta = adj_meta
@@ -787,22 +938,77 @@ def adjudicate_node(state: InvestigationState) -> InvestigationState:
     )
     expanded_extra = [pid for pid in expanded_extra if pid not in final_excluded]
 
-    protected_pids = _collect_protected_lifecycle_ids(graph, final_clusters)
+    protected_pids = _collect_protected_lifecycle_ids(
+        graph,
+        final_clusters,
+        excluded_pids=final_excluded,
+    )
     effective_excluded = final_excluded - protected_pids
+
+    visible_set = state.visible_adjudicator_pids
+    confirmed_proc_keys: set[str] = set()
+    confirmed_host_pids: set[tuple[str, str]] = set()
+    if visible_set:
+        visible_confirmed = visible_set - effective_excluded
+        for c in final_clusters:
+            for pkey in c.process_keys:
+                node = graph.procs.get(pkey)
+                if node is None:
+                    continue
+                if node.has_novel_image or any(cid in visible_confirmed for cid in node.create_ids):
+                    confirmed_proc_keys.add(pkey)
+                    npid = str(node.pid or "").strip()
+                    if npid:
+                        confirmed_host_pids.add((_resolved_host(graph, node.host), npid))
+        for vpid in visible_confirmed:
+            vev = graph.events.get(vpid)
+            if vev is not None and vev.event_type in _PROC_CREATE_TYPES:
+                v_npid = str(vev.pid or "").strip()
+                if v_npid:
+                    confirmed_host_pids.add((_resolved_host(graph, vev.host), v_npid))
 
     all_confirmed_ids: list[str] = []
     seen_all: set[str] = set()
     explicit_include = set(expanded_extra)
+    overflow_filtered: set[str] = set()
     for c in final_clusters:
         src_ids = cluster_core_ids(c)
+        c_logins = set(c.login_ids)
         for pid in src_ids:
-            if pid not in effective_excluded and pid not in seen_all:
-                seen_all.add(pid)
-                all_confirmed_ids.append(pid)
+            if pid in effective_excluded or pid in seen_all:
+                continue
+            if visible_set and pid not in visible_set and pid not in explicit_include:
+                ev = graph.events.get(pid)
+                pkey = toolbox.pid_to_proc_key.get(pid, "")
+                ev_npid = str(ev.pid or "").strip() if ev is not None else ""
+                is_skeleton_overflow = (
+                    pid in graph.rule_hits_by_id
+                    or pid in graph.novel_image_ids
+                    or pid in c_logins
+                    or (pkey and pkey in confirmed_proc_keys)
+                    or (ev is not None and bool(ev_npid) and (_resolved_host(graph, ev.host), ev_npid) in confirmed_host_pids)
+                    or (
+                        ev is not None
+                        and (
+                            ev.event_type in _OVERFLOW_AUTH_TYPES
+                            or (ev.source_type == "syslog" and ev.action.lower() == "sshd")
+                            or is_security_sensitive_registry(ev.target_path)
+                            or ip_class(ev.dst_ip) == "ext"
+                            or ip_class(ev.src_ip) == "ext"
+                        )
+                    )
+                )
+                if not is_skeleton_overflow:
+                    overflow_filtered.add(pid)
+                    continue
+            seen_all.add(pid)
+            all_confirmed_ids.append(pid)
         for pid in c.ambient_ids:
             if pid in explicit_include and pid not in effective_excluded and pid not in seen_all:
                 seen_all.add(pid)
                 all_confirmed_ids.append(pid)
+    if overflow_filtered:
+        effective_excluded = effective_excluded | overflow_filtered
     for pid in expanded_extra:
         if pid not in effective_excluded and pid not in seen_all:
             seen_all.add(pid)

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from submission_agent.env.models import cluster_core_ids
 from submission_agent.tools.basket import EvidenceBasket
 
 _SHOWN_ALIAS_RE = re.compile(r"(?:\[E(\d+)\]|(?:^|\n)\s*E(\d+)\s*\|)")
@@ -169,9 +170,11 @@ class ToolRegistry:
                     if c_obj is None:
                         self.basket.inspected_cluster_ids.discard(cid)
                         continue
-                    shown_cnt = len(shown_pids & set(c_obj.event_ids))
-                    min_needed = min(6, len(c_obj.event_ids))
-                    if c_obj.event_ids and shown_cnt < min_needed:
+                    core_ids = cluster_core_ids(c_obj) or list(c_obj.event_ids)
+                    if not core_ids:
+                        continue
+                    shown_cnt = len(shown_pids & set(core_ids))
+                    if shown_cnt < len(core_ids) and (shown_cnt / len(core_ids)) < 0.70:
                         self.basket.inspected_cluster_ids.discard(cid)
                 out_text = shown_prefix + "\n  ... [truncated at batch char limit]"
             elif not handler_failed:

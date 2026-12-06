@@ -35,6 +35,23 @@ logger = get_logger("aptagent.app.runner")
 _PROCESS_GRAPH_MIN_INDEX_BYTES = 1_000_000
 
 
+def _has_any_prediction_ids(prediction: dict[str, Any]) -> bool:
+    return bool(prediction.get("physical_id_set")) or bool(prediction.get("ta_physical_ids"))
+
+
+def _collect_prediction_ids(prediction: dict[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    raw_phys = prediction.get("physical_id_set")
+    if isinstance(raw_phys, list):
+        ids.update(str(x) for x in raw_phys if isinstance(x, str))
+    raw_tas = prediction.get("ta_physical_ids")
+    if isinstance(raw_tas, dict):
+        for ev_list in raw_tas.values():
+            if isinstance(ev_list, list):
+                ids.update(str(x) for x in ev_list if isinstance(x, str))
+    return ids
+
+
 def _build_graph_worker(
     args: tuple[str, str, str, CrossScenarioBaseline, float],
 ) -> tuple[ScenarioEntityGraph, float]:
@@ -89,9 +106,10 @@ def _fallback_deterministic(
         cross_scenario_baseline=baseline,
     )
     result, _ = run_scenario_workflow(ctx)
-    valid_ids = load_valid_id_set(index_path)
+    raw_pred = result.to_submission_dict()
+    valid_ids = load_valid_id_set(index_path) if _has_any_prediction_ids(raw_pred) else set()
     cleaned = sanitize_prediction(
-        result.to_submission_dict(),
+        raw_pred,
         valid_ids=valid_ids,
         ta_evidence_limit=ta_limit,
     )
@@ -144,7 +162,7 @@ def run_scenarios(
             timeout_seconds=float(cfg.llm.get("timeout_seconds", 120.0)),
             high_effort_timeout_seconds=float(cfg.llm.get("high_effort_timeout_seconds", 210.0)),
             max_retries=int(cfg.llm.get("max_retries", 2)),
-            max_inflight_requests=int(cfg.llm.get("max_inflight_requests", 8)),
+            max_inflight_requests=int(cfg.llm.get("max_inflight_requests", 12)),
         )
         logger.info(
             "LLM enabled: models=%s max_budget=%.2f CNY (effective=%.2f hard=%.2f) scenarios=%d workers=%d",
@@ -218,8 +236,14 @@ def run_scenarios(
     unstarted_counter = total
     active_allocs: dict[str, float] = {}
     checkpoints: dict[str, dict[str, Any]] = {}
+    verified_predictions: dict[str, dict[str, Any]] = {}
+    verified_valid_ids: dict[str, set[str]] = {}
     failures = 0
     run_meta: dict[str, dict[str, Any]] = {}
+
+    def _get_remaining_scenarios() -> int:
+        with state_lock:
+            return max(1, remaining_counter)
 
     def _estimate_graph_complexity_weight(prebuilt: ScenarioEntityGraph | None) -> float:
         if prebuilt is None:
@@ -255,6 +279,14 @@ def run_scenarios(
         allocated = False
         remaining = 1
         pre_valid_ids: set[str] | None = None
+
+        def _get_valid_ids_for_pred(pred_dict: dict[str, Any]) -> set[str]:
+            nonlocal pre_valid_ids
+            if not _has_any_prediction_ids(pred_dict):
+                return set()
+            if pre_valid_ids is None:
+                pre_valid_ids = load_valid_id_set(index_path)
+            return pre_valid_ids
         try:
             with state_lock:
                 remaining_preview = max(1, remaining_counter)
@@ -321,13 +353,14 @@ def run_scenarios(
                         ta_limit=ta_limit,
                         max_physical_ids=max_physical_ids,
                     )
-                    pre_valid_ids = load_valid_id_set(index_path)
+                    pre_raw = pre_pred.to_submission_dict()
+                    pre_vids = _get_valid_ids_for_pred(pre_raw)
                     pre_cleaned = sanitize_prediction(
-                        pre_pred.to_submission_dict(),
-                        valid_ids=pre_valid_ids,
+                        pre_raw,
+                        valid_ids=pre_vids,
                         ta_evidence_limit=ta_limit,
                     )
-                    validate_prediction(pre_cleaned, valid_ids=pre_valid_ids, ta_evidence_limit=ta_limit)
+                    validate_prediction(pre_cleaned, valid_ids=pre_vids, ta_evidence_limit=ta_limit)
                     write_prediction_atomic(target_dir / "predict.json", pre_cleaned)
                     pre_checkpoint_pred = pre_pred
                     with state_lock:
@@ -383,6 +416,7 @@ def run_scenarios(
                 prebuilt_graph=prebuilt_graph,
                 prebuilt_graph_seconds=prebuilt_graph_s,
                 checkpoint_prediction=pre_checkpoint_pred,
+                remaining_scenarios_fn=_get_remaining_scenarios,
             )
             result, _ = run_scenario_workflow(ctx)
             try:
@@ -400,9 +434,10 @@ def run_scenarios(
                     "submitted_ta": 0,
                     "submitted_ids": 0,
                 }
-            valid_ids = pre_valid_ids if pre_valid_ids is not None else load_valid_id_set(index_path)
+            raw_pred = result.to_submission_dict()
+            valid_ids = _get_valid_ids_for_pred(raw_pred)
             cleaned = sanitize_prediction(
-                result.to_submission_dict(),
+                raw_pred,
                 valid_ids=valid_ids,
                 ta_evidence_limit=ta_limit,
             )
@@ -410,6 +445,8 @@ def run_scenarios(
             write_prediction_atomic(target_dir / "predict.json", cleaned)
             with state_lock:
                 checkpoints[name] = cleaned
+                verified_predictions[name] = cleaned
+                verified_valid_ids[name] = _collect_prediction_ids(cleaned)
             meta = {
                 **result.metadata,
                 "submitted_ta": len(cleaned["ta_physical_ids"]),
@@ -422,9 +459,10 @@ def run_scenarios(
             has_checkpoint = False
             if ctx is not None and ctx.checkpoint_prediction is not None:
                 with contextlib.suppress(Exception):
-                    valid_ids = pre_valid_ids if pre_valid_ids is not None else load_valid_id_set(index_path)
+                    ckpt_raw = ctx.checkpoint_prediction.to_submission_dict()
+                    valid_ids = _get_valid_ids_for_pred(ckpt_raw)
                     cand = sanitize_prediction(
-                        ctx.checkpoint_prediction.to_submission_dict(),
+                        ckpt_raw,
                         valid_ids=valid_ids,
                         ta_evidence_limit=ta_limit,
                     )
@@ -436,7 +474,7 @@ def run_scenarios(
                     existing_ckpt = checkpoints.get(name)
                 if isinstance(existing_ckpt, dict):
                     try:
-                        valid_ids = pre_valid_ids if pre_valid_ids is not None else load_valid_id_set(index_path)
+                        valid_ids = _get_valid_ids_for_pred(existing_ckpt)
                         cand = sanitize_prediction(
                             existing_ckpt,
                             valid_ids=valid_ids,
@@ -517,11 +555,33 @@ def run_scenarios(
             else:
                 graph_pool.shutdown(wait=True, cancel_futures=False)
 
-    verified_all = verify_and_repair_predictions(
-        scenarios=scenarios,
-        answer_root=answer_root,
-        checkpoints=checkpoints,
-        ta_limit=ta_limit,
+    pending_verify: list[tuple[str, Path, Path]] = []
+    for sc in scenarios:
+        sc_name = sc[0]
+        expected = verified_predictions.get(sc_name)
+        expected_ids = verified_valid_ids.get(sc_name)
+        if expected is None or expected_ids is None:
+            pending_verify.append(sc)
+            continue
+        pred_path = answer_root / sc_name / "predict.json"
+        try:
+            loaded = json.loads(pred_path.read_text(encoding="utf-8"))
+            if loaded != expected:
+                pending_verify.append(sc)
+                continue
+            validate_prediction(loaded, valid_ids=expected_ids, ta_evidence_limit=ta_limit)
+        except Exception:
+            pending_verify.append(sc)
+
+    verified_all = (
+        verify_and_repair_predictions(
+            scenarios=pending_verify,
+            answer_root=answer_root,
+            checkpoints=checkpoints,
+            ta_limit=ta_limit,
+        )
+        if pending_verify
+        else True
     )
     if verified_all:
         mark_done(answer_root)

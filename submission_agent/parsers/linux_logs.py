@@ -17,7 +17,8 @@ from submission_agent.parsers.common import (
 from submission_agent.schema import IndexedRef, NormalizedEvent
 
 _RFC5424_RE = re.compile(
-    r"^(?:<\d+>\d*\s+)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+(?:-|(?:\[[^\]]*\])+)\s*(.*)$"
+    r"^(?:<\d+>\d*\s+)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+"
+    r"(?:-|\[(?:\\.|[^\]\\])*\](?:\[(?:\\.|[^\]\\])*\]|\s+\[(?:\\.|[^\]\\])*[=@](?:\\.|[^\]\\])*\])*)\s*\ufeff?(.*)$"
 )
 _ISO_SYSLOG_RE = re.compile(
     r"^(?:<\d+>)?(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+([^\s\[:]+)(?:\[(\d+)\])?:\s*(.*)$"
@@ -28,7 +29,11 @@ _RFC3164_RE = re.compile(
 _WEB_LOG_RE = re.compile(
     r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(.+?)(?:\s+HTTP/\d(?:\.\d)?)?"\s+(\d{3})\s+(\S+)(?:\s+"([^"]*)"\s+"([^"]*)")?'
 )
-_SYSLOG_PAM_USER_RE = re.compile(r"\bsession\s+(?:opened|closed)\s+for\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
+_SYSLOG_PAM_USER_RE = re.compile(
+    r"\bsession\s+(opened|closed)\s+for\s+user\s+([A-Za-z0-9._-]+)(?:\(uid=\d+\))?"
+    r"(?:\s+by\s+([A-Za-z0-9._-]+)?(?:\(uid=(\d+)\))?)?",
+    re.IGNORECASE,
+)
 _SYSLOG_LOGIND_USER_RE = re.compile(r"\bNew\s+session\s+(\S+)\s+of\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
 _SYSLOG_SSHD_AUTH_RE = re.compile(
     r"\b(Accepted|Failed)\s+\S+\s+for\s+(?:invalid\s+user\s+)?([A-Za-z0-9._-]+)\s+from\s+([^\s]+)(?:\s+port\s+(\d+))?",
@@ -43,10 +48,16 @@ _SYSLOG_SUDO_RE = re.compile(
     re.IGNORECASE,
 )
 _SYSLOG_SU_RE = re.compile(r"\b(?:Successful|FAILED)\s+su\s+for\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
-_SYSLOG_CRON_RE = re.compile(r"^\(([A-Za-z0-9._-]+)\)\s+CMD\s+\((.+)\)\s*$")
+_SYSLOG_CRON_RE = re.compile(
+    r"^\(([A-Za-z0-9._-]+)\)\s+(CMD|REPLACE|BEGIN\s+EDIT|END\s+EDIT|EDIT|RELOAD|DELETE)\s+\((.+)\)\s*$",
+    re.IGNORECASE,
+)
 _SYSLOG_USERMOD_RE = re.compile(
     r"\b(?:new\s+user|add\s+user|changed\s+user)\s*:\s*name=([A-Za-z0-9._-]+)",
     re.IGNORECASE,
+)
+_BASH_HISTORY_NON_USER_DIRS = frozenset(
+    {"bash_history", "home", "users", "logs", "log", "linux", "unix", "data"}
 )
 
 
@@ -140,7 +151,17 @@ def parse_syslog_record(
         extra["auth_outcome"] = "failed"
         extra["invalid_user"] = True
     elif (m_pam := _SYSLOG_PAM_USER_RE.search(message)) is not None:
-        user = clean_str(m_pam.group(1))
+        pam_action, target_u, actor_u, actor_uid = m_pam.groups()
+        extra["pam_action"] = pam_action.lower()
+        target_u_clean = clean_str(target_u)
+        actor_u_clean = clean_str(actor_u)
+        user = target_u_clean
+        if actor_u_clean:
+            extra["actor_user"] = actor_u_clean
+            if target_u_clean:
+                extra["target_user"] = target_u_clean
+        elif actor_uid:
+            extra["actor_uid"] = actor_uid
     elif (m_logind := _SYSLOG_LOGIND_USER_RE.search(message)) is not None:
         session_id = clean_str(m_logind.group(1))
         extra["session_id"] = session_id
@@ -153,13 +174,21 @@ def parse_syslog_record(
         command_line = clean_str(m_sudo.group(3))
     elif (m_cron := _SYSLOG_CRON_RE.search(message)) is not None:
         user = clean_str(m_cron.group(1))
-        command_line = clean_str(m_cron.group(2))
+        cron_op = " ".join(m_cron.group(2).upper().split())
+        cron_body = clean_str(m_cron.group(3))
+        extra["cron_action"] = cron_op
+        if cron_op == "CMD":
+            command_line = cron_body
+        else:
+            command_line = f"{cron_op} ({cron_body})" if cron_body else cron_op
+            if cron_body:
+                extra["target_user"] = cron_body
     elif (m_su := _SYSLOG_SU_RE.search(message)) is not None:
         user = clean_str(m_su.group(1))
     elif (m_umod := _SYSLOG_USERMOD_RE.search(message)) is not None:
         user = clean_str(m_umod.group(1))
 
-    if not command_line and prog_low in {"sudo", "cron", "bash", "sh", "sshd"}:
+    if not command_line and prog_low in {"sudo", "cron", "crond", "crontab", "bash", "sh", "sshd"}:
         command_line = message
 
     return NormalizedEvent(
@@ -226,12 +255,45 @@ def parse_web_access_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedE
     )
 
 
+def _extract_bash_history_user(filepath: str, host: str) -> str:
+    p = Path(filepath.replace("\\", "/"))
+    fname = p.name
+    if fname.lower().endswith(".bash_history"):
+        prefix = fname[: -len(".bash_history")].rstrip(".")
+        if prefix:
+            return prefix
+    parts = [part for part in p.parts[:-1] if part not in {"", "."}]
+    if parts and parts[0].lower() == "data":
+        parts = parts[1:]
+    if not parts:
+        return ""
+    parent = parts[-1]
+    parent_low = parent.lower()
+    if parent_low == "root":
+        return "root"
+    if (
+        len(parts) >= 2
+        and parts[-2].lower() in {"home", "users", "bash_history"}
+        and parent_low not in _BASH_HISTORY_NON_USER_DIRS
+    ):
+        return parent
+    host_low = (host or "").strip().lower()
+    if (
+        len(parts) >= 2
+        and parent_low not in _BASH_HISTORY_NON_USER_DIRS
+        and parent_low != host_low
+        and (not host_low or not parent_low.startswith(f"{host_low}."))
+    ):
+        return parent
+    return ""
+
+
 def parse_bash_history_record(ref: IndexedRef, raw: dict[str, Any]) -> NormalizedEvent:
     command = str(raw.get("raw_text", "")).strip()
     ts_val = raw.get("timestamp")
     timestamp = float(ts_val) if isinstance(ts_val, (int, float)) else None
-    fname = Path(ref.filepath).name
-    user = fname[: -len(".bash_history")] if fname.endswith(".bash_history") else ""
+    host = normalize_host("", ref.filepath)
+    user = _extract_bash_history_user(ref.filepath, host)
 
     return NormalizedEvent(
         physical_id=ref.physical_id,
@@ -239,7 +301,7 @@ def parse_bash_history_record(ref: IndexedRef, raw: dict[str, Any]) -> Normalize
         linenumber=ref.linenumber,
         source_type="bash_history",
         timestamp=timestamp,
-        host=normalize_host("", ref.filepath),
+        host=host,
         event_type="bash_history",
         action="EXEC",
         user=user,

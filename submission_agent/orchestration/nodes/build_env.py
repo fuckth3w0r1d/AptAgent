@@ -78,8 +78,11 @@ def _select_initial_clusters_and_strong(
     strong_signal = [
         c
         for c in graph.clusters
-        if cluster_core_ids(c)
+        if (core_ids := cluster_core_ids(c))
         and c.cadence_tag != "PERIODIC_BG"
+        and not (len(core_ids) > 250 and not c.has_novel_image)
+        and not (c.repeat_count >= 2 and c.max_rule_score < 0.88 and not c.has_novel_image)
+        and not (c.repeat_count >= 4 and c.max_rule_score < 0.92)
         and (
             c.max_rule_score >= 0.90
             or (
@@ -111,20 +114,11 @@ def _select_initial_clusters_and_strong(
                 init_id_set.add(ms.cluster_id)
             else:
                 n_init = len(initial_clusters)
-                if n_init > 50:
-                    probe_order = (
-                        list(range(min(49, n_init - 1), 34, -1))
-                        + list(range(min(34, n_init - 1), -1, -1))
-                        + list(range(n_init - 1, 49, -1))
-                    )
-                else:
-                    mid_hi = min(n_init - 1, max(0, (n_init * 2) // 3 - 1))
-                    mid_lo = min(mid_hi, n_init // 2)
-                    probe_order = (
-                        list(range(mid_hi, mid_lo - 1, -1))
-                        + list(range(mid_lo - 1, -1, -1))
-                        + list(range(n_init - 1, mid_hi, -1))
-                    )
+                tail_lo = max(55, n_init - 20) if n_init > 55 else max(0, n_init // 2)
+                probe_order = (
+                    list(range(n_init - 1, tail_lo - 1, -1))
+                    + list(range(tail_lo - 1, -1, -1))
+                )
                 for repl_idx in probe_order:
                     if initial_clusters[repl_idx].cluster_id not in strong_id_set:
                         init_id_set.discard(initial_clusters[repl_idx].cluster_id)

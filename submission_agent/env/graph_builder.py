@@ -55,12 +55,14 @@ from submission_agent.env.templates import (
     hash_template,
 )
 from submission_agent.parsers import iter_normalized_events
+from submission_agent.parsers.common import normalize_guid
 from submission_agent.schema import (
     LATERAL_PORTS,
     CandidateHit,
     NormalizedEvent,
     ip_class,
     is_benign_infra_domain,
+    is_strict_benign_infra_domain,
     norm_path,
     path_basename,
     short_user,
@@ -115,6 +117,10 @@ _COMPACT_RETAIN_TYPES = frozenset(
         "WinApp:1040",
         "WinApp:1042",
         "WinBits:59",
+        "WinTS:1149",
+        "WinTS:21",
+        "WinTS:24",
+        "WinTS:25",
         "bash_history",
     }
 )
@@ -282,6 +288,7 @@ class ScenarioEntityGraph:
         self.ext_ip_c2_rule_ips: set[str] = set()
         self.ext_dom_c2_rule_domains: set[str] = set()
         self.known_infra_ext_ips: set[str] = set()
+        self.known_strict_infra_ext_ips: set[str] = set()
         self.proc_injection_edges: list[tuple[str, str, str]] = []
         self.file_write_events_by_path: dict[tuple[str, str], list[tuple[float | None, str]]] = defaultdict(list)
         self.source_counts: Counter[str] = Counter()
@@ -336,10 +343,13 @@ class ScenarioEntityGraph:
             return obs[idx][1]
         return obs[0][1]
 
-    def is_rare_ext_ip(self, ip: str) -> bool:
+    def is_rare_ext_ip(self, ip: str, *, allow_multi_tenant_cloud: bool = False) -> bool:
         if not ip or ip_class(ip) != "ext":
             return False
-        if ip in self.known_infra_ext_ips:
+        if allow_multi_tenant_cloud:
+            if ip in self.known_strict_infra_ext_ips:
+                return False
+        elif ip in self.known_infra_ext_ips:
             return False
         if self.baseline is not None:
             online_other = max(0, self.baseline.num_online_scenarios - 1)
@@ -367,6 +377,16 @@ class ScenarioEntityGraph:
         d = norm_ext_domain(domain)
         if not d:
             return ""
+        if self.baseline is not None:
+            online_other = max(0, self.baseline.num_online_scenarios - 1)
+            df_thresh = max(3, int(0.25 * online_other))
+            dom_h = hash_template(f"ent:dom|{d}")
+            dns_h = hash_template(f"ent:dns|{d}")
+            if (
+                self.baseline.entity_other_df(self.scenario_name, dom_h) >= df_thresh
+                or self.baseline.entity_other_df(self.scenario_name, dns_h) >= df_thresh
+            ):
+                return ""
         total_hits = self.ext_dom_total_hits.get(d, 0)
         if total_hits > 120 and d not in self.ext_dom_c2_rule_domains:
             return ""
@@ -435,7 +455,7 @@ class ScenarioEntityGraph:
                                 if cand_ip and ip_class(cand_ip) == "ext":
                                     bare_ips.add(cand_ip)
 
-    def _build_ext_entity_stats(self) -> None:
+    def _build_ext_entity_stats(self, *, observe_bare_access: bool = True) -> None:
         self.ext_ip_hosts.clear()
         self.ext_ip_procs.clear()
         self.ext_dom_hosts.clear()
@@ -443,10 +463,12 @@ class ScenarioEntityGraph:
         self.ext_ip_c2_rule_ips.clear()
         self.ext_dom_c2_rule_domains.clear()
         self.known_infra_ext_ips.clear()
+        self.known_strict_infra_ext_ips.clear()
         bare_ips = set(self.ext_ip_bare_access)
         beacon_cand_ips: set[str] = set()
         for ev in self.events.values():
-            self._observe_ext_ip_bare_access(ev, bare_ips, expand_zeek=True)
+            if observe_bare_access or ev.source_type == "zeek_x509":
+                self._observe_ext_ip_bare_access(ev, bare_ips, expand_zeek=True)
             ev_hits = self.rule_hits_by_id.get(ev.physical_id, ())
             has_high_c2 = any(
                 (h.rule_id.startswith("C2_") and h.score >= 0.85) or h.rule_id == "C2_SELF_SIGNED_IP_CERT"
@@ -495,9 +517,13 @@ class ScenarioEntityGraph:
                 continue
             if doms and all(is_benign_infra_domain(d) for d in doms):
                 self.known_infra_ext_ips.add(ip)
+                if all(is_strict_benign_infra_domain(d) for d in doms):
+                    self.known_strict_infra_ext_ips.add(ip)
         for ip in beacon_cand_ips:
-            if ip not in self.known_infra_ext_ips and (
-                ip in self.ext_ip_bare_access or not self.ext_ip_domains.get(ip)
+            if ip not in self.known_strict_infra_ext_ips and (
+                ip in self.ext_ip_bare_access
+                or not self.ext_ip_domains.get(ip)
+                or any(not is_strict_benign_infra_domain(d) for d in self.ext_ip_domains.get(ip, ()))
             ):
                 self.ext_ip_c2_rule_ips.add(ip)
         self._prune_known_infra_exfil_hits()
@@ -510,8 +536,8 @@ class ScenarioEntityGraph:
             ev = self.events.get(pid)
             if ev is None:
                 continue
-            is_infra_dst = ev.dst_ip in self.known_infra_ext_ips or bool(
-                ev.domain and is_benign_infra_domain(ev.domain)
+            is_infra_dst = ev.dst_ip in self.known_strict_infra_ext_ips or bool(
+                ev.domain and is_strict_benign_infra_domain(ev.domain)
             )
             if not is_infra_dst:
                 continue
@@ -562,6 +588,7 @@ class ScenarioEntityGraph:
             and not self.is_sensor_host(ev_host)
             and (
                 "login" in et_low
+                or ev.event_type in {"WinTS:1149", "WinTS:21", "WinTS:24", "WinTS:25"}
                 or (
                     ev.source_type == "syslog"
                     and ev.action.lower() == "sshd"
@@ -771,7 +798,13 @@ class ScenarioEntityGraph:
                 ent_hash = hash_template(ent_k) if ent_k is not None else ""
 
                 should_suppress_bg_rule = bool(
-                    tpl_hash and baseline.should_suppress_rule(scenario_name, tpl_hash, source_family=fam)
+                    tpl_hash
+                    and baseline.should_suppress_rule(
+                        scenario_name,
+                        tpl_hash,
+                        source_family=fam,
+                        entity_hash=ent_hash,
+                    )
                 )
 
                 if ev.source_type == "zeek_dhcp":
@@ -779,9 +812,16 @@ class ScenarioEntityGraph:
                     dhcp_host = str(ev.extra.get("host_name") or "").strip()
                     _record_ip_vote(dhcp_ip, dhcp_host, 2, ev.timestamp)
                 elif ev.source_type == "zeek_ntlm":
-                    ntlm_host = str(ev.extra.get("hostname") or ev.extra.get("server_dns_computer_name") or "").strip()
-                    if ntlm_host:
-                        _record_ip_vote(ev.src_ip, ntlm_host, 2, ev.timestamp)
+                    ntlm_client = str(ev.extra.get("hostname") or "").strip()
+                    if ntlm_client:
+                        _record_ip_vote(ev.src_ip, ntlm_client, 2, ev.timestamp)
+                    ntlm_server = str(ev.extra.get("server_dns_computer_name") or "").strip()
+                    if ntlm_server:
+                        _record_ip_vote(ev.dst_ip, ntlm_server, 2, ev.timestamp)
+                elif ev.source_type == "zeek_rdp":
+                    rdp_client = str(ev.extra.get("client_name") or "").strip()
+                    if rdp_client and ev.src_ip and ip_class(ev.src_ip) == "int":
+                        _record_ip_vote(ev.src_ip, rdp_client, 2, ev.timestamp)
                 elif ev.source_type == "web_access":
                     srv_ip = str(ev.extra.get("server_ip") or ev.dst_ip or "").strip()
                     if srv_ip and ev.host:
@@ -1001,7 +1041,7 @@ class ScenarioEntityGraph:
                     graph.ip_host_observations[ip] = obs_canon
                     graph._ip_obs_ts[ip] = [item[0] for item in obs_canon]
 
-        graph._build_ext_entity_stats()
+        graph._build_ext_entity_stats(observe_bare_access=False)
         graph._refine_kerberoast_hits(
             kerb_spn_ips=kerb_spn_ips,
             kerb_user_spn_counts=kerb_user_spn_counts,
@@ -1020,12 +1060,14 @@ class ScenarioEntityGraph:
             existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
             return hit.rule_id not in existing_rids
 
-        rare_ext_ips = {ip for ip in graph.ext_ip_total_hits if graph.is_rare_ext_ip(ip)}
+        beacon_rare_ext_ips = {
+            ip for ip in graph.ext_ip_total_hits if graph.is_rare_ext_ip(ip, allow_multi_tenant_cloud=True)
+        }
         beacon_hits = beacon_det.finalize(
             valid_pids,
-            known_infra_ips=graph.known_infra_ext_ips,
+            known_infra_ips=graph.known_strict_infra_ext_ips,
             ip_domains=graph.ext_ip_domains,
-            rare_ext_ips=rare_ext_ips,
+            rare_ext_ips=beacon_rare_ext_ips,
         )
         for det in (auth_det, web_det, persist_det, ransom_det):
             for hit in det.finalize(valid_pids):
@@ -1045,13 +1087,19 @@ class ScenarioEntityGraph:
                 continue
             graph.rule_hits_by_id[hit.physical_id].append(hit)
             hev = graph.events.get(hit.physical_id)
-            if hev is not None and not hev.domain:
+            if hev is not None:
+                if hev.domain and (cdom := norm_ext_domain(hev.domain)):
+                    graph.ext_dom_c2_rule_domains.add(cdom)
                 for cand_ip in (hev.dst_ip, hev.src_ip):
                     if (
                         cand_ip
                         and ip_class(cand_ip) == "ext"
-                        and cand_ip not in graph.known_infra_ext_ips
-                        and (cand_ip in graph.ext_ip_bare_access or not graph.ext_ip_domains.get(cand_ip))
+                        and cand_ip not in graph.known_strict_infra_ext_ips
+                        and (
+                            cand_ip in graph.ext_ip_bare_access
+                            or not graph.ext_ip_domains.get(cand_ip)
+                            or any(not is_strict_benign_infra_domain(d) for d in graph.ext_ip_domains.get(cand_ip, ()))
+                        )
                     ):
                         graph.ext_ip_c2_rule_ips.add(cand_ip)
 
@@ -1736,7 +1784,9 @@ class ScenarioEntityGraph:
             if ev.action != "1":
                 others.append(ev)
                 continue
-            pkey = self.proc_by_sysmon_guid.get((ev.host, ev.object_id)) if ev.object_id else None
+            norm_oid = normalize_guid(ev.object_id) if ev.object_id else ""
+            norm_aid = normalize_guid(ev.actor_id) if ev.actor_id else ""
+            pkey = self.proc_by_sysmon_guid.get((ev.host, norm_oid)) if norm_oid else None
             if pkey is None and ev.pid:
                 cand = self._match_proc_by_pid_time(
                     ev.host,
@@ -1748,24 +1798,25 @@ class ScenarioEntityGraph:
                 )
                 if cand is not None:
                     cand_node = self.procs[cand]
-                    if not (cand_node.sysmon_guid and ev.object_id and cand_node.sysmon_guid != ev.object_id):
+                    cand_guid = normalize_guid(cand_node.sysmon_guid) if cand_node.sysmon_guid else ""
+                    if not (cand_guid and norm_oid and cand_guid != norm_oid):
                         pkey = cand
             if pkey is not None:
                 node = self.procs[pkey]
                 node.create_ids.append(ev.physical_id)
-                if ev.object_id:
-                    node.sysmon_guid = ev.object_id
-                    self.proc_by_sysmon_guid[(ev.host, ev.object_id)] = pkey
-                if ev.actor_id and not node.parent_sysmon_guid:
-                    node.parent_sysmon_guid = ev.actor_id
+                if norm_oid:
+                    node.sysmon_guid = norm_oid
+                    self.proc_by_sysmon_guid[(ev.host, norm_oid)] = pkey
+                if norm_aid and not node.parent_sysmon_guid:
+                    node.parent_sysmon_guid = norm_aid
             else:
-                guid = ev.object_id or f"pid:{ev.pid}:{ev.linenumber}"
+                guid = norm_oid or f"pid:{ev.pid}:{ev.linenumber}"
                 pkey = f"{ev.host}:sys:{guid}"
                 node = ProcessNode(
                     key=pkey,
                     host=ev.host,
-                    sysmon_guid=ev.object_id,
-                    parent_sysmon_guid=ev.actor_id,
+                    sysmon_guid=norm_oid,
+                    parent_sysmon_guid=norm_aid,
                     pid=ev.pid,
                     ppid=ev.ppid,
                     user=ev.user,
@@ -1777,13 +1828,14 @@ class ScenarioEntityGraph:
                     create_ids=[ev.physical_id],
                 )
                 self.procs[pkey] = node
-                if ev.object_id:
-                    self.proc_by_sysmon_guid[(ev.host, ev.object_id)] = pkey
+                if norm_oid:
+                    self.proc_by_sysmon_guid[(ev.host, norm_oid)] = pkey
                 if ev.pid:
                     self.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
 
         for ev in others:
-            pkey = self.proc_by_sysmon_guid.get((ev.host, ev.object_id)) if ev.object_id else None
+            norm_oid = normalize_guid(ev.object_id) if ev.object_id else ""
+            pkey = self.proc_by_sysmon_guid.get((ev.host, norm_oid)) if norm_oid else None
             if pkey is None and ev.pid:
                 cand = self._match_proc_by_pid_time(
                     ev.host,
@@ -1793,25 +1845,26 @@ class ScenarioEntityGraph:
                 )
                 if cand is not None:
                     cand_node = self.procs[cand]
-                    if not (cand_node.sysmon_guid and ev.object_id and cand_node.sysmon_guid != ev.object_id):
+                    cand_guid = normalize_guid(cand_node.sysmon_guid) if cand_node.sysmon_guid else ""
+                    if not (cand_guid and norm_oid and cand_guid != norm_oid):
                         pkey = cand
             if pkey is None:
                 if ev.physical_id in self.novelty_scores or ev.physical_id in self.rule_hits_by_id:
-                    guid = ev.object_id or f"anon:{ev.pid}:{ev.linenumber}"
+                    guid = norm_oid or f"anon:{ev.pid}:{ev.linenumber}"
                     pkey = f"{ev.host}:sys:{guid}"
                     if pkey not in self.procs:
                         node = ProcessNode(
                             key=pkey,
                             host=ev.host,
-                            sysmon_guid=ev.object_id,
+                            sysmon_guid=norm_oid,
                             pid=ev.pid,
                             user=ev.user,
                             image=ev.image_path,
                             create_ts=ev.timestamp,
                         )
                         self.procs[pkey] = node
-                        if ev.object_id:
-                            self.proc_by_sysmon_guid[(ev.host, ev.object_id)] = pkey
+                        if norm_oid:
+                            self.proc_by_sysmon_guid[(ev.host, norm_oid)] = pkey
                         if ev.pid:
                             self.procs_by_host_pid[(ev.host, ev.pid)].append(pkey)
                 else:
@@ -1833,7 +1886,7 @@ class ScenarioEntityGraph:
                     ev.action == "10"
                     and self._is_high_risk_process_open(ev)
                 ):
-                    tguid = str(ev.extra.get("TargetProcessGuid") or ev.extra.get("TargetProcessGUID") or "").strip().lower()
+                    tguid = normalize_guid(ev.extra.get("TargetProcessGuid") or ev.extra.get("TargetProcessGUID") or "")
                     tgt_key = self.proc_by_sysmon_guid.get((ev.host, tguid)) if tguid else None
                     if tgt_key is None:
                         tpid = str(ev.extra.get("target_pid") or "").strip()
@@ -1916,6 +1969,11 @@ class ScenarioEntityGraph:
                     node.term_ids.append(ev.physical_id)
                     if ev.timestamp is not None and node.term_ts is None:
                         node.term_ts = ev.timestamp
+            elif ev.event_type in {"WinTS:1149", "WinTS:21", "WinTS:24", "WinTS:25"}:
+                if ev.src_ip and ip_class(ev.src_ip) in {"int", "ext"}:
+                    self.logins_by_host_src_ip[(ev.host, ev.src_ip)].append(ev.physical_id)
+                if ev.session_id and ev.session_id != "0":
+                    self.ecar_logins_by_session[(ev.host, ev.session_id)].append(ev.physical_id)
             elif ev.event_type == "WinPS:4104" and ev.pid:
                 pkey = self._match_proc_by_pid_time(
                     ev.host,
@@ -1932,7 +1990,9 @@ class ScenarioEntityGraph:
             if node.parent_ecar_oid:
                 parent_key = self.proc_by_ecar_oid.get((node.host, node.parent_ecar_oid), "")
             if not parent_key and node.parent_sysmon_guid:
-                parent_key = self.proc_by_sysmon_guid.get((node.host, node.parent_sysmon_guid), "")
+                norm_pguid = normalize_guid(node.parent_sysmon_guid)
+                if norm_pguid:
+                    parent_key = self.proc_by_sysmon_guid.get((node.host, norm_pguid), "")
             if not parent_key and node.ppid and node.create_ts is not None:
                 cand_parent = self._match_proc_by_pid_time(
                     node.host,

@@ -25,17 +25,21 @@ def is_bash_history_path(filepath: str | Path) -> bool:
 
 
 def _is_plausible_event_end(buf: str, end_pos: int, end_len: int, eof: bool) -> bool | None:
-    after = buf[end_pos + end_len :]
-    stripped = after.lstrip()
-    if not stripped:
+    n = len(buf)
+    i = end_pos + end_len
+    while i < n and buf[i].isspace():
+        i += 1
+    if i >= n:
         return True if eof else None
-    if stripped.startswith("</Events") or XML_EVENT_START_RE.match(stripped) is not None:
+    if buf.startswith("</Events", i) or XML_EVENT_START_RE.match(buf, i) is not None:
         return True
-    if len(stripped) < 9 and not eof:
+    if n - i < 9 and not eof:
         return None
-    next_start = XML_EVENT_START_RE.search(stripped)
-    next_end = stripped.find(_XML_EVENT_END)
-    return not (next_end != -1 and (next_start is None or next_end < next_start.start()))
+    next_end = buf.find(_XML_EVENT_END, i)
+    if next_end == -1:
+        return True
+    next_start = XML_EVENT_START_RE.search(buf, i, min(n, next_end + 1))
+    return next_start is not None
 
 
 def _iter_xml_event_blocks(path: Path, *, chunk_size: int = 262144) -> Iterator[str]:

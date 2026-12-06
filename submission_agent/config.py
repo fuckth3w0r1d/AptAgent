@@ -6,10 +6,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ANALYZER = "aptagent_v23"
+DEFAULT_ANALYZER = "aptagent_v24"
 DEFAULT_TAIL_RESERVE_PER_SCENARIO = 0.25
-DEFAULT_MAX_EVENTS_IN_ADJUDICATOR = 150
-DEFAULT_MAX_INFLIGHT_REQUESTS = 8
+DEFAULT_MAX_PER_SCENARIO_CNY = 1.35
+DEFAULT_MAX_EVENTS_IN_ADJUDICATOR = 180
+DEFAULT_MAX_INFLIGHT_REQUESTS = 12
 
 
 def parse_openai_models(raw_value: str | None) -> list[str]:
@@ -79,7 +80,10 @@ class PipelineConfig:
         default_factory=lambda: {"max_events_in_adjudicator": DEFAULT_MAX_EVENTS_IN_ADJUDICATOR}
     )
     budget: dict[str, Any] = field(
-        default_factory=lambda: {"tail_reserve_per_scenario": DEFAULT_TAIL_RESERVE_PER_SCENARIO}
+        default_factory=lambda: {
+            "tail_reserve_per_scenario": DEFAULT_TAIL_RESERVE_PER_SCENARIO,
+            "max_per_scenario_cny": DEFAULT_MAX_PER_SCENARIO_CNY,
+        }
     )
     llm: dict[str, Any] = field(
         default_factory=lambda: {"max_inflight_requests": DEFAULT_MAX_INFLIGHT_REQUESTS}
@@ -146,7 +150,10 @@ class PipelineConfig:
 
         harness_cfg = {"max_events_in_adjudicator": DEFAULT_MAX_EVENTS_IN_ADJUDICATOR}
         harness_cfg.update(dict(merged.get("harness") or {}))
-        budget_cfg = {"tail_reserve_per_scenario": DEFAULT_TAIL_RESERVE_PER_SCENARIO}
+        budget_cfg = {
+            "tail_reserve_per_scenario": DEFAULT_TAIL_RESERVE_PER_SCENARIO,
+            "max_per_scenario_cny": DEFAULT_MAX_PER_SCENARIO_CNY,
+        }
         budget_cfg.update(dict(merged.get("budget") or {}))
         llm_cfg = {"max_inflight_requests": DEFAULT_MAX_INFLIGHT_REQUESTS}
         llm_cfg.update(dict(merged.get("llm") or {}))

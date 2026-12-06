@@ -970,3 +970,51 @@ AptAgent v22 在线上 B 榜（21 场景、五模型池 `["glm-5.3-flash","glm-5
 - **镜像元数据与纯净度核验**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`、`contest.contract.version="2"`、`contest.runner.module="submission_agent.runner"`；镜像内 `/opt/contest` 仅包含 `configs/` 与 `submission_agent/`，零 `.env` 或密钥文件残留。
 - **断网只读容器冒烟验收**：以 `--network none -e AGENT_PROFILE=rule_only` 只读挂载 `train/` 运行 `apt-agent:v23` 耗时 `135.59s` 正常退出（`verified=True`）；输出目录严格仅含 `2024-05-30-apt28/predict.json`、`apt29-adfs/predict.json`、`uat4356/predict.json` 与 `0` 字节 `done.txt`，经官方 `scoring/score_predictions_v2.py` 逐场景校验得分 **`100.00 / 100.00 / 85.00`**（均分 **`95.00`**，ID `75 / 0 / 0`，`23/23` 攻击步骤全命中），冒烟临时目录已清理。
 - **受 Git 跟踪的测试数据归档**：新建归档目录 [experiments/v23/](file:///home/r3t2/competition/DataCon2026/AptAgent/experiments/v23/archive_index.json)，完整收拢在线与冒烟日志（`logs/`）、五模型预算仿真 JSON（`budget_sim/`）、离线与在线评测产物（`train_*`、`bench_dev_rule_only/`、`bench_blind_*`）及 Docker 断网冒烟评分产物（`docker_smoke_train/`），经脱敏核验无敏感路径或密钥，并由 `.dockerignore` 排除以免打入提交镜像。
+
+## 20. AptAgent v24 评测记录
+
+### 20.1 线上 B 榜 v23 归因与 v24 重构范围
+
+AptAgent v23 在线上 B 榜（21 场景、五模型池 `["glm-5.3-flash","glm-5.3","deepseek-v4.1-flash","hy4","hy4-flash"]`）得分 **`74.700`**，消耗输入 `3,935,963` / 输出 `339,837` tokens（总计 `4,275,800`），总耗时 **`1892s`**。结合全仓代码审计、Git 历史演进与官方训练集 `train/` 实测剖析，确定以下六个核心瓶颈并展开系统性重构：
+
+1. **解析与存储吞吐及边界完整性**：`index_loader.py` 的 XML 边界校验按切片反复复制缓冲区，`ip_class` 在高频解析路径未缓存，`registry.py` 年份采样受 `len(year_votes)` 去重阻碍；此外在 `windows_xml.py`、`zeek.py`、`linux_logs.py`、`auditd.py`、`structured_logs.py` 与 `telemetry_store.py` 中存在 GUID 大括号未归一化、多 SD RFC5424 / `auditd` 分片参数丢失、Wazuh IP 缺失与 `persist_slots` 上限截断等问题。
+2. **双层云域名、21 场景共享攻击尺度与 ATT&CK v19 检测覆盖**：将常规基础设施域名拆分为严格系统基础设施（`STRICT_BENIGN_INFRA_DOMAIN_SUFFIXES`）与多租户云/CDN 服务（`MULTI_TENANT_CLOUD_DOMAIN_SUFFIXES`），在外联与数据外传检测中仅放行严格基础设施域名；保留 `a_df >= 1` 强背景抑制，同时恢复 21 场景共享攻击模式的 `novelty_score` 单调区分度并收紧单场景守护进程条件；补齐 MITRE ATT&CK v19 `TA0005`（潜伏规避）与 `TA0112`（防御削弱）及 Linux/Windows 关键持久化、提权与横向通用规则，并为 `UNIVERSAL_RULES` 引入快速关键词预筛；清理 `RansomwareFileBurstDetector` 未知后缀误报并优化复杂度，放宽 `C2BeaconDetector` 抖动容忍度并扩展 `ZeekReconBurstDetector` 水平扫描检测。
+3. **实体图归因、因果桥与核心见证保真**：`graph_builder.py` 传入实体哈希参与背景抑制、修正 `zeek_ntlm` 服务端主机 IP 归属、补充 RDP 终结会话事件索引与统一进程 GUID 归一化；`causal_bridges.py` 支持横向命令中的 IPv4 解析、`zeek_http` 两跳 Web 子进程桥接、`4648` 显式凭据桥接与共享外联 IP 聚合（严格排除匿名/机器账户与无规则误桥）；`witness_extractor.py` 优化普通操作与 `zeek_uids` 优先级裁剪；`cluster_ranking.py` 按分数优先分配主机配额；`cohesion_guard.py` 要求 Web/DB 与单跳高置信跨主机连接具备明确规则佐证。
+4. **编排护栏、事件级精准排噪与可见性闭环**：在 `adjudicate.py` 实现非容器旁观进程 `CREATE` 级联排除与已确认攻击进程 `<2s` 启动期系统 DLL 保护（解决 `2024-05-30-apt28` 联机偶发漏报 `rpcrt4.dll` 问题）；为超出 `180` 条终审视野的事件实施骨架过滤，防止未审查背景事件悄然进入提交集；修复 `0/4` 初筛全票良性被调查员弱覆写时的全链路断层——对齐 `build_env.py` 强信号过滤与确定性筛选条件、`triage.py` 对无确定性锚点的全票良性直通盲区审计、`investigate.py` 如实传递初筛票型、`challenge.py` 新增 `triage_benign_override` 高不确定性触发强模型质询、`assembler.py` 透传初筛上下文并由 `adjudicate.py` 收紧全票同意门槛。
+5. **跨家族并发网关、动态场景余额与稳定思考保护**：`client.py` 改为按模型提供商独立 AIMD 并发控制（全局上限 `12`、单通道上限 `6`，仅在 429/503 时收缩受影响提供商），先获取并发槽位再锁定预算，恢复经实证稳定的 `empty_reason_cap` 防止长上下文推理提前截断；`router.py` 在全局预算紧张时优雅降级至 Flash 并扩展格式修复上下文至 `16,000` 字符；`runner.py` 与 `state.py` 接入实时剩余场景数回调 `remaining_scenarios_fn` 并跨 `challenge`/`adjudicate` 复用基线查询缓存。
+6. **投票主导的 TA 正交选证与草案清洗**：`ta_calibrator.py` 将 `select_diverse_evidence` 升级为多模型共识票数主导排序，零票规则仅保留在回退池避免挤占高共识 Top-3 席位，并收紧 `_backfill_strong_anchor_tactics` 防止被 LLM 全票否决的中等规则反向注入；`assembler.py` 在 TA 阶段移除 `cand_tactics=` 提示并过滤草案中已被终审剔除的失效别名；`ta_attribute.py` 将 5 票面板中的 `glm-5.3` 上限固定为 `1` 票。
+
+### 20.2 静态门禁、单元测试、训练集验收与冻结泛化评测
+
+- **静态检查与零注释门禁**：`uv run ruff check --select F,B,SIM,ARG,I,W submission_agent scripts tests` **通过（0 告警）**；Python `tokenize` 全仓扫描确认 **`non_shebang_comments = 0`**；AST 单向分层与纯标准库检查确认 **`layer_errs = 0`、`ext_deps = 0`**。
+- **全量单元测试**：`uv run python -m unittest discover -s tests` **通过（109/109 OK，0.38s）**，新增 [test_v24_features.py](file:///home/r3t2/competition/DataCon2026/AptAgent/tests/test_v24_features.py) 覆盖六大重构支柱以及 `Sysmon:15` 盘符边界、全票良性覆写护栏等回归用例。
+- **内置先验表重建**：严格仅基于官方 `train/` 3 场景重建 `submission_agent/env/a_board_bg_templates.json.gz`（`10,099` 模板、`161` 镜像）。
+
+| 评测基准集 | 配置（`analyzer=aptagent_v24`） | 场景数 | **均分** | 纯良性满分 | 攻击步骤覆盖 | ID `TP / FP / FN` | TA 命中/提交/真值 | 本地费用 | 墙钟耗时 | 有效调用 |
+| --- | --- | ---: | ---: | --- | --- | --- | --- | ---: | ---: | ---: |
+| 官方 A 榜 `train/` | `rule_only`（默认先验） | 3 | **95.00** | —（0 FP） | **23/23 (100.0%)** | **75 / 0 / 0** | 6 / 6 / 10 | `0.0000 元` | `84.58s` | 0 |
+| 官方 A 榜 `train/` | `rule_only` + LOO（无先验） | 3 | **95.00** | —（0 FP） | **23/23 (100.0%)** | **75 / 0 / 0** | 6 / 6 / 10 | `0.0000 元` | `59.81s` | 0 |
+| 官方 A 榜 `train/` | 在线 LOO（无先验） | 3 | **95.00** | —（0 FP） | **23/23 (100.0%)** | **75 / 0 / 0** | 6 / 6 / 10 | `2.1831 元` | `210.12s` | 50 |
+| 参考开发集 `data/bench_dev/` | `rule_only` + LOO（冻结后零 LLM） | 14 | **80.64** | **4/4 (100.00)** | 48/57 (84.2%) | 536 / 450 / 387 | 43 / 45 / 57 | `0.0000 元` | `35.93s` | 0 |
+| 参考盲测集 `data/bench_blind/` | `rule_only` + LOO（冻结后零 LLM） | 8 | **81.86** | **2/2 (100.00)** | 28/31 (90.3%) | 383 / 195 / 208 | 25 / 29 / 34 | `0.0000 元` | `38.91s` | 0 |
+| 参考盲测集 `data/bench_blind/` | `rule_only`（冻结后默认先验） | 8 | **81.49** | **2/2 (100.00)** | 28/31 (90.3%) | 379 / 187 / 212 | 24 / 28 / 34 | `0.0000 元` | `38.88s` | 0 |
+| 参考盲测集 `data/bench_blind/` | `default`（冻结后在线） | 8 | **82.02** | **2/2 (100.00)** | **29/31 (93.5%)** | **429 / 220 / 162** | 27 / 35 / 34 | `6.3337 元` | `378.84s` | 110 |
+
+- **官方 A 榜 `train/` 在线 LOO 单场景明细**：
+  - `2024-05-30-apt28`：**`100.00`**（`F1_TA=1.000 (2/2/2)`、`ID 27/0/0`、`Step 10/10 (P=1.00)`、`0.7152 元`、`155.8s`）
+  - `apt29-adfs`：**`100.00`**（`F1_TA=1.000 (2/2/2)`、`ID 27/0/0`、`Step 7/7 (P=1.00)`、`0.8883 元`、`191.9s`）
+  - `uat4356`：**`85.00`**（`F1_TA=0.500 (2/2/6)`、`ID 21/0/0`、`Step 6/6 (P=1.00)`、`0.5796 元`、`118.6s`）
+  - 全程 `0 FP`、`0 FN`，总墙钟 `210.12s` 较 `v23`（`245.73s`）缩短 `14.5%`，离线构图从 `122.6s` 压缩至 `59.8–84.6s`。
+- **冻结后零泄漏 `data/` 泛化参考对比（相对 `v23`）**：
+  - 离线全部三套基准均超过 `v23`：`bench_dev` LOO **`80.64`**（`+0.40`）、`bench_blind` LOO **`81.86`**（`+0.25`）、`bench_blind` 默认先验 **`81.49`**（`+0.49`），全部 `6/6` 纯良性场景满分。
+  - 在线 `data/bench_blind/`（`default`）严守“不针对测试集反向特化调参”纪律：均分 **`82.02`**，`2/2` 纯良性场景 **`100.00`**，`5` 例 Windows 攻击步骤 **`27/27 (100%)`** 全部覆盖；总 ID 表现为 **`429 TP / 220 FP / 162 FN`**（相对 `v23` 的 `422 / 231 / 169` 实现 `+7 TP`、`-11 FP`、`-7 FN`），分场景为 `blind-01` `84.02`、`blind-02` `77.76`、`blind-03` `68.60`、`blind-04` `60.47`、`blind-05` **`82.97`**（`+2.58`）、`blind-06-benign` **`100.00`**、`blind-07-benign` **`100.00`**、`blind-08` **`82.38`**（`+1.47`，`TA 7/7/8 = 0.933`、`FP` 从 `92` 降至 `80`）。
+  - **Oracle 反事实消融（`data/bench_blind/` 在线）**：`Base = 82.02`、`O1-Bin = +0.00`（8/8 攻良零误判）、`O2-NoFP = 90.06`（`+8.03`，相对 `v23` 的 `+8.45` 进一步收敛）、`O3-Step = 84.37`（`+2.34`）、`O4-TARk = 83.18`（`+1.15`）、`O5-TAId = 86.92`（纯 ID 与步骤质量超过 `v23` 的 `86.47`）。
+- **状态化五模型 21 场景预算仿真（[simulate_platform_budget.py](file:///home/r3t2/competition/DataCon2026/AptAgent/scripts/simulate_platform_budget.py)，含 `+8%` 缓冲）**：
+  - 基于 `train/` 在线 LOO 日志回放：`stateful_mixed_17_4` 含缓冲 **`14.7127 元`**（余量 `+5.1771 元`），`stateful_stress21` 含缓冲 **`17.1625 元`**（余量 `+2.9088 元`），`21/21` 全程 Tier 1、0 次降级，`safe_for_b_board = true`。
+  - 基于 `data/bench_blind/` 在线日志回放：`stateful_mixed_17_4` 含缓冲 **`14.8033 元`**（余量 `+5.0932 元`），`stateful_stress21` 含缓冲 **`17.9880 元`**（余量 `+2.1444 元`，低于 `v23` 的 `18.4208 元`），`21/21` 全程 Tier 1，`safe_for_b_board = true`。
+
+### 20.3 Docker 官方契约打包与断网只读冒烟验收
+
+- **提交包产物**：执行 `IMAGE_NAME=apt-agent TAG=v24 TARGET_PLATFORM=linux/amd64 sh scripts/package_submission.sh` 完成全量 109 项单元测试自检并导出 `.local-output/submissions/apt-agent_v24.tar`（**45 MB** / `47,011,328` 字节）。
+- **镜像元数据与纯净度核验**：`OS=linux`、`Arch=amd64`、`User=root`、`Entrypoint=[python -m submission_agent.runner]`；镜像内 `/opt/contest` 仅包含 `configs/` 与 `submission_agent/`，`0` 个 `.env*` 或临时文件残留。
+- **断网只读容器冒烟验收**：以 `--network none -e AGENT_PROFILE=rule_only` 只读挂载 `train/` 运行 `apt-agent:v24`，耗时 **`92.7s`**（较 `v23` 的 `135.59s` 缩短 `31.6%`）正常退出（`verified=True`）；输出目录严格仅含 `2024-05-30-apt28/predict.json`、`apt29-adfs/predict.json`、`uat4356/predict.json` 与 `0` 字节 `done.txt`，经官方 `scoring/score_predictions_v2.py` 逐场景校验得分 **`100.00 / 100.00 / 85.00`**（均分 **`95.00`**），临时冒烟目录已清理。

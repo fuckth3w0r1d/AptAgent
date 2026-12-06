@@ -1,5 +1,3 @@
-"""Tests for model catalog, reasoning_effort safety, budget guard, and JSON parsing."""
-
 from __future__ import annotations
 
 import io

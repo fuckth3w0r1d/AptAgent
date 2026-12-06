@@ -1,5 +1,3 @@
-"""End-to-end platform contract test integrating runner.py with official score_predictions_v2.py."""
-
 from __future__ import annotations
 
 import json

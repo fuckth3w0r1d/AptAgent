@@ -1,6 +1,6 @@
 # AptAgent 系统架构说明
 
-AptAgent 是完全基于 Python 3.12 标准库实现的多源异构安全日志多步攻击链发现智能体（引擎版本 `aptagent_v23`，运行时零第三方依赖）。系统按照严格单向无环的分层边界组织代码（`schema` / `utils` → `config` → `parsers` / `llm` → `detectors` → `env` → `tools` → `context` → `orchestration` → `app`），将确定性遥测解析与图谱构建环境同上层多模型智能体编排完全解耦。底层环境可以在不调用任何大模型的情况下独立生成合法、高信噪比的确定性检查点；上层状态机编排则在预算与墙钟时间允许时调度 8 个原子节点，依次串联三家族 4 票并发初筛、盲区原始日志审计、多轮工具取证调查、按不确定性分级的独立蓝军质询（Challenge）、扁平时间线三家族终审裁决以及 5 票跨家族 ATT&CK v19 战术归因。
+AptAgent 是完全基于 Python 3.12 标准库实现的多源异构安全日志多步攻击链发现智能体（引擎版本 `aptagent_v24`，运行时零第三方依赖）。系统按照严格单向无环的分层边界组织代码（`schema` / `utils` → `config` → `parsers` / `llm` → `detectors` → `env` → `tools` → `context` → `orchestration` → `app`），将确定性遥测解析与图谱构建环境同上层多模型智能体编排完全解耦。底层环境可以在不调用任何大模型的情况下独立生成合法、高信噪比的确定性检查点；上层状态机编排则在预算与墙钟时间允许时调度 8 个原子节点，依次串联三家族 4 票并发初筛、盲区原始日志审计、多轮工具取证调查、按不确定性分级的独立蓝军质询（Challenge）、扁平时间线三家族终审裁决以及 5 票跨家族 ATT&CK v19 战术归因。
 
 ## 1. 整体数据流与八节点状态机
 
@@ -18,8 +18,8 @@ flowchart TD
     BS -->|"确认为良性"| FIN
     BS -->|"检出跨事件实证 LOTL"| INV
     INV -->|"良性且未审计且无强信号"| BS
-    INV -->|"攻击提案或存在争议"| CH["challenge 节点：分级蓝军质询（高不确定性用 glm-5.3，常规降噪用 DS-flash，扁平时间线 <=75 事件，输出 conflict 与 exclude_pids）"]
-    CH --> ADJ["adjudicate 节点：三家族强面板 [DS(low), glm-5.3(low), hy4(none)] 扁平时间线（<=150 事件）终审 + 两把钥匙排噪 + 主机连贯性守卫"]
+    INV -->|"攻击提案或存在争议"| CH["challenge 节点：分级蓝军质询（高不确定性含全票良性覆写用 glm-5.3，常规降噪用 DS-flash，共享 180 事件扁平时间线，输出 conflict 与 exclude_pids）"]
+    CH --> ADJ["adjudicate 节点：三家族强面板 [DS(low), glm-5.3(low), hy4(none)] 扁平时间线（<=180 事件）终审 + 级联旁观排噪 + 启动期 DLL 保护 + 主机连贯性守卫"]
     ADJ -->|"终审确认良性"| FIN
     ADJ -->|"终审确认攻击事件集"| TA["ta_attribute 节点：5 票均衡跨家族面板（150 事件矩阵 + 前缀缓存 + 交替草案）与正交 Top-3 选证校准"]
     TA --> FIN
@@ -47,9 +47,9 @@ flowchart TD
 ### 2.3 跨场景基线、双层检测与多源实体图（`submission_agent/env/`、`detectors/`、`schema.py`）
 
 - **跨场景基线与模板归一化**（`baseline.py`、`templates.py`、`schema.py`）：
-  - `schema.py` 维护全局统一的 `BENIGN_INFRA_DOMAIN_SUFFIXES` 与 `is_benign_infra_domain`（涵盖系统更新、遥测及常规云/CDN 基础设施域名，同时显式排除裸 IP、公共代码托管、粘贴板与内网穿透服务）以及零填充安全的 `normalize_logon_id`。
-  - `templates.py` 对 Windows/Linux 路径实施统一多斜杠折叠与环境变量归一化，提取外部入站、目标域名与稀有外联 IP 等实体键，并在事件模板中区分特权凭据读取、命名管道、防火墙规则名与非常规端口桶；基于官方训练集构建内置先验表 `a_board_bg_templates.json.gz`（`10,099` 条模板、`161` 个镜像、`7` 个模态家族）。
-  - `baseline.py` 按遥测模态家族与操作系统分别维护场景基线计数，综合使用平滑 IDF、`0.35` 软先验权重、`a_df >= 1` 跨场景强背景抑制与单场景长周期守护进程保守过滤（豁免稀有外联与临时目录可执行镜像），在高背景重叠的企业环境中兼顾低误报与新颖攻击检出。
+  - `schema.py` 维护分层的 `STRICT_BENIGN_INFRA_DOMAIN_SUFFIXES`（系统更新、遥测与 OCSP/CRL 等严格基础设施域名）与 `MULTI_TENANT_CLOUD_DOMAIN_SUFFIXES`（多租户云存储与 CDN 后缀），对外联与外传规则仅放行严格基础设施域名；`ip_class` 采用 `lru_cache` 加速高频解析，并提供零填充安全的 `normalize_logon_id`。
+  - `templates.py` 对 Windows/Linux 路径实施统一多斜杠折叠与环境变量归一化并缓存结果，提取外部入站、非常规域名与稀有外联 IP 等实体键，并在事件模板中区分特权凭据读取、命名管道、防火墙规则名与非常规端口桶；基于官方训练集构建内置先验表 `a_board_bg_templates.json.gz`（`10,099` 条模板、`161` 个镜像、`7` 个模态家族）。
+  - `baseline.py` 按遥测模态家族与操作系统分别维护场景基线计数，综合使用平滑 IDF、`0.35` 软先验权重、`a_df >= 1` 跨场景强背景抑制、面向 21 场景共享攻击模式的单调新颖度衰减以及收紧后的单场景长周期守护进程过滤（豁免外联模板与稀有实体），在高背景重叠的企业环境中兼顾低误报与新颖攻击检出。
 - **通用规则、语义战术池与有状态序列检测**（`detectors/`）：
   - `universal_rules.py` 提供基于系统与网络通用原语的单事件行为评估器，严格区分不可背景抑制的高置信攻击硬锚点与可受跨场景背景抑制的常规运维/持久化/防火墙变更/内网异常端口规则，将 HTTP POST 数据外传阈值设为 `500,000` 字节；
   - `ta_semantics.py` 结合进程执行、安全敏感模块侧加载、已证实横向移动与稀有公网外联等通用原语生成证据锚定的战术候选池；
@@ -80,22 +80,22 @@ flowchart TD
 ### 3.2 上下文工程（`submission_agent/context/`）
 
 - **渐进式领域知识与账本优先压缩**（`skills.py`、`compactor.py`）：按场景模态按需注入检查清单；`compactor.py` 在压缩历史对话以控制字符预算的同时，保留首轮预展开的 `<INITIAL_LEAD_EVIDENCE>` 核心证据块，并严格维持 `system -> (user -> assistant)* -> user` 对话交替结构。
-- **扁平时间线终审与蓝军视图**（`assembler.py`、`prompts.py`）：`build_adjudicator_bundle` 与 `build_challenge_messages` 以中性客观提示按时间顺序直接展示全部候选集群（`C#`）与核心事件（`E#`，上限 `150` / `75` 条），通过内联 `(pid=... proc=... parent=...)` 保留完整进程血缘而无截断折叠，并通过本地 `_LedgerSummaryView` Protocol 读取 `InvestigationLedger` 摘要，保持 `context -> tools -> ...` 的单向分层约束。
-- **跨源步骤对齐的 150 事件 TA 矩阵**（`assembler.py`）：在全部确认事件上按正交战术覆盖、全主机及 `(source_type, cluster)` 筛选最多 `150` 条代表证据，按进程号统一多传感器 `[STEP XX]` 编号，并支持在共享前缀之后灵活注入调查阶段产出的 `draft_tactics` 草案，同时保持前缀缓存命中率。
+- **扁平时间线终审与蓝军视图**（`assembler.py`、`prompts.py`）：`build_adjudicator_bundle_with_visibility` 与 `build_challenge_messages` 以中性客观提示按时间顺序直接展示全部候选集群（`C#`）与核心事件（`E#`，统一上限 `180` 条并记录可见集合），通过内联 `(pid=... proc=... parent=...)` 保留完整进程血缘而无截断折叠，透传初筛多数良性上下文，并通过本地 `_LedgerSummaryView` Protocol 读取 `InvestigationLedger` 摘要，保持 `context -> tools -> ...` 的单向分层约束。
+- **跨源步骤对齐的 150 事件 TA 矩阵**（`assembler.py`）：在全部确认事件上按正交战术覆盖、全主机及 `(source_type, cluster)` 筛选最多 `150` 条代表证据，按进程号统一多传感器 `[STEP XX]` 编号，移除次级语义诱导标签并过滤已被终审剔除的草案失效别名，同时支持在共享前缀之后交替注入 `draft_tactics` 保持前缀缓存命中率。
 
 ### 3.3 八节点编排与状态恢复（`submission_agent/orchestration/`）
 
-1. **`build_env`**：构图并生成独立可用的确定性检查点，按当前场景剩余预算与时间计算执行档位（1–4）。
-2. **`triage`**：调度三家族 4 票并发初筛（2 票 `deepseek-v4.1-flash(none)` 含尾段乱序 + 1 票 `hy4-flash(low)` + 1 票 `glm-5.3-flash(low)`），共享 `<TELEMETRY_DATA>` 前缀缓存，以有效返回票数为基准计算攻良共识与簇级入选门槛。
-3. **`blindspot_audit`**：对初步判良或零候选簇场景执行针对全量存储的纯 Flash 盲区复查，捕获零规则活体利用行为。
-4. **`investigate`**：在配置限额与动态墙钟守卫下开展工具取证调查，首轮采用 `deepseek-v4.1-flash(none)` 快速展开，后续轮次切换至 `effort="low"`，配合内联预展开、伴生簇扩展与稀疏追查，并在收尾时输出可选战术草案 `draft_tactics`。
-5. **`challenge`**：当触发高不确定性条件（`blindspot_escalated`、`disputed_triage`、`zero_strong_rule_attack`）时调度 `glm-5.3` 进行深度蓝军质询，当触发常规降噪条件（`multi_host_proposal`、`high_ambient_or_periodic`）时由 `deepseek-v4.1-flash` 快速核查，在包含伴生簇的扁平时间线（上限 `75` 事件）上输出实质性冲突标志 `conflict` 与待排除事件清单 `exclude_pids`。
-6. **`adjudicate`**：先通过 `fit_panel_to_budget` 按单场景剩余预算完成前置缩编，再以三家族强面板（`[DS(low), glm-5.3(low), hy4(none)]`）在扁平时间线（上限 `150` 事件）上并行终审；执行“两把钥匙”误报剔除（需蓝军排除与终审投票双重印证），在 `not challenge.conflict` 条件下对伴生簇保底限幅（`<=60`），尊重 `0/3` 全票否决并联动 `cohesion_guard` 剔除无因果旁观噪声。
-7. **`ta_attribute`**：先执行 `fit_panel_to_budget` 再调度 5 票跨家族均衡面板（2:2:1 分布，按预算与事件数决定是否启用第 2 票 `glm-5.3`），交替注入 `draft_tactics` 草案，结合 `ta_calibrator.py` 的投票加权正交 Top-3 选证、双传感器同动作去重与真实进程执行校准，生成最终战术与证据映射。
+1. **`build_env`**：构图并生成独立可用的确定性检查点，按实时剩余场景数、剩余预算与时间计算执行档位（1–4），强信号簇筛选对齐重复与超大规模过滤门控。
+2. **`triage`**：调度三家族 4 票并发初筛（2 票 `deepseek-v4.1-flash(none)` 共享完全一致的 `<TELEMETRY_DATA>` 前缀缓存 + 1 票 `hy4-flash(low)` + 1 票 `glm-5.3-flash(low)`），以有效返回票数为基准计算攻良共识与 `max(2, ceil(attack_votes / 2))` 簇入选门槛；当全票良性且无确定性锚点时直接进入盲区审计。
+3. **`blindspot_audit`**：对初步判良或零候选簇场景执行基于跨场景基线与安全权重排序的纯 Flash 盲区复查，捕获零规则活体利用行为。
+4. **`investigate`**：在配置限额与动态墙钟守卫下开展工具取证调查，首轮采用 `deepseek-v4.1-flash(none)` 快速展开并内联预展开最多 3 个高优候选簇（上限 `40` 事件），后续轮次切换至 `effort="low"`，将工具高价值发现写入调查账本并在收尾时输出可选战术草案 `draft_tactics`。
+5. **`challenge`**：当触发高不确定性条件（`blindspot_escalated`、`disputed_triage`、`triage_benign_override`、`zero_strong_rule_attack`）时调度 `glm-5.3` 进行深度蓝军质询，当触发常规降噪条件（`multi_host_proposal`、`periodic_bg`、`large_noisy_proposal`）时由 `deepseek-v4.1-flash` 快速核查，在共享的 180 事件扁平时间线与缓存基线统计上输出实质性冲突标志 `conflict` 与待排除事件清单 `exclude_pids`。
+6. **`adjudicate`**：先通过 `fit_panel_to_budget` 按单场景剩余预算完成前置缩编，再以三家族强面板（`[DS(low), glm-5.3(low), hy4(none)]`）在 180 事件扁平时间线上并行终审；执行“两把钥匙”误报剔除与非容器旁观进程 `CREATE` 级联排除，同时保护已确认攻击进程 `<2s` 启动期系统 DLL 加载与未进入 180 视野的骨架过滤；当初筛多数或全票良性被覆写时自动收紧多数/全票攻击门槛；尊重 `0/3` 全票否决并联动 `cohesion_guard` 剔除无因果旁观噪声。
+7. **`ta_attribute`**：先执行 `fit_panel_to_budget` 再调度 5 票跨家族均衡面板（`glm-5.3` 上限 `1` 票，确保三家族覆盖与成本稳定），交替注入清洗后的 `draft_tactics` 草案，结合 `ta_calibrator.py` 的投票主导正交 Top-3 选证（零票规则隔离至回退池）、双传感器同动作去重与收紧后的强锚点回填，生成最终战术与证据映射。
 8. **`finalize`**：执行官方 v2 格式规范化清洗、原子写盘与校验落盘。
 
 ### 3.4 模型路由、预算一致性与五模型仿真（`submission_agent/llm/`、`scripts/`）
 
-- **统一费用估算与前置缩编**（`catalog.py`、`budget.py`、`router.py`）：由 `catalog.py` 中的 `estimate_request_cost_cny` 提供单一权威的请求费用估算口径，客户端预留与路由决策共享一致参数；`router.py` 的 `fit_panel_to_budget` 在高价面板并发发起前按剩余预算主动将重型槽位降级为 Flash，避免并发预留冲突导致低价投票槽位被挤掉；格式校验失败触发修复重试时完整保留系统提示词与上轮错误明细。
-- **流式网关与 AIMD 动态并发调节**（`client.py`）：内置线程安全的 AIMD 并发调节器（最大并发 `8`，仅在 HTTP 429/503/并发限流时按 `0.7x` 收缩并在连续 `8` 次成功后逐步恢复）；针对各模型档位设置精细的空正文推理上限保护，具备 HTTP 402/422 余额前置熔断、SSE 空心跳跳过与断流截断 JSON 容错提取，并在日志中稳定输出 `scen=<场景名>` 归属标识。
+- **统一费用估算与前置缩编**（`catalog.py`、`budget.py`、`router.py`）：由 `catalog.py` 中的 `estimate_request_cost_cny` 提供单一权威的请求费用估算口径，客户端预留与路由决策共享一致参数；`router.py` 的 `fit_panel_to_budget` 在高价面板并发发起前按单场景与全局剩余预算较小值主动将重型槽位降级为 Flash，全局预算紧张时允许无损降级至 Flash 继续完成推理；格式校验失败触发修复重试时保留完整系统提示词与最大 `16,000` 字符上下文。
+- **流式网关与按提供商独立 AIMD 并发调节**（`client.py`）：内置线程安全的按提供商独立 AIMD 并发调节器（全局最大并发 `12`、单提供商上限 `6`，先获取并发槽位再锁定预算，仅在 HTTP 429/503/并发限流时按 `0.7x` 收缩受影响提供商并在连续 `4` 次成功后逐步恢复）；针对各模型档位设置经实证校准的空正文推理上限保护，具备 HTTP 402/422 余额前置熔断、SSE 空心跳跳过与断流截断 JSON 容错提取，并在日志中稳定输出 `scen=<场景名>` 归属标识。
 - **状态化五模型平台预算仿真**（`scripts/simulate_platform_budget.py`）：按 `scen=` 精确归因并发交错日志中的每一次模型调用与超时成本，支持 21 场景 3 路并发状态机回放（`stateful_mixed_17_4` 与 `stateful_stress21`）测算含 `+8%` 缓冲的整场预期费用、档位分布与准入余量。

@@ -18,6 +18,93 @@ logger = get_logger("aptagent.orchestration.investigate")
 
 _CID_TEXT_RE = re.compile(r"\bC\d{3}\b", re.IGNORECASE)
 _ALIAS_TEXT_RE = re.compile(r"\bE\d+\b", re.IGNORECASE)
+_HIGH_VALUE_TOOL_MARKERS = (
+    "RULE:",
+    "NEW_BIN",
+    "RAW_STORE",
+    "decoded_powershell:",
+    "command_line:",
+    "ScriptBlockText:",
+    "TaskContent:",
+)
+
+
+def _record_tool_evidence_facts(
+    state: InvestigationState,
+    rendered_text: str,
+    *,
+    recorded_keys: set[str],
+    max_total: int = 6,
+) -> None:
+    if len(recorded_keys) >= max_total or not rendered_text:
+        return
+    blocks = re.split(r"(?:^|\n)\[Call \d+\]\n", rendered_text)
+    for blk in blocks:
+        if len(recorded_keys) >= max_total:
+            break
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        hdr = lines[0]
+        if " error:" in hdr or "DUPLICATE QUERY" in hdr or "no events matched" in hdr or "matched 0 events" in hdr:
+            continue
+        if hdr.startswith("read_event_detail("):
+            end_p = hdr.find(")")
+            alias = hdr[len("read_event_detail(") : end_p].strip().upper() if end_p > 0 else ""
+            picked_bits: list[str] = []
+            for prefix in ("decoded_powershell:", "command_line:", "ScriptBlockText:", "TaskContent:", "Details:", "network:", "target:", "image:", "raw:"):
+                for ln in lines[1:]:
+                    if ln.startswith(prefix):
+                        picked_bits.append(ln)
+                        break
+                if sum(len(x) for x in picked_bits) >= 180:
+                    break
+            body = " | ".join(picked_bits) if picked_bits else " ".join(lines[1:3])
+            fact = f"detail({alias or '-'}): {body}"[:220].strip()
+            fkey = f"detail:{alias}:{fact[:80]}"
+            if body and fkey not in recorded_keys:
+                recorded_keys.add(fkey)
+                state.ledger.add_hypothesis(
+                    StepHypothesis(
+                        step_id=f"EV{len(recorded_keys)}",
+                        summary=fact,
+                        core_aliases=[alias] if alias else [],
+                        cluster_ids=[],
+                        tactics=[],
+                    )
+                )
+        elif hdr.startswith(("search_host_timeline(", "search_indicator(")):
+            tool_tag = "timeline" if hdr.startswith("search_host_timeline(") else "indicator"
+            cand_lines: list[tuple[int, str]] = []
+            for ln in lines[1:]:
+                if ln.startswith("..."):
+                    continue
+                if not _ALIAS_TEXT_RE.search(ln):
+                    continue
+                prio = 2 if any(m in ln for m in _HIGH_VALUE_TOOL_MARKERS[:3]) else 1
+                cand_lines.append((prio, ln))
+            cand_lines.sort(key=lambda item: -item[0])
+            added_here = 0
+            for _, ln in cand_lines:
+                if len(recorded_keys) >= max_total or added_here >= 2:
+                    break
+                aliases = list(dict.fromkeys(m.group(0).upper() for m in _ALIAS_TEXT_RE.finditer(ln)))[:4]
+                cids = list(dict.fromkeys(m.group(0).upper() for m in _CID_TEXT_RE.finditer(ln)))[:3]
+                fact = f"{tool_tag}: {ln}"[:220].strip()
+                fkey = f"{tool_tag}:{aliases[0] if aliases else fact[:60]}"
+                if fkey in recorded_keys:
+                    continue
+                recorded_keys.add(fkey)
+                added_here += 1
+                state.ledger.add_hypothesis(
+                    StepHypothesis(
+                        step_id=f"EV{len(recorded_keys)}",
+                        summary=fact,
+                        core_aliases=aliases,
+                        cluster_ids=cids,
+                        tactics=[],
+                    )
+                )
 
 
 def _record_ledger_claims(state: InvestigationState, data: dict[str, Any]) -> None:
@@ -202,36 +289,63 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         require_tool_before_benign = state.triage.attack_votes >= 2
     elif state.triage.status == "benign_strong_check":
         strong_ids = [c.cluster_id for c in state.strong_signal_clusters[:5]]
-        extra_leads = [cid for cid in state.triage.lead_cluster_ids if cid not in strong_ids][:4]
-        targets = strong_ids + extra_leads
-        vote_guidance = (
-            f"First-pass triage flagged cluster(s) requiring tool verification: {targets or ['none']}. "
-            "Inspect their raw events and entity baselines objectively before deciding whether this is an attack or benign noise."
-        )
+        det_ids = [c.cluster_id for c in state.deterministic_clusters[:5] if c.cluster_id not in strong_ids]
+        extra_leads = [cid for cid in state.triage.lead_cluster_ids if cid not in strong_ids and cid not in det_ids][:4]
+        targets = strong_ids + det_ids + extra_leads
+        if state.triage.attack_votes == 0 and state.triage.total_valid >= 2:
+            vote_guidance = (
+                f"First-pass triage voted unanimous benign (0/{state.triage.total_valid}), "
+                f"while deterministic anchors flagged cluster(s) for verification: {targets or ['none']}. "
+                "Inspect their raw events and entity baselines objectively; confirm attack only if concrete malicious behavior is proven rather than routine enterprise admin or dev activity."
+            )
+        else:
+            vote_guidance = (
+                f"First-pass triage was benign-leaning ({state.triage.attack_votes}/{state.triage.total_valid} attack votes), "
+                f"with cluster(s) requiring tool verification: {targets or ['none']}. "
+                "Inspect their raw events and entity baselines objectively before deciding whether this is an attack or benign noise."
+            )
         require_tool_before_benign = bool(targets)
 
     preexpand_clusters: list[EntityCluster] | None = None
     if not state.is_compact:
-        preexpand_clusters = (
-            list(state.blindspot_lead_clusters[:3])
-            or list(state.triage.consensus_clusters[:3])
-            or list(state.strong_signal_clusters[:3])
-            or [c for cid in state.triage.lead_cluster_ids[:3] if (c := graph.get_cluster(cid)) is not None]
-        ) or None
+        merged_pre: list[EntityCluster] = []
+        seen_pre: set[str] = set()
+
+        def _add_pre(c_obj: EntityCluster | None) -> None:
+            if c_obj is not None and c_obj.cluster_id not in seen_pre and len(merged_pre) < 3:
+                seen_pre.add(c_obj.cluster_id)
+                merged_pre.append(c_obj)
+
+        if state.blindspot_lead_clusters:
+            for c in state.blindspot_lead_clusters[:3]:
+                _add_pre(c)
+        elif state.triage.consensus_clusters:
+            for c in state.triage.consensus_clusters[:2]:
+                _add_pre(c)
+            for cid in state.triage.lead_cluster_ids[:1]:
+                _add_pre(graph.get_cluster(cid))
+            for c in state.triage.consensus_clusters[2:3]:
+                _add_pre(c)
+        else:
+            for c in state.strong_signal_clusters[:2]:
+                _add_pre(c)
+            for cid in state.triage.lead_cluster_ids[:1]:
+                _add_pre(graph.get_cluster(cid))
         if (
-            preexpand_clusters
-            and len(preexpand_clusters) < 3
-            and any(c.max_rule_score >= 0.85 for c in preexpand_clusters)
+            merged_pre
+            and len(merged_pre) < 3
+            and any(c.max_rule_score >= 0.85 for c in merged_pre)
         ):
-            pre_seen = {c.cluster_id for c in preexpand_clusters}
             extra_comp = [
                 c
-                for c in find_companion_clusters(graph, preexpand_clusters)
-                if c.cluster_id not in pre_seen
+                for c in find_companion_clusters(graph, merged_pre)
+                if c.cluster_id not in seen_pre
             ][:1]
             if extra_comp:
                 basket.register_visible_clusters([c.cluster_id for c in extra_comp], is_initial=False)
-                preexpand_clusters.extend(extra_comp)
+                for c in extra_comp:
+                    _add_pre(c)
+        preexpand_clusters = merged_pre or None
 
     preexpand_pids = (
         list(state.blindspot_lead_pids[:24])
@@ -249,7 +363,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         vote_guidance=vote_guidance,
         ledger=state.ledger,
         preexpand_clusters=preexpand_clusters,
-        max_preexpand_events=44,
+        max_preexpand_events=40,
         preexpand_pids=preexpand_pids,
     )
 
@@ -265,7 +379,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
     did_benign_nudge = False
     did_sparse_followup = False
     did_companion_expand = False
-    did_turn0_retry = False
+    recorded_tool_facts: set[str] = set()
     best_attack = initial_best_attack
     is_finalizing_turn = False
 
@@ -282,7 +396,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         if rem_s <= 16.0 or state.remaining_budget() < 0.01:
             break
         is_ds_turn0 = tool_turns == 0 and "deepseek" in (primary_model or "").lower()
-        effort = "none" if (is_ds_turn0 or (tool_turns == 0 and did_turn0_retry)) else "low"
+        effort = "none" if is_ds_turn0 else "low"
         max_toks = 3072 if effort == "none" else (6144 if is_finalizing_turn else 4096)
         timeout_s = 80.0 if is_finalizing_turn else 65.0
 
@@ -303,16 +417,6 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         )
         state.record_llm_usage(res.cost_cny, calls=1 if res.response is not None else 0)
         if not res.ok or not res.data:
-            if (
-                tool_turns == 0
-                and not did_turn0_retry
-                and effort != "none"
-                and state.remaining_seconds() >= 40.0
-                and state.remaining_budget() >= 0.05
-            ):
-                did_turn0_retry = True
-                logger.warning("[%s] Investigator turn-0 failed (%s); retrying with effort=none.", graph.scenario_name, res.error)
-                continue
             logger.warning("[%s] Investigator turn failed: %s", graph.scenario_name, res.error)
             break
 
@@ -339,6 +443,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
 
             batch = toolbox.execute_batch(calls, max_calls=4, max_total_chars=16000)
             _record_baseline_outputs(state, batch.rendered_text)
+            _record_tool_evidence_facts(state, batch.rendered_text, recorded_keys=recorded_tool_facts, max_total=6)
             _record_ledger_claims(state, data)
             tool_turns += 1
             messages.append({"role": "assistant", "content": _serialize_turn(data)})

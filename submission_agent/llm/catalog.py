@@ -120,9 +120,9 @@ def estimate_request_cost_cny(
     elif eff == "medium":
         exp_out = min(max_tokens, 2800)
     elif eff == "none":
-        exp_out = min(max_tokens, 700)
+        exp_out = min(max_tokens, 650)
     else:
-        exp_out = min(max_tokens, 1600)
+        exp_out = min(max_tokens, 1100)
     return estimate_cost_cny(model, approx_in, exp_out)
 
 

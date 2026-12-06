@@ -479,7 +479,13 @@ class TestV21Features(unittest.TestCase):
             {"role": "user", "content": "tool out 2 " * 500},
         ]
         compacted = compact_messages(msgs, ledger=ledger, max_total_chars=8000)
-        self.assertLessEqual(len(compacted[1]["content"]), 6200)
+        self.assertEqual(compacted[0], msgs[0])
+        self.assertEqual(compacted[1], msgs[1])
+        self.assertLess(len(compacted), len(msgs))
+        self.assertLess(
+            sum(len(m["content"]) for m in compacted),
+            sum(len(m["content"]) for m in msgs),
+        )
 
     def test_wave6_router_aimd_structured_and_stateful_sim(self) -> None:
         val_ch = validate_role_output(
@@ -945,7 +951,36 @@ class TestV21Features(unittest.TestCase):
         )
         with mock.patch.object(st_keep.router, "call_structured", return_value=adj_keep):
             adjudicate_node(st_keep)
-        self.assertEqual([c.cluster_id for c in st_keep.final_clusters], ["C001", "C002"])
+        self.assertEqual([c.cluster_id for c in st_keep.final_clusters], ["C001"])
+
+        adj_with_c2 = StructuredCallResult(
+            ok=True,
+            data={
+                "action": "verdict",
+                "verdict": "attack",
+                "confirmed_clusters": ["C001", "C002"],
+                "confidence": 0.90,
+            },
+            response=LLMResponse("{}", "deepseek-v4.1-flash", "low", 10, 10, 0.001),
+            model="deepseek-v4.1-flash",
+            cost_cny=0.001,
+        )
+        st_partial = _make_state(g_comp, [c_anc, c_comp], tier=1, rem_budget=0.80)
+        st_partial.proposal = InvestigationProposal(
+            verdict="attack",
+            confirmed_clusters=[c_anc],
+            confidence=0.88,
+            tool_turns=1,
+        )
+
+        def _partial_vote(**kwargs: object) -> StructuredCallResult:
+            if kwargs.get("model") == "deepseek-v4.1-flash":
+                return adj_with_c2
+            return adj_keep
+
+        with mock.patch.object(st_partial.router, "call_structured", side_effect=_partial_vote):
+            adjudicate_node(st_partial)
+        self.assertEqual([c.cluster_id for c in st_partial.final_clusters], ["C001", "C002"])
 
         st_challenged = _make_state(g_comp, [c_anc, c_comp], tier=1, rem_budget=0.80)
         st_challenged.proposal = InvestigationProposal(
@@ -956,7 +991,7 @@ class TestV21Features(unittest.TestCase):
         )
         st_challenged.challenge.ran = True
         st_challenged.challenge.conflict = True
-        with mock.patch.object(st_challenged.router, "call_structured", return_value=adj_keep):
+        with mock.patch.object(st_challenged.router, "call_structured", side_effect=_partial_vote):
             adjudicate_node(st_challenged)
         self.assertEqual([c.cluster_id for c in st_challenged.final_clusters], ["C001"])
 

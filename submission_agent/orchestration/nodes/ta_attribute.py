@@ -57,11 +57,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             ["glm-5.3", "glm-5.3-flash"],
             ["hy4", "hy4-flash"],
             ["deepseek-v4.1-flash"],
-            (
-                ["glm-5.3", "hy4", "glm-5.3-flash"]
-                if (rem_b >= 0.48 and len(confirmed_ids) <= 65)
-                else ["hy4", "hy4-flash", "glm-5.3-flash"]
-            ),
+            ["glm-5.3-flash", "hy4-flash", "hy4"],
         ]
     elif rem_s >= 40.0 and rem_b >= 0.06:
         primary_count = 3
@@ -135,7 +131,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
             "ta_specialist",
             raw_panel,
             slot_messages[: len(raw_panel)],
-            budget_cny=state.remaining_budget(),
+            budget_cny=min(state.remaining_budget(), router.client.budget.remaining_cny),
             effort_overrides=eff_overrides,
         )
         active_slots: list[tuple[str, float, list[dict[str, str]]]] = []
@@ -265,7 +261,7 @@ def ta_attribute_node(state: InvestigationState) -> InvestigationState:
                     "ta_specialist",
                     tb_panel,
                     [ta_msgs_no_draft],
-                    budget_cny=state.remaining_budget(),
+                    budget_cny=min(state.remaining_budget(), router.client.budget.remaining_cny),
                 )
                 tb_model = tb_fitted[0] if tb_fitted else None
                 if tb_model:

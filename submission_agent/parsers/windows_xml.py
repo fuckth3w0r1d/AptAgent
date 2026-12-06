@@ -22,7 +22,9 @@ _COMPUTER_RE = re.compile(r"<Computer>([^<]+)</Computer>")
 _CHANNEL_RE = re.compile(r"<Channel>([^<]+)</Channel>")
 _PROVIDER_RE = re.compile(r"""<Provider\b[^>]*Name=['"]([^'"]+)['"]""")
 _EXEC_PID_RE = re.compile(r"""<Execution\b[^>]*ProcessID=['"](\d+)['"]""")
-_DATA_RE = re.compile(r"""<Data\b[^>]*?\bName=['"]([^'"]+)['"][^>]*?(?:/>|>(.*?)</Data>)""", re.DOTALL)
+_DATA_RE = re.compile(
+    r"""<Data\b[^<>]*?\bName=['"]([^'"]+)['"](?:[^<>/]|/(?!>))*(?:/>|>([^<]*(?:<(?!/Data>)[^<]*)*)</Data>)"""
+)
 _UNNAMED_DATA_RE = re.compile(r"<Data>([^<]+)</Data>")
 _USER_DATA_BLOCK_RE = re.compile(r"<UserData\b[^>]*>(.*?)</UserData>", re.DOTALL)
 _XML_LEAF_RE = re.compile(r"<(?:[\w.-]+:)?([A-Za-z_][\w.-]*)\b[^>]*>([^<]+)</(?:[\w.-]+:)?\1>")
@@ -307,12 +309,18 @@ def parse_windows_xml_record(
         extra["unnamed_data"] = unnamed_vals[:6]
     for key in (
         "ParentCommandLine",
+        "ParentProcessGuid",
+        "ParentProcessGUID",
         "OriginalFileName",
         "IntegrityLevel",
+        "TokenElevationType",
+        "MandatoryLabel",
         "CurrentDirectory",
         "Signed",
         "SignatureStatus",
         "Signature",
+        "SubjectDomainName",
+        "TargetDomainName",
         "LogonType",
         "LogonProcessName",
         "AuthenticationPackageName",
@@ -323,6 +331,8 @@ def parse_windows_xml_record(
         "SubjectLogonId",
         "TargetProcessGuid",
         "TargetProcessGUID",
+        "SourceProcessGuid",
+        "SourceProcessGUID",
         "NetworkAddress",
         "NetworkPort",
         "ShareName",
@@ -339,6 +349,9 @@ def parse_windows_xml_record(
         "StartModule",
         "StartFunction",
         "Hashes",
+        "Hash",
+        "Archived",
+        "Type",
         "ServiceName",
         "ServiceFileName",
         "ImagePath",
@@ -397,6 +410,13 @@ def parse_windows_xml_record(
         extra["Old Value"] = old_val
     if new_val:
         extra["New Value"] = new_val
+    for gkey in list(extra):
+        if gkey.lower().endswith("processguid"):
+            norm_g = normalize_guid(extra[gkey])
+            if norm_g:
+                extra[gkey] = norm_g
+            else:
+                del extra[gkey]
     for lid_key in ("TargetLogonId", "TargetLinkedLogonId", "SubjectLogonId"):
         if lid_key in extra:
             norm_lid = normalize_logon_id(str(extra[lid_key]))

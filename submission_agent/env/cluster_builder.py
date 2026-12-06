@@ -33,6 +33,7 @@ from submission_agent.env.models import (
     normalize_logon_id,
 )
 from submission_agent.env.witness_extractor import is_security_sensitive_registry
+from submission_agent.parsers.common import normalize_guid
 from submission_agent.schema import LATERAL_PORTS, ip_class, norm_path, path_basename, short_user
 
 if TYPE_CHECKING:
@@ -40,6 +41,17 @@ if TYPE_CHECKING:
 
 
 _GENERIC_BRIDGE_FILENAMES = frozenset({"config.xml", "update.exe", "setup.exe", "install.exe"})
+_WEB_SHELL_INTERMEDIATES = frozenset({"sh", "bash", "dash", "zsh", "cmd.exe", "powershell.exe", "pwsh.exe"})
+_LATERAL_CMD_RULES = frozenset(
+    {
+        "LATERAL_REMOTE_EXEC",
+        "LATERAL_WINRM_SESSION",
+        "LATERAL_SMB_ADMIN_SHARE",
+        "LATERAL_SSH_MOVEMENT",
+        "LATERAL_DCERPC_REMOTE_EXEC",
+    }
+)
+_LATERAL_REMOTE_EXEC_PARENTS = REMOTE_EXEC_PARENTS | frozenset({"services.exe", "psexesvc.exe"})
 _HIGH_RISK_BRIDGE_DROP_DIRS = (
     "/temp/",
     "/tmp/",
@@ -488,6 +500,7 @@ def _bridge_web_server_children(
     graph: ScenarioEntityGraph,
     seed_proc_keys: set[str],
     seed_zeek_uids: set[str],
+    dsu: DisjointSet,
     claimed_event_ids: set[str],
 ) -> None:
     sig_web_ts_by_host: dict[str, tuple[list[float], list[str]]] = {}
@@ -505,38 +518,119 @@ def _bridge_web_server_children(
             sig_web_ts_by_host[h] = ([r[0] for r in rows], [r[1] for r in rows])
 
     zeek_http_ts_by_src_ip: dict[str, tuple[list[float], list[str]]] = {}
+    zeek_http_ts_by_dst_ip: dict[str, tuple[list[float], list[tuple[int, str]]]] = {}
     tmp_zhttp: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    tmp_zhttp_dst: dict[str, list[tuple[float, int, str]]] = defaultdict(list)
+    seen_zhttp_dst: set[tuple[str, str]] = set()
     for zuid in seed_zeek_uids:
         for zpid in graph.zeek_by_uid.get(zuid, ()):
             zev = graph.events[zpid]
-            if zev.source_type == "zeek_http" and zev.src_ip and zev.timestamp is not None:
+            if zev.source_type != "zeek_http" or zev.timestamp is None:
+                continue
+            if zev.src_ip:
                 tmp_zhttp[zev.src_ip].append((zev.timestamp, zuid))
+            if zev.dst_ip and (zev.dst_ip, zuid) not in seen_zhttp_dst:
+                seen_zhttp_dst.add((zev.dst_ip, zuid))
+                has_rule = 1 if zpid in graph.rule_hits_by_id else 0
+                tmp_zhttp_dst[zev.dst_ip].append((zev.timestamp, has_rule, zuid))
+    for zpid, zev in graph.events.items():
+        if zev.source_type != "zeek_http" or not zev.uid or not zev.dst_ip or zev.timestamp is None:
+            continue
+        if (zev.dst_ip, zev.uid) in seen_zhttp_dst:
+            continue
+        if zpid in graph.rule_hits_by_id or zpid in graph.novelty_scores or graph.is_rare_ext_ip(zev.src_ip):
+            seen_zhttp_dst.add((zev.dst_ip, zev.uid))
+            has_rule = 1 if zpid in graph.rule_hits_by_id else 0
+            tmp_zhttp_dst[zev.dst_ip].append((zev.timestamp, has_rule, zev.uid))
     for sip, rows in tmp_zhttp.items():
         rows.sort(key=lambda item: item[0])
         zeek_http_ts_by_src_ip[sip] = ([r[0] for r in rows], [r[1] for r in rows])
+    for dip, rows in tmp_zhttp_dst.items():
+        rows.sort(key=lambda item: item[0])
+        zeek_http_ts_by_dst_ip[dip] = ([r[0] for r in rows], [(r[1], r[2]) for r in rows])
 
     for pkey in list(seed_proc_keys):
         node = graph.procs[pkey]
-        if is_web_server_basename(path_basename(node.parent_image)) and node.create_ts is not None:
-            w_idx = sig_web_ts_by_host.get(node.host)
-            if w_idx is None:
-                continue
+        if node.create_ts is None:
+            continue
+        pbase = path_basename(node.parent_image)
+        is_direct_web = is_web_server_basename(pbase)
+        web_shell_parent_key = ""
+        if (
+            not is_direct_web
+            and pbase in _WEB_SHELL_INTERMEDIATES
+            and node.parent_key
+            and node.parent_key in graph.procs
+        ):
+            pnode = graph.procs[node.parent_key]
+            if is_web_server_basename(path_basename(pnode.parent_image)):
+                web_shell_parent_key = node.parent_key
+        if not is_direct_web and not web_shell_parent_key:
+            continue
+        if web_shell_parent_key:
+            seed_proc_keys.add(web_shell_parent_key)
+            dsu.find(f"P:{web_shell_parent_key}")
+            dsu.find(f"P:{pkey}")
+            dsu.union(f"P:{web_shell_parent_key}", f"P:{pkey}")
+        anchor_ts_list = [node.create_ts]
+        if web_shell_parent_key:
+            pnode_ts = graph.procs[web_shell_parent_key].create_ts
+            if pnode_ts is not None and abs(node.create_ts - pnode_ts) <= 60.0:
+                anchor_ts_list.insert(0, pnode_ts)
+        matched_web_access = False
+        w_idx = sig_web_ts_by_host.get(node.host)
+        if w_idx is not None:
             wts, wpids = w_idx
-            lo = bisect.bisect_left(wts, node.create_ts - 30.0)
-            hi = bisect.bisect_right(wts, node.create_ts + 2.0)
-            for i in range(lo, hi):
-                wpid = wpids[i]
-                wev = graph.events[wpid]
-                node.aux_ids.append(wpid)
-                node.rule_hits.extend(graph.rule_hits_by_id.get(wpid, []))
-                claimed_event_ids.add(wpid)
-                z_idx = zeek_http_ts_by_src_ip.get(wev.src_ip)
-                if z_idx is not None and wev.timestamp is not None:
-                    zts, zuids = z_idx
-                    zlo = bisect.bisect_left(zts, wev.timestamp - 5.0)
-                    zhi = bisect.bisect_right(zts, wev.timestamp + 5.0)
-                    for zi in range(zlo, zhi):
-                        node.zeek_uids.add(zuids[zi])
+            seen_wpids: set[str] = set()
+            for ref_ts in anchor_ts_list:
+                lo = bisect.bisect_left(wts, ref_ts - 30.0)
+                hi = bisect.bisect_right(wts, ref_ts + 2.0)
+                for i in range(lo, hi):
+                    wpid = wpids[i]
+                    if wpid in seen_wpids:
+                        continue
+                    seen_wpids.add(wpid)
+                    matched_web_access = True
+                    wev = graph.events[wpid]
+                    if wpid not in node.aux_ids:
+                        node.aux_ids.append(wpid)
+                        node.rule_hits.extend(graph.rule_hits_by_id.get(wpid, []))
+                    claimed_event_ids.add(wpid)
+                    z_idx = zeek_http_ts_by_src_ip.get(wev.src_ip)
+                    if z_idx is not None and wev.timestamp is not None:
+                        zts, zuids = z_idx
+                        zlo = bisect.bisect_left(zts, wev.timestamp - 5.0)
+                        zhi = bisect.bisect_right(zts, wev.timestamp + 5.0)
+                        for zi in range(zlo, zhi):
+                            node.zeek_uids.add(zuids[zi])
+        if not matched_web_access:
+            host_ips = set(graph.host_to_ips.get(node.host, ()))
+            canon_host = graph.resolve_host_name(node.host)
+            if canon_host and canon_host != node.host:
+                host_ips.update(graph.host_to_ips.get(canon_host, ()))
+            cand_zuids: list[tuple[int, float, str]] = []
+            seen_zuids: set[str] = set()
+            for hip in host_ips:
+                zd_idx = zeek_http_ts_by_dst_ip.get(hip)
+                if zd_idx is None:
+                    continue
+                zd_ts, zd_items = zd_idx
+                for ref_ts in anchor_ts_list:
+                    lo = bisect.bisect_left(zd_ts, ref_ts - 30.0)
+                    hi = bisect.bisect_right(zd_ts, ref_ts + 2.0)
+                    for i in range(lo, hi):
+                        has_rule, zuid = zd_items[i]
+                        if zuid in seen_zuids:
+                            continue
+                        seen_zuids.add(zuid)
+                        cand_zuids.append((-has_rule, abs(ref_ts - zd_ts[i]), zuid))
+            if cand_zuids:
+                cand_zuids.sort(key=lambda item: (item[0], item[1], item[2]))
+                for _, _, zuid in cand_zuids[:4]:
+                    node.zeek_uids.add(zuid)
+                    for zpid in graph._expand_zeek_uid(zuid):
+                        node.rule_hits.extend(graph.rule_hits_by_id.get(zpid, []))
+                        claimed_event_ids.add(zpid)
 
 
 def _bridge_lateral_movement(
@@ -570,13 +664,39 @@ def _bridge_lateral_movement(
         (eh, re.compile(rf"(?<![a-z0-9_-]){re.escape(eh)}(?![a-z0-9_-])"))
         for eh in known_endpoint_hosts
     ]
+
+    def _resolve_cmd_target_hosts(cmd: str, self_host: str, exclude_ips: set[str], ts: float | None) -> list[str]:
+        found: list[str] = []
+        seen_h: set[str] = set()
+        if not cmd:
+            return found
+        cmd_low = cmd.lower()
+        for eh, hpat in host_word_patterns:
+            if eh != self_host and eh not in seen_h and hpat.search(cmd_low):
+                seen_h.add(eh)
+                found.append(eh)
+        for m in IPV4_RE.finditer(cmd):
+            cand_ip = m.group(0)
+            if cand_ip in exclude_ips or ip_class(cand_ip) != "int":
+                continue
+            resolved_h = graph.resolve_ip_host(cand_ip, ts)
+            if (
+                resolved_h
+                and resolved_h != self_host
+                and not graph.is_sensor_host(resolved_h)
+                and resolved_h not in seen_h
+            ):
+                seen_h.add(resolved_h)
+                found.append(resolved_h)
+        return found
+
     for pkey in list(seed_proc_keys):
         if pkey in weak_read_procs:
             continue
         node = graph.procs[pkey]
         src_ips = set(graph.host_to_ips.get(node.host, set()))
         has_lateral_rule = any(
-            h.rule_id in {"LATERAL_REMOTE_EXEC", "LATERAL_WINRM_SESSION", "LATERAL_SMB_ADMIN_SHARE"}
+            h.rule_id in _LATERAL_CMD_RULES or h.rule_id.startswith("LATERAL_")
             for h in node.rule_hits
         )
         lateral_attempts: list[tuple[str, float, set[str]]] = []
@@ -586,12 +706,10 @@ def _bridge_lateral_movement(
             attempt_src_ips = src_ips | ({fev.src_ip} if fev.src_ip else set())
             ft = fev.timestamp if fev.timestamp is not None else (node.create_ts or 0.0)
             target_host = graph.resolve_ip_host(fev.dst_ip, fev.timestamp)
-            if not target_host:
-                cmd_low = node.command_line.lower()
-                for eh, hpat in host_word_patterns:
-                    if eh != node.host and hpat.search(cmd_low):
-                        target_host = eh
-                        break
+            if not target_host and node.command_line:
+                cmd_hosts = _resolve_cmd_target_hosts(node.command_line, node.host, attempt_src_ips, fev.timestamp)
+                if cmd_hosts:
+                    target_host = cmd_hosts[0]
             if not target_host and attempt_src_ips:
                 for cand_sip in attempt_src_ips:
                     s_idx = logins_ts_by_src.get(cand_sip)
@@ -609,12 +727,9 @@ def _bridge_lateral_movement(
             if target_host and target_host != node.host:
                 lateral_attempts.append((target_host, ft, attempt_src_ips))
         if not lateral_attempts and has_lateral_rule and node.command_line:
-            cmd_low = node.command_line.lower()
             ft = node.create_ts or 0.0
-            for eh, hpat in host_word_patterns:
-                if eh != node.host and hpat.search(cmd_low):
-                    lateral_attempts.append((eh, ft, src_ips))
-                    break
+            for tgt_h in _resolve_cmd_target_hosts(node.command_line, node.host, src_ips, node.create_ts):
+                lateral_attempts.append((tgt_h, ft, src_ips))
 
         for target_host, ft, attempt_src_ips in lateral_attempts:
             matched_logon_ids: set[str] = set()
@@ -656,7 +771,7 @@ def _bridge_lateral_movement(
             if t_idx is not None and (matched_logins or has_lateral_rule):
                 tts, tpkeys = t_idx
                 lo = bisect.bisect_left(tts, ft - 2.0)
-                hi = bisect.bisect_right(tts, ft + 90.0)
+                hi = bisect.bisect_right(tts, ft + 180.0)
                 for i in range(lo, hi):
                     tkey = tpkeys[i]
                     if tkey in seen_tkeys:
@@ -672,7 +787,7 @@ def _bridge_lateral_movement(
                         continue
                     t_pimg_base = path_basename(tnode.parent_image)
                     t_high = tnode.has_novel_image or any(h.score >= 0.85 for h in tnode.rule_hits)
-                    win = 90.0 if t_high else 60.0
+                    win = 180.0 if (t_high or bool(tnode.rule_hits) or bool(matched_logins)) else 120.0
                     in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
                     t_su = short_user(tnode.user)
                     if matched_login_users:
@@ -682,13 +797,13 @@ def _bridge_lateral_movement(
                             or (t_pimg_base in {"services.exe", "psexesvc.exe"} and (t_high or bool(tnode.rule_hits)))
                         )
                     else:
-                        user_compatible = not t_su or t_pimg_base in REMOTE_EXEC_PARENTS
+                        user_compatible = not t_su or t_pimg_base in _LATERAL_REMOTE_EXEC_PARENTS
                     if (matched_logins and in_win and user_compatible) or (
                         has_lateral_rule
                         and t_high
                         and tnode.create_ts is not None
-                        and -2.0 <= (tnode.create_ts - ft) <= 45.0
-                        and t_pimg_base in REMOTE_EXEC_PARENTS
+                        and -2.0 <= (tnode.create_ts - ft) <= 90.0
+                        and t_pimg_base in _LATERAL_REMOTE_EXEC_PARENTS
                     ):
                         seen_tkeys.add(tkey)
                         target_procs.append(tkey)
@@ -1103,10 +1218,10 @@ def _bridge_shared_rare_ext_ips(
         if ip not in c2_priority_ips:
             continue
         entries = sorted(set(rare_ip_nodes.get(ip, ())), key=lambda item: (item[0], item[1]))
-        if 2 <= len({t for _, t in entries}) <= 4:
+        if 2 <= len({t for _, t in entries}) <= 8:
             prev_ts, prev_tag = entries[0]
             for cur_ts, cur_tag in entries[1:]:
-                if abs(cur_ts - prev_ts) <= 1800.0:
+                if abs(cur_ts - prev_ts) <= 3600.0:
                     dsu.union(prev_tag, cur_tag)
                 prev_ts, prev_tag = cur_ts, cur_tag
 
@@ -1245,11 +1360,12 @@ def _find_injection_ts(
         if aev is None or aev.event_type != ev_type or aev.timestamp is None:
             continue
         fallback_ts.append(aev.timestamp)
-        tguid = str(aev.extra.get("TargetProcessGuid") or aev.extra.get("TargetProcessGUID") or "").strip().lower()
+        tguid = normalize_guid(aev.extra.get("TargetProcessGuid") or aev.extra.get("TargetProcessGUID") or "")
         toid = str(aev.extra.get("target_process_uuid") or aev.object_id or "").strip()
         tpid = str(aev.extra.get("target_pid") or "").strip()
+        node_guid = normalize_guid(tnode.sysmon_guid) if tnode.sysmon_guid else ""
         if (
-            (tguid and tnode.sysmon_guid and tguid == tnode.sysmon_guid)
+            (tguid and node_guid and tguid == node_guid)
             or (toid and tnode.ecar_oid and toid == tnode.ecar_oid)
             or (tpid and tnode.pid and tpid == tnode.pid)
         ):
@@ -1423,7 +1539,7 @@ def build_clusters(graph: ScenarioEntityGraph) -> None:
         seed_procs_by_host_all=seed_procs_by_host_all,
         seed_procs_ts_by_host=seed_procs_ts_by_host,
     )
-    _bridge_web_server_children(graph, seed_proc_keys, seed_zeek_uids, claimed_event_ids)
+    _bridge_web_server_children(graph, seed_proc_keys, seed_zeek_uids, dsu, claimed_event_ids)
     lateral_login_ids_by_proc = _bridge_lateral_movement(
         graph,
         seed_proc_keys,

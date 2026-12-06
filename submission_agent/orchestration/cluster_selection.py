@@ -2,9 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
 
+from submission_agent.context.assembler import build_auto_baseline_summary
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
 from submission_agent.env.models import cluster_core_ids
+
+if TYPE_CHECKING:
+    from submission_agent.orchestration.state import InvestigationState
 
 
 def select_deterministic_clusters(graph: ScenarioEntityGraph) -> list[EntityCluster]:
@@ -185,6 +190,78 @@ def is_corroborated_deterministic_stage(
         ):
             return True
     return False
+
+
+def collect_audit_clusters(
+    state: InvestigationState,
+    primary_clusters: list[EntityCluster],
+    excluded_pids: set[str],
+) -> tuple[list[EntityCluster], set[str], set[str], set[str]]:
+    graph = state.graph
+    basket = state.basket
+    if graph is None or basket is None:
+        return list(primary_clusters), set(), set(), set(excluded_pids)
+    comp_cids: set[str] = set()
+    det_anchor_cids: set[str] = set()
+    extra_audit_clusters: list[EntityCluster] = []
+    existing_cids = {c.cluster_id for c in primary_clusters}
+    if any(c.max_rule_score >= 0.85 for c in primary_clusters):
+        for c in find_companion_clusters(graph, primary_clusters):
+            if c.cluster_id not in existing_cids:
+                existing_cids.add(c.cluster_id)
+                extra_audit_clusters.append(c)
+                comp_cids.add(c.cluster_id)
+    for dc in state.deterministic_clusters:
+        if dc.cadence_tag == "PERIODIC_BG":
+            continue
+        distinct_rules = len({h.rule_id for h in dc.rule_hits})
+        is_sensor_recon = (
+            dc.max_rule_score >= 0.83
+            and bool(dc.hosts)
+            and all(graph.is_sensor_host(h) for h in dc.hosts)
+            and any(h.rule_id == "RECON_NET_SCAN_BURST" for h in dc.rule_hits)
+        )
+        if dc.max_rule_score >= 0.85 or distinct_rules >= 2 or is_sensor_recon:
+            det_anchor_cids.add(dc.cluster_id)
+            if dc.cluster_id not in existing_cids:
+                existing_cids.add(dc.cluster_id)
+                extra_audit_clusters.append(dc)
+                comp_cids.add(dc.cluster_id)
+    target_clusters = list(primary_clusters)
+    adjusted_excl = set(excluded_pids)
+    if extra_audit_clusters:
+        basket.register_visible_clusters([c.cluster_id for c in extra_audit_clusters], is_initial=False)
+        comp_pids = {pid for c in extra_audit_clusters for pid in c.event_ids}
+        adjusted_excl = adjusted_excl - comp_pids
+        target_clusters.extend(extra_audit_clusters)
+    return target_clusters, comp_cids, det_anchor_cids, adjusted_excl
+
+
+def get_or_build_baseline_stats(
+    state: InvestigationState,
+    target_clusters: list[EntityCluster],
+    target_extra: list[str],
+    *,
+    max_entities: int = 8,
+) -> str:
+    graph = state.graph
+    toolbox = state.toolbox
+    if graph is None or toolbox is None:
+        return ""
+    cache_key = tuple(sorted(c.cluster_id for c in target_clusters)) + tuple(sorted(target_extra[:24]))
+    if cache_key and state.cached_baseline_key == cache_key:
+        return state.cached_baseline_stats
+    stats = build_auto_baseline_summary(
+        graph=graph,
+        toolbox=toolbox,
+        confirmed_clusters=target_clusters,
+        extra_pids=target_extra,
+        max_entities=max_entities,
+    )
+    if cache_key:
+        state.cached_baseline_key = cache_key
+        state.cached_baseline_stats = stats
+    return stats
 
 
 def run_parallel_slots[T](

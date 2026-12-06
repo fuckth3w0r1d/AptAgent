@@ -10,6 +10,7 @@ from submission_agent.env.models import (
     EntityCluster,
     cluster_core_ids,
     format_duration,
+    is_interactive_shell_node,
     norm_ext_domain,
     normalize_pattern_cmd,
 )
@@ -23,6 +24,7 @@ from submission_agent.schema import (
     NormalizedEvent,
     decode_ps_encoded_command,
     ip_class,
+    is_strict_benign_infra_domain,
     norm_path,
     path_basename,
     short_user,
@@ -538,6 +540,18 @@ def dedupe_and_rank_clusters(
             m.has_self_signed_ip_cert
             or m.has_bare_ip_tls
             or m.max_rule_score >= 0.85
+            or any(h.rule_id == "C2_PERIODIC_BEACONING" for h in m.rule_hits)
+            or (
+                (
+                    bool(m.ext_ips)
+                    or any(mod in _RICH_EXT_MODALITIES for mod in m.modalities)
+                    or not m.modalities
+                )
+                and any(
+                    not is_strict_benign_infra_domain(d) and bool(graph.is_rare_ext_domain(d))
+                    for d in m.ext_domains
+                )
+            )
             for m in group
         )
         if cadence_tag == "PERIODIC_BG" and is_c2_beacon_like:
@@ -935,6 +949,77 @@ _REAL_EXT_OR_PROC_EVENT_TYPES = frozenset(
         "auditd:EXECVE",
     }
 )
+_LOTL_SCRIPT_PROC_BASES = frozenset(
+    {
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "certutil.exe",
+        "bitsadmin.exe",
+        "wmic.exe",
+        "schtasks.exe",
+        "net.exe",
+        "net1.exe",
+        "nltest.exe",
+        "whoami.exe",
+        "ipconfig.exe",
+        "systeminfo.exe",
+        "tasklist.exe",
+        "quser.exe",
+        "qwinsta.exe",
+        "dsquery.exe",
+        "csvde.exe",
+        "ldifde.exe",
+        "reg.exe",
+        "sc.exe",
+        "vssadmin.exe",
+        "ntdsutil.exe",
+        "wevtutil.exe",
+        "curl.exe",
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "php",
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+        "socat",
+        "ssh",
+        "scp",
+        "rsync",
+        "tar",
+        "zip",
+        "7z",
+        "find",
+        "awk",
+        "sed",
+    }
+)
+
+
+def _has_lotl_or_script_proc(graph: ScenarioEntityGraph, cluster: EntityCluster) -> bool:
+    for pk in cluster.process_keys:
+        node = graph.procs.get(pk)
+        if node is None:
+            continue
+        if path_basename(node.image) in _LOTL_SCRIPT_PROC_BASES or is_interactive_shell_node(node):
+            return True
+    for pid in cluster_core_ids(cluster)[:8]:
+        ev = graph.events.get(pid)
+        if ev is not None and path_basename(ev.image_path) in _LOTL_SCRIPT_PROC_BASES:
+            return True
+    return False
 
 
 def _rare_ext_activity_tier(graph: ScenarioEntityGraph, cluster: EntityCluster) -> int:
@@ -1027,11 +1112,20 @@ def select_stratified_clusters(
             for h in c.hosts:
                 if h and not graph.is_sensor_host(h):
                     by_host[h].append(c)
+        host_order = sorted(
+            by_host,
+            key=lambda h: (
+                -max((c.max_rule_score, c.score, c.max_novelty) for c in by_host[h])[0],
+                -max((c.max_rule_score, c.score, c.max_novelty) for c in by_host[h])[1],
+                -max((c.max_rule_score, c.score, c.max_novelty) for c in by_host[h])[2],
+                h,
+            ),
+        )
         added_host = 0
         for pass_idx in (0, 1):
             if added_host >= host_quota or len(selected) >= limit:
                 break
-            for h in sorted(by_host):
+            for h in host_order:
                 if added_host >= host_quota or len(selected) >= limit:
                     break
                 cands = [c for c in by_host[h] if c.cluster_id not in seen]
@@ -1080,18 +1174,19 @@ def select_stratified_clusters(
             "auditd",
             "zeek_smtp",
             "zeek_http",
-            "zeek_x509",
             "zeek_ssl",
-            "zeek_files",
-            "zeek_pe",
+            "lotl_proc",
             "winsec_high",
             "bash_history",
+            "zeek_x509",
+            "zeek_files",
+            "zeek_pe",
             "syslog",
             "zeek_other",
-            "lotl_proc",
         )
         direct_mods = frozenset(mod_order) - {"winsec_high", "zeek_other", "lotl_proc"}
         by_mod: dict[str, list[EntityCluster]] = defaultdict(list)
+        lotl_proc_flags: dict[str, int] = {}
         for c in pool:
             if c.cluster_id in seen:
                 continue
@@ -1107,14 +1202,28 @@ def select_stratified_clusters(
             if (
                 not bucket_key
                 and c.cadence_tag != "PERIODIC_BG"
-                and (c.has_novel_image or (c.max_novelty >= 0.75 and c.score >= 2.0))
-                and any(m in {"ecar", "sysmon", "win_security"} for m in c.modalities)
+                and any(m in {"ecar", "sysmon", "win_security", "win_xml"} for m in c.modalities)
             ):
-                bucket_key = "lotl_proc"
+                is_lotl_script = _has_lotl_or_script_proc(graph, c)
+                if c.has_novel_image or (
+                    c.score >= 1.10 and (c.max_novelty >= 0.55 or is_lotl_script)
+                ):
+                    bucket_key = "lotl_proc"
+                    lotl_proc_flags[c.cluster_id] = 1 if is_lotl_script else 0
             if bucket_key:
                 by_mod[bucket_key].append(c)
-        for cands in by_mod.values():
-            cands.sort(key=lambda c: (-c.max_novelty, -c.score, c.cluster_id))
+        for mk, cands in by_mod.items():
+            if mk == "lotl_proc":
+                cands.sort(
+                    key=lambda c: (
+                        -lotl_proc_flags.get(c.cluster_id, 0),
+                        -c.max_novelty,
+                        -c.score,
+                        c.cluster_id,
+                    )
+                )
+            else:
+                cands.sort(key=lambda c: (-c.max_novelty, -c.score, c.cluster_id))
         cursors = {k: 0 for k in mod_order}
         added_low = 0
         progressed = True

@@ -72,10 +72,12 @@ def parse_zeek_record(
     smb_path = clean_str(raw.get("path"))
     smb_name = clean_str(raw.get("name"))
     smb_full = f"{smb_path}\\{smb_name}" if (smb_path and smb_name) else (smb_path or smb_name)
+    named_pipe = clean_str(raw.get("named_pipe"))
     target_path = clean_str(
         raw.get("filename")
         or raw.get("certificate.subject")
         or smb_full
+        or named_pipe
     )
     rpc_endpoint = clean_str(raw.get("endpoint"))
     rpc_op = clean_str(raw.get("operation"))
@@ -92,6 +94,8 @@ def parse_zeek_record(
         or raw.get("conn_state")
         or raw.get("mime_type")
         or raw.get("qtype_name")
+        or raw.get("cmd")
+        or raw.get("command")
     )
 
     extra: dict[str, Any] = {}
@@ -105,21 +109,36 @@ def parse_zeek_record(
         "resp_bytes",
         "orig_ip_bytes",
         "resp_ip_bytes",
+        "orig_pkts",
+        "resp_pkts",
+        "local_orig",
+        "local_resp",
+        "tunnel_parents",
         "request_body_len",
         "response_body_len",
+        "orig_mime_types",
+        "resp_mime_types",
+        "username",
         "user_agent",
         "status_code",
         "answers",
+        "TTLs",
+        "rejected",
         "rcode_name",
         "qtype_name",
         "mime_type",
         "source",
+        "is_orig",
+        "seen_bytes",
+        "total_bytes",
         "md5",
         "sha1",
         "sha256",
         "mailfrom",
         "rcptto",
         "subject",
+        "established",
+        "version",
         "helo",
         "certificate.subject",
         "certificate.issuer",
@@ -137,10 +156,17 @@ def parse_zeek_record(
         "mac",
         "is_exe",
         "subsystem",
+        "compile_ts",
+        "has_cert_table",
+        "section_names",
         "endpoint",
         "operation",
+        "named_pipe",
         "cipher",
         "client",
+        "client_name",
+        "encryption_level",
+        "encryption_method",
         "share_type",
         "domainname",
         "hostname",
@@ -152,8 +178,12 @@ def parse_zeek_record(
         "validation_status",
         "issuer",
         "auth_success",
+        "auth_attempts",
+        "direction",
+        "server",
         "hassh",
         "fuids",
+        "cmd",
         "command",
         "arg",
         "reply_code",
@@ -164,26 +194,54 @@ def parse_zeek_record(
         "opcode",
         "filter",
         "base_object",
+        "attributes",
         "cookie",
         "result",
         "security_protocol",
         "tunnel_type",
+        "request.host",
+        "request.p",
+        "bound.host",
+        "bound.p",
     ):
         val = raw.get(key)
         if val not in (None, "", "-", []):
             extra[key] = val
+    if "TTLs" not in extra:
+        ttls_low = raw.get("ttls")
+        if ttls_low not in (None, "", "-", []):
+            extra["TTLs"] = ttls_low
+    for nest_key in ("request", "bound"):
+        nest_obj = raw.get(nest_key)
+        if isinstance(nest_obj, dict):
+            for sub_key in ("host", "p"):
+                flat_k = f"{nest_key}.{sub_key}"
+                if flat_k not in extra:
+                    sub_val = nest_obj.get(sub_key)
+                    if sub_val not in (None, "", "-", []):
+                        extra[flat_k] = sub_val
+    if "cmd" in extra and "command" not in extra:
+        extra["command"] = extra["cmd"]
+    elif "command" in extra and "cmd" not in extra and zeek_stream == "mysql":
+        extra["cmd"] = extra["command"]
     if object_id and zeek_stream in {"x509", "files", "ocsp", "pe"} and "fuid" not in extra:
         extra["fuid"] = object_id
 
     endpoint = f"{src_ip}:{src_port}->{dst_ip}:{dst_port}" if (src_ip or dst_ip) else ""
     ua = clean_str(raw.get("user_agent"))
     mail_info = clean_str(raw.get("subject") or raw.get("mailfrom"))
+    rdp_client = clean_str(extra.get("client_name"))
+    socks_req = clean_str(extra.get("request.host"))
+    socks_req_p = clean_str(extra.get("request.p"))
+    socks_hint = f"socks={socks_req}:{socks_req_p}" if (socks_req and socks_req_p) else (f"socks={socks_req}" if socks_req else "")
     proto_hints = " ".join(
         h
         for h in (
             f"ep={rpc_endpoint}" if rpc_endpoint else "",
             f"op={rpc_op}" if rpc_op else "",
             f"cipher={cipher}" if cipher else "",
+            f"client={rdp_client}" if rdp_client else "",
+            socks_hint,
             f"user={user}" if user else "",
         )
         if h
