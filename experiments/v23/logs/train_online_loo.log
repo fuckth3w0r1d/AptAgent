@@ -1,0 +1,87 @@
+13:40:57 [INFO] aptagent.app.runner: LLM enabled: models=['deepseek-flash', 'glm-5.3', 'glm-5.3-flash', 'hy4'] max_budget=3.00 CNY (effective=2.76 hard=2.92) scenarios=3 workers=3
+13:41:27 [INFO] aptagent.app.runner: Cross-scenario baseline ready: online=3 prior=0 templates=10140 entities=1253 elapsed=30.16s
+13:42:02 [INFO] aptagent.app.runner: [1/3] scenario=2024-05-30-apt28 budget=0.9200 CNY (w=1.15) time_slice=380s tier=1
+13:42:02 [INFO] aptagent.orchestration.build_env: [2024-05-30-apt28] scanned=209109 store=209109 clusters=653 graph_s=32.04
+13:42:06 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=triage model=deepseek-flash effort=none pt=13223 ct=140 r_chars=0 c_chars=550 dt=2.8s cost=0.0276
+13:42:06 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=triage model=deepseek-flash effort=none pt=13223 ct=148 r_chars=0 c_chars=515 dt=3.1s cost=0.0276
+13:42:07 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=triage model=hy4 effort=none pt=12796 ct=128 r_chars=0 c_chars=553 dt=4.6s cost=0.0791
+13:42:20 [INFO] aptagent.app.runner: [2/3] scenario=apt29-adfs budget=1.0182 CNY (w=0.90) time_slice=380s tier=1
+13:42:20 [INFO] aptagent.orchestration.build_env: [apt29-adfs] scanned=312299 store=312299 clusters=688 graph_s=48.89
+13:42:24 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=triage model=deepseek-flash effort=none pt=12967 ct=177 r_chars=0 c_chars=626 dt=3.0s cost=0.0273
+13:42:24 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=triage model=deepseek-flash effort=none pt=12967 ct=162 r_chars=0 c_chars=561 dt=3.2s cost=0.0272
+13:42:26 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=triage model=hy4 effort=none pt=12518 ct=165 r_chars=0 c_chars=627 dt=4.9s cost=0.0781
+13:42:29 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=triage model=glm-5.3-flash effort=low pt=12494 ct=344 r_chars=535 c_chars=514 dt=7.6s cost=0.0110
+13:42:29 [INFO] aptagent.orchestration.triage: [apt29-adfs] Triage status=attack attack=4/4 consensus=['C001'] leads=['C002', 'C003', 'C004', 'C005', 'C013', 'C107']
+13:42:32 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=investigator model=deepseek-flash effort=none pt=17144 ct=150 r_chars=0 c_chars=533 dt=3.2s cost=0.0355
+13:42:42 [WARNING] aptagent.llm: LLM call timed out (scen=2024-05-30-apt28, role=triage, model=glm-5.3-flash, charged=0.0138, err=TimeoutError: SSE stream exceeded request deadline (r_chars=5875, c_chars=0))
+13:42:44 [INFO] aptagent.app.runner: [3/3] scenario=uat4356 budget=1.2245 CNY (w=0.90) time_slice=380s tier=1
+13:42:44 [INFO] aptagent.orchestration.build_env: [uat4356] scanned=409495 store=409495 clusters=958 graph_s=64.34
+13:42:49 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=triage model=deepseek-flash effort=none pt=13223 ct=147 r_chars=0 c_chars=551 dt=6.4s cost=0.0276
+13:42:49 [INFO] aptagent.orchestration.triage: [2024-05-30-apt28] Triage status=attack attack=4/4 consensus=['C001'] leads=['C002', 'C009', 'C163', 'C164', 'C165']
+13:42:49 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=investigator model=deepseek-flash effort=low pt=21469 ct=1676 r_chars=5899 c_chars=521 dt=17.0s cost=0.0563
+13:42:52 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=triage model=deepseek-flash effort=none pt=12561 ct=135 r_chars=0 c_chars=525 dt=3.1s cost=0.0262
+13:42:52 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=investigator model=deepseek-flash effort=none pt=17565 ct=149 r_chars=0 c_chars=551 dt=3.6s cost=0.0363
+13:42:53 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=triage model=deepseek-flash effort=none pt=12561 ct=192 r_chars=0 c_chars=551 dt=3.6s cost=0.0267
+13:42:54 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=triage model=hy4 effort=none pt=12114 ct=127 r_chars=0 c_chars=519 dt=4.8s cost=0.0750
+13:42:58 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=investigator model=deepseek-flash effort=low pt=13064 ct=1087 r_chars=2206 c_chars=1469 dt=7.8s cost=0.0348
+13:42:58 [INFO] aptagent.orchestration.investigate: [apt29-adfs] Investigate verdict=attack clusters=['C001'] extra=18 excl=18 tools=2 conf=0.85
+13:43:02 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=investigator model=deepseek-flash effort=low pt=23164 ct=1445 r_chars=5053 c_chars=550 dt=9.9s cost=0.0579
+13:43:03 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=adjudicator model=hy4 effort=none pt=5458 ct=161 r_chars=0 c_chars=680 dt=4.9s cost=0.0356
+13:43:03 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=adjudicator model=deepseek-flash effort=low pt=5601 ct=495 r_chars=1648 c_chars=593 dt=5.2s cost=0.0152
+13:43:05 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=adjudicator model=glm-5.3 effort=low pt=5302 ct=279 r_chars=188 c_chars=1009 dt=6.9s cost=0.0502
+13:43:05 [INFO] aptagent.orchestration.adjudicate: [apt29-adfs] Adjudicate clusters=['C001'] extra=18 excl=18 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': False}
+13:43:09 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=ta_specialist model=hy4 effort=none pt=4556 ct=197 r_chars=0 c_chars=745 dt=4.6s cost=0.0309
+13:43:11 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=triage model=deepseek-flash effort=low pt=12586 ct=3072 r_chars=11119 c_chars=0 dt=22.4s cost=0.0497
+13:43:11 [WARNING] aptagent.llm.router: Empty content from model=deepseek-flash role=triage effort=low r_chars=11119
+13:43:12 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=ta_specialist model=glm-5.3 effort=low pt=4448 ct=438 r_chars=844 c_chars=831 dt=7.1s cost=0.0478
+13:43:12 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=ta_specialist model=deepseek-flash effort=low pt=4739 ct=755 r_chars=2310 c_chars=586 dt=7.1s cost=0.0155
+13:43:12 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=investigator model=deepseek-flash effort=low pt=13046 ct=1342 r_chars=3853 c_chars=1212 dt=9.9s cost=0.0368
+13:43:13 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=ta_specialist model=deepseek-flash effort=low pt=4676 ct=1217 r_chars=3937 c_chars=706 dt=8.3s cost=0.0191
+13:43:15 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=triage model=deepseek-flash effort=none pt=12561 ct=147 r_chars=0 c_chars=513 dt=3.2s cost=0.0263
+13:43:15 [INFO] aptagent.orchestration.triage: [uat4356] Triage status=attack attack=3/4 consensus=['C001'] leads=['C002', 'C018', 'C023', 'C185', 'C189', 'C193']
+13:43:16 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=investigator model=deepseek-flash effort=low pt=12991 ct=401 r_chars=138 c_chars=1117 dt=3.8s cost=0.0292
+13:43:16 [INFO] aptagent.orchestration.investigate: [2024-05-30-apt28] Investigate verdict=attack clusters=['C001'] extra=13 excl=6 tools=3 conf=0.88
+13:43:18 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=investigator model=deepseek-flash effort=none pt=15633 ct=163 r_chars=0 c_chars=559 dt=3.3s cost=0.0326
+13:43:20 [INFO] aptagent.llm: LLM ok: scen=apt29-adfs role=ta_specialist model=glm-5.3 effort=low pt=4510 ct=686 r_chars=1424 c_chars=1013 dt=15.1s cost=0.0553
+13:43:20 [INFO] aptagent.orchestration.ta_attribute: [apt29-adfs] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0005']
+13:43:26 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=challenge model=glm-5.3 effort=low pt=5563 ct=561 r_chars=846 c_chars=1562 dt=9.5s cost=0.0602
+13:43:26 [INFO] aptagent.orchestration.challenge: [2024-05-30-apt28] Challenge trigger=zero_strong_rule_attack model=glm-5.3 verdict=attack conflict=False kept=['C001'] excl=1
+13:43:30 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=adjudicator model=deepseek-flash effort=low pt=6387 ct=382 r_chars=1036 c_chars=522 dt=4.2s cost=0.0158
+13:43:31 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=adjudicator model=hy4 effort=none pt=6276 ct=167 r_chars=0 c_chars=665 dt=4.4s cost=0.0407
+13:43:32 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=investigator model=deepseek-flash effort=low pt=18150 ct=1867 r_chars=6481 c_chars=685 dt=13.6s cost=0.0512
+13:43:33 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=adjudicator model=glm-5.3 effort=low pt=6054 ct=299 r_chars=231 c_chars=972 dt=6.3s cost=0.0568
+13:43:33 [INFO] aptagent.orchestration.adjudicate: [2024-05-30-apt28] Adjudicate clusters=['C001'] extra=13 excl=7 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': True}
+13:43:37 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=ta_specialist model=hy4 effort=none pt=4674 ct=181 r_chars=0 c_chars=613 dt=4.1s cost=0.0313
+13:43:37 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=ta_specialist model=hy4 effort=none pt=4674 ct=169 r_chars=0 c_chars=539 dt=4.2s cost=0.0311
+13:43:39 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=ta_specialist model=glm-5.3 effort=low pt=4596 ct=408 r_chars=790 c_chars=653 dt=6.0s cost=0.0482
+13:43:39 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=ta_specialist model=deepseek-flash effort=low pt=4794 ct=802 r_chars=2141 c_chars=718 dt=6.7s cost=0.0160
+13:43:40 [INFO] aptagent.llm: LLM ok: scen=2024-05-30-apt28 role=ta_specialist model=deepseek-flash effort=low pt=4855 ct=797 r_chars=2401 c_chars=639 dt=7.3s cost=0.0161
+13:43:40 [INFO] aptagent.orchestration.ta_attribute: [2024-05-30-apt28] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0005']
+13:43:53 [WARNING] aptagent.llm: LLM call timed out (scen=uat4356, role=investigator, model=deepseek-flash, charged=0.0496, err=TimeoutError: SSE stream exceeded empty reasoning cap (r_chars=12292, c_chars=0))
+13:43:56 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=investigator model=deepseek-flash effort=none pt=10149 ct=153 r_chars=0 c_chars=543 dt=3.1s cost=0.0215
+13:44:09 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=investigator model=deepseek-flash effort=low pt=12862 ct=1596 r_chars=4928 c_chars=1234 dt=12.3s cost=0.0385
+13:44:09 [INFO] aptagent.orchestration.investigate: [uat4356] Investigate verdict=attack clusters=['C001'] extra=6 excl=19 tools=3 conf=0.60
+13:44:37 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=challenge model=glm-5.3 effort=low pt=4371 ct=1323 r_chars=3820 c_chars=1699 dt=27.9s cost=0.0720
+13:44:37 [INFO] aptagent.orchestration.challenge: [uat4356] Challenge trigger=disputed_triage model=glm-5.3 verdict=attack conflict=False kept=['C001'] excl=15
+13:44:43 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=adjudicator model=hy4 effort=none pt=5019 ct=235 r_chars=0 c_chars=903 dt=5.4s cost=0.0343
+13:44:45 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=adjudicator model=glm-5.3 effort=low pt=4946 ct=536 r_chars=710 c_chars=1362 dt=7.7s cost=0.0546
+13:44:47 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=adjudicator model=deepseek-flash effort=low pt=5138 ct=1034 r_chars=3241 c_chars=678 dt=9.0s cost=0.0185
+13:44:47 [INFO] aptagent.orchestration.adjudicate: [uat4356] Adjudicate clusters=['C001', 'C002'] extra=6 excl=19 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': False}
+13:44:51 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=ta_specialist model=hy4 effort=none pt=3895 ct=220 r_chars=0 c_chars=741 dt=4.4s cost=0.0273
+13:44:51 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=ta_specialist model=deepseek-flash effort=low pt=4031 ct=464 r_chars=1329 c_chars=482 dt=4.5s cost=0.0118
+13:44:51 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=ta_specialist model=deepseek-flash effort=low pt=3996 ct=533 r_chars=934 c_chars=843 dt=4.7s cost=0.0123
+13:44:57 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=ta_specialist model=glm-5.3 effort=low pt=3850 ct=732 r_chars=1823 c_chars=947 dt=10.8s cost=0.0513
+13:44:58 [INFO] aptagent.llm: LLM ok: scen=uat4356 role=ta_specialist model=glm-5.3 effort=low pt=3884 ct=747 r_chars=1886 c_chars=1018 dt=11.7s cost=0.0520
+13:44:58 [INFO] aptagent.orchestration.ta_attribute: [uat4356] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0011']
+13:45:02 [INFO] aptagent.app.runner: Finished all scenarios. verified=True Budget snapshot: {'calls': 52, 'prompt_tokens': 486183, 'completion_tokens': 34986, 'spent_cny': 1.923489, 'reserved_cny': 0.0, 'max_budget_cny': 3.0, 'effective_budget_cny': 2.76, 'elapsed_seconds': 245.66, 'remaining_seconds': 3054.34, 'per_model_calls': {'deepseek-flash': 30, 'hy4': 10, 'glm-5.3-flash': 2, 'glm-5.3': 10}}
+
+=== AptAgent Local Benchmark (profile=leave_one_out, analyzer=aptagent_v23) ===
+Scenario                             |  Score |   F1_TA (h/s/g) |   F1_ID (TP/FP/FN) |   Step (h/t, P) |    Cost |   Time
+-------------------------------------------------------------------------------------------------------------------------
+2024-05-30-apt28                     |  99.62 |   1.000 (2/2/2) |     0.981 (26/0/1) | 1.000 (10/10, 1.00) | 0.6522 | 129.8s
+apt29-adfs                           | 100.00 |   1.000 (2/2/2) |     1.000 (27/0/0) | 1.000 (7/7, 1.00) | 0.5399 | 108.7s
+uat4356                              |  85.00 |   0.500 (2/2/6) |     1.000 (21/0/0) | 1.000 (6/6, 1.00) | 0.7314 | 198.9s
+-------------------------------------------------------------------------------------------------------------------------
+MEAN (3 scenarios)                   |  94.87 | calls=49 cost=1.9235 CNY wall=245.73s
+
+Summary written to: .local-output/v23_train_online_loo_final/benchmark_summary.json

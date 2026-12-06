@@ -375,6 +375,14 @@ def classify_process_events(
         else:
             _add_core(tid)
 
+    seed_timestamps = [
+        graph.events[sid].timestamp
+        for sid in node.seed_ids
+        if sid in graph.events and graph.events[sid].timestamp is not None
+    ]
+    if node.create_ts is not None:
+        seed_timestamps.append(node.create_ts)
+
     anchor_timestamps = [
         graph.events[sid].timestamp
         for sid in node.seed_ids
@@ -428,8 +436,9 @@ def classify_process_events(
                 _add_ambient(aid)
             continue
         if aev.event_type == "Sysmon:22":
-            if (not is_container and aev.domain and graph.is_rare_ext_domain(aev.domain)) or (
-                not is_container and (is_strong_non_container or graph.novelty_scores.get(aid, 0.0) >= 0.45)
+            if not is_container and (
+                (aev.domain and graph.is_rare_ext_domain(aev.domain))
+                or (is_strong_non_container and graph.novelty_scores.get(aid, 0.0) >= 0.65)
             ):
                 _add_core(aid)
             else:
@@ -509,13 +518,22 @@ def classify_process_events(
         ):
             _add_core(aid)
             continue
-        if aid in graph.novelty_scores:
-            if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
-                if graph.novelty_scores.get(aid, 0.0) >= 0.50 or is_strong_non_container:
+        if aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
+            read_nov = graph.novelty_scores.get(aid, 0.0)
+            if len(node.action_ids) > 8:
+                if read_nov >= 0.78:
                     _add_core(aid)
                 else:
                     _add_ambient(aid)
                 continue
+            if read_nov >= 0.55 or is_strong_non_container:
+                _add_core(aid)
+                continue
+            if aid in graph.novelty_scores:
+                _add_ambient(aid)
+                continue
+        if aid in graph.novelty_scores:
+            nscore = graph.novelty_scores.get(aid, 0.0)
             if is_file_drop_type:
                 is_high_drop = bool(
                     npath
@@ -532,21 +550,24 @@ def classify_process_events(
                     if (aev.timestamp is not None and anchor_timestamps)
                     else 1e9
                 )
-                novel_ordinary_drops.append((-graph.novelty_scores.get(aid, 0.0), dist, aid))
+                novel_ordinary_drops.append((-nscore, dist, aid))
                 continue
-            if graph.novelty_scores.get(aid, 0.0) >= 0.45 or is_strong_non_container:
+            if nscore >= 0.65 or (
+                is_strong_non_container and len(node.action_ids) <= 8 and nscore >= 0.50
+            ):
                 _add_core(aid)
             else:
                 _add_ambient(aid)
             continue
         dist = (
-            min(abs(aev.timestamp - ats) for ats in anchor_timestamps)
-            if (aev.timestamp is not None and anchor_timestamps)
+            min(abs(aev.timestamp - sts) for sts in seed_timestamps)
+            if (aev.timestamp is not None and seed_timestamps)
             else 1e9
         )
         can_promote = (
             not is_container
             and (node.is_create_seed or is_strong_non_container)
+            and dist <= 120.0
         )
         ordinary_actions.append((dist, aid, can_promote))
 
@@ -567,9 +588,9 @@ def classify_process_events(
 
     ordinary_actions.sort(key=lambda item: (item[0], item[1]))
     promoted_ord = 0
-    ord_cap = 10 if is_strong_non_container else 8
+    max_ord = 4 if len(node.action_ids) > 8 else 6
     for _, aid, can_promote in ordinary_actions:
-        if can_promote and promoted_ord < ord_cap:
+        if can_promote and promoted_ord < max_ord:
             _add_core(aid)
             promoted_ord += 1
         else:
@@ -684,7 +705,7 @@ def classify_process_events(
             continue
         near_create = (
             elapsed_after_create is not None
-            and -1.0 <= elapsed_after_create <= 180.0
+            and -1.0 <= elapsed_after_create <= 5.0
         )
         if near_create:
             in_sysmon = 0 if (tgt_norm in folded_sysmon7_targets or mev.source_type == "sysmon") else 1
@@ -762,13 +783,13 @@ def classify_process_events(
                 _add_ambient(zpid)
             continue
         if not has_sig:
-            if busy_flows or nonsig_uid_count >= 16:
+            if busy_flows or nonsig_uid_count >= 8:
                 for zpid in zpids:
                     _add_ambient(zpid)
                 continue
             nonsig_uid_count += 1
         else:
-            sig_cap = 8 if is_container else 40
+            sig_cap = 6 if is_container else 24
             if sig_uid_count >= sig_cap:
                 continue
             sig_uid_count += 1

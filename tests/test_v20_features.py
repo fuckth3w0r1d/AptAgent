@@ -53,13 +53,11 @@ from submission_agent.parsers.windows_xml import parse_windows_xml_record
 from submission_agent.parsers.zeek import parse_zeek_record
 from submission_agent.schema import (
     BENIGN_INFRA_DOMAIN_SUFFIXES,
-    ROUTINE_CLOUD_CDN_SUFFIXES,
     CandidateHit,
     IndexedRef,
     NormalizedEvent,
     ip_class,
     is_benign_infra_domain,
-    is_tenant_cloud_domain,
 )
 from submission_agent.tools.basket import EvidenceBasket
 from submission_agent.tools.forensic_tools import ForensicToolbox
@@ -193,7 +191,7 @@ def _make_state(
 
 class TestV20Features(unittest.TestCase):
     def test_defense1_baseline_21_scenario_monotonic_and_prior_archive(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
         tpl_h = hash_template("v20_grid_template")
         lcnt_grid = (1, 2, 3, 5, 8, 12, 16, 25, 30, 40)
         for avg_other in (1, 2, 4):
@@ -235,8 +233,8 @@ class TestV20Features(unittest.TestCase):
             num_online_scenarios=21,
             num_prior_scenarios=3,
             prior_df={tpl_h: 2},
-            online_df={tpl_h: 2},
-            online_total={tpl_h: 10},
+            online_df={tpl_h: 1},
+            online_total={tpl_h: 2},
             per_scenario_counts={"sc0": {tpl_h: 2}},
             modality_online_df={"sysmon": 21},
             per_scenario_modalities={"sc0": {"sysmon"}},
@@ -278,7 +276,7 @@ class TestV20Features(unittest.TestCase):
             modality_online_df={"_proc": 21, "sysmon": 21},
             per_scenario_modalities={"sc0": {"sysmon"}},
         )
-        self.assertTrue(bl_img1.is_novel_image("sc0", img_h, source_family="sysmon"))
+        self.assertFalse(bl_img1.is_novel_image("sc0", img_h, source_family="sysmon"))
 
         self.assertTrue(DEFAULT_PRIOR_PATH.is_file())
         num_sc, df_map, img_map = CrossScenarioBaseline.load_prior(DEFAULT_PRIOR_PATH)
@@ -293,7 +291,7 @@ class TestV20Features(unittest.TestCase):
         self.assertEqual(set(raw_prior.keys()), {"num_scenarios", "df", "image_df", "family_scenarios"})
 
     def test_defense1_graph_builder_schema_and_templates(self) -> None:
-        for tenant_suffix in (
+        for infra_suffix in (
             ".amazonaws.com",
             ".cloudfront.net",
             ".cloudflare.com",
@@ -301,12 +299,11 @@ class TestV20Features(unittest.TestCase):
             ".azureedge.net",
             ".googleapis.com",
         ):
-            self.assertNotIn(tenant_suffix, BENIGN_INFRA_DOMAIN_SUFFIXES)
-            self.assertIn(tenant_suffix, ROUTINE_CLOUD_CDN_SUFFIXES)
-            self.assertFalse(is_benign_infra_domain(f"bucket.s3{tenant_suffix}"))
-            self.assertTrue(is_tenant_cloud_domain(f"bucket.s3{tenant_suffix}"))
+            self.assertIn(infra_suffix, BENIGN_INFRA_DOMAIN_SUFFIXES)
+            self.assertTrue(is_benign_infra_domain(f"bucket.s3{infra_suffix}"))
         self.assertTrue(is_benign_infra_domain("update.microsoft.com"))
-        self.assertFalse(is_tenant_cloud_domain("update.microsoft.com"))
+        for non_infra in ("raw.githubusercontent.com", "pastebin.com", "evil.ngrok.io"):
+            self.assertFalse(is_benign_infra_domain(non_infra))
 
         self.assertEqual(_port_bucket("4444"), "hi:4444")
         self.assertEqual(_port_bucket("1337"), "hi:1337")
@@ -866,15 +863,15 @@ class TestV20Features(unittest.TestCase):
 
         with mock.patch.object(st.router, "call_structured", side_effect=_fake_triage):
             triage_node(st)
-        self.assertEqual(len(triage_calls), 3)
+        self.assertEqual(len(triage_calls), 4)
         called_mdls = [m for m, _, _ in triage_calls]
-        self.assertEqual(called_mdls.count("deepseek-v4.1-flash"), 1)
+        self.assertEqual(called_mdls.count("deepseek-v4.1-flash"), 2)
         self.assertIn("hy4-flash", called_mdls)
         self.assertIn("glm-5.3-flash", called_mdls)
         self.assertNotIn("glm-5.3", called_mdls)
         self.assertNotIn("hy4", called_mdls)
         ds_efforts = sorted(e for m, e, _ in triage_calls if m == "deepseek-v4.1-flash")
-        self.assertEqual(ds_efforts, ["none"])
+        self.assertEqual(ds_efforts, ["none", "none"])
 
         fb_adj = router.pick_fallback_model(
             "adjudicator",
@@ -1212,7 +1209,8 @@ class TestV20Features(unittest.TestCase):
             pid_to_clusters={pid: ["C001"] for pid in st_pids},
             max_events=180,
         )
-        self.assertIn("Standalone / Network / Auth events (40/40):", msgs_np[1]["content"])
+        self.assertIn("=== CLUSTER C001 [PROPOSED]", msgs_np[1]["content"])
+        self.assertIn("shown=40", msgs_np[1]["content"])
 
         g_weak = ScenarioEntityGraph("v20-weak")
         p_weak = ProcessNode(
@@ -1250,8 +1248,9 @@ class TestV20Features(unittest.TestCase):
             ledger_summary="Baseline confirmed rare host behavior",
         )
         self.assertTrue(is_weak)
-        self.assertNotIn("[PRUNABLE_BYSTANDER_CANDIDATE]", msgs_wk[1]["content"])
-        self.assertIn("[CLUSTER_PROCESS]", msgs_wk[1]["content"])
+        self.assertNotIn("BLIND AUDIT MODE", msgs_wk[1]["content"])
+        self.assertIn("=== CLUSTER C001 [PROPOSED]", msgs_wk[1]["content"])
+        self.assertIn("(pid=404 proc=script_host.exe parent=-)", msgs_wk[1]["content"])
         self.assertIn("Stealth LOTL chain summary", msgs_wk[1]["content"])
         self.assertIn("<INVESTIGATION_LEDGER>", msgs_wk[1]["content"])
         self.assertIn("Baseline confirmed rare host behavior", msgs_wk[1]["content"])

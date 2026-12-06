@@ -92,7 +92,7 @@ def _make_state(
 
 class TestV16Features(unittest.TestCase):
     def test_disputed_benign_context_passthrough(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
         graph = ScenarioEntityGraph("v16-dispute-pass")
         ev = NormalizedEvent(
             physical_id="p1",
@@ -286,10 +286,16 @@ class TestV16Features(unittest.TestCase):
         large.per_scenario_images["s1"] = {img_h}
         large.per_scenario_image_counts["s1"] = {img_h: 1}
         large.online_image_df[img_h] = 1
-        self.assertTrue(large.is_novel_image("s1", img_h, source_family="sysmon"))
-
-        large.online_image_df[img_h] = 2
         self.assertFalse(large.is_novel_image("s1", img_h, source_family="sysmon"))
+
+        unseen_h = "brand_new_tool_hash"
+        large.per_scenario_images["s1"].add(unseen_h)
+        large.per_scenario_image_counts["s1"][unseen_h] = 1
+        large.online_image_df[unseen_h] = 1
+        self.assertTrue(large.is_novel_image("s1", unseen_h, source_family="sysmon"))
+
+        large.online_image_df[unseen_h] = 3
+        self.assertFalse(large.is_novel_image("s1", unseen_h, source_family="sysmon"))
 
         large.online_image_df[img_h] = 1
         large.prior_image_df[img_h] = 3

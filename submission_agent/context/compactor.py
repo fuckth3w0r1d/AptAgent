@@ -11,6 +11,7 @@ class _LedgerView(Protocol):
 
 _ALIAS_IN_LINE_RE = re.compile(r"\bE\d+\b")
 _LEDGER_MEMORY_RE = re.compile(r"<LEDGER_MEMORY>.*?</LEDGER_MEMORY>", re.DOTALL)
+_LEAD_BLOCK_RE = re.compile(r"<INITIAL_LEAD_EVIDENCE>.*?</INITIAL_LEAD_EVIDENCE>", re.DOTALL)
 _PRIORITY_MARKERS = (
     "RULE:",
     "NEW_BIN",
@@ -24,7 +25,7 @@ _PRIORITY_MARKERS = (
 )
 
 
-def _collapse_initial_cards(content: str, cited_aliases: set[str], max_chars: int = 6000) -> str:
+def _collapse_card_region(content: str, cited_aliases: set[str], max_chars: int) -> str:
     if len(content) <= max_chars:
         return content
     lines = content.splitlines()
@@ -32,10 +33,14 @@ def _collapse_initial_cards(content: str, cited_aliases: set[str], max_chars: in
     used = 0
     card_count = 0
     omitted = 0
+    has_closing_telemetry = False
     for line in lines:
+        if line.strip() == "</TELEMETRY_DATA>":
+            has_closing_telemetry = True
+            continue
         is_card = line.startswith("[C")
         if not is_card:
-            if used + len(line) + 1 <= max_chars - 160 or line.startswith(("Scenario:", "</TELEMETRY_DATA>", "</INITIAL_LEAD_EVIDENCE>")):
+            if used + len(line) + 1 <= max_chars - 160 or line.startswith(("Scenario:", "<TELEMETRY_DATA>")):
                 kept.append(line)
                 used += len(line) + 1
             else:
@@ -53,7 +58,28 @@ def _collapse_initial_cards(content: str, cited_aliases: set[str], max_chars: in
         kept.append(
             f"... [collapsed {omitted} lower-priority initial cards after Turn 1; use list_clusters/inspect_cluster if needed]"
         )
+    if has_closing_telemetry:
+        kept.append("</TELEMETRY_DATA>")
     return "\n".join(kept)
+
+
+def _collapse_initial_cards(content: str, cited_aliases: set[str], max_chars: int = 6000) -> str:
+    if len(content) <= max_chars:
+        return content
+    lead_match = _LEAD_BLOCK_RE.search(content)
+    if lead_match is None:
+        return _collapse_card_region(content, cited_aliases, max_chars)
+    before = content[: lead_match.start()].rstrip("\n")
+    lead_block = lead_match.group(0)
+    after = content[lead_match.end() :].lstrip("\n")
+    sep_len = 2 + (2 if after else 0)
+    rem_budget = max_chars - len(lead_block) - len(after) - sep_len
+    card_budget = max(min(max_chars, 2400), rem_budget)
+    collapsed_before = _collapse_card_region(before, cited_aliases, card_budget)
+    parts = [part for part in (collapsed_before, lead_block, after) if part]
+    return "\n\n".join(parts)
+
+
 def _strip_ledger_memory(text: str) -> str:
     if "<LEDGER_MEMORY>" not in text:
         return text

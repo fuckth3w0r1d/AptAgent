@@ -20,7 +20,6 @@ def _route_after_build_env(state: InvestigationState) -> str:
         return "finalize"
     if state.graph is not None and not state.graph.clusters:
         return "blindspot_audit"
-    state.triage_fast_skipped = False
     return "triage"
 
 
@@ -48,9 +47,7 @@ def _route_after_investigate(state: InvestigationState) -> str:
         and not state.strong_signal_clusters
     ):
         return "blindspot_audit"
-    if state.proposal.verdict == "attack":
-        return "challenge"
-    return "adjudicate"
+    return "challenge"
 
 
 def _route_after_adjudicate(state: InvestigationState) -> str:

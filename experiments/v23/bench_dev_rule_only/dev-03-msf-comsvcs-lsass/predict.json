@@ -1,0 +1,88 @@
+{
+  "ta_physical_ids": {
+    "TA0002": [
+      "pr-64dc16522ccdc98d4143fe4b",
+      "pr-b49fb956c7a68f818077a1b5",
+      "pr-8ea870ea59d44248167dca2d"
+    ],
+    "TA0003": [
+      "pr-021d31d9638dbb553e66bd06",
+      "pr-e08c6ee893e98f2ca3fb2517"
+    ],
+    "TA0005": [
+      "pr-6bbd356c8f7d15fc025bb44e",
+      "pr-1bf0890c2f4cea1d3705825e",
+      "pr-64dc16522ccdc98d4143fe4b"
+    ],
+    "TA0006": [
+      "pr-64dc16522ccdc98d4143fe4b",
+      "pr-4b366643f3e6cabb8349e347",
+      "pr-b4595f014f13e1073e2479ed"
+    ],
+    "TA0007": [
+      "pr-934204002c45119ddc5cdf17",
+      "pr-32437b4cacbdc3251c2008ba",
+      "pr-5051b40142d90a375d41cc6e"
+    ]
+  },
+  "physical_id_set": [
+    "pr-b424d3bce25ca630258e19c9",
+    "pr-f53fef5b3c87f1044da7f266",
+    "pr-c2d6f810ee4b9c5449942c61",
+    "pr-a31e003e692fa513b9cbac31",
+    "pr-44834808b7dd6d43ad83a662",
+    "pr-2f922d15c529cd4f3ea5fa40",
+    "pr-c51e8e50c0692aedf956caca",
+    "pr-fc1dd444e94ebdde778ac04f",
+    "pr-3eae5138d4d2cc9d8cbfcf71",
+    "pr-48a15c14dfe6195d56c841c2",
+    "pr-fdc60647d9f4e07fa3135d68",
+    "pr-1ed65e39354ea302e83a2306",
+    "pr-4f462e177d53adedbb699b41",
+    "pr-811305449ce37072e90835ad",
+    "pr-d222f441ef493925dc69ab88",
+    "pr-934204002c45119ddc5cdf17",
+    "pr-1161176f1f8137603f3b2d83",
+    "pr-e9f60304143dff25d125ed8f",
+    "pr-4600a51498fe97740e53676c",
+    "pr-eb33877fae60a5b74b38c783",
+    "pr-29637adda42104672467234e",
+    "pr-32437b4cacbdc3251c2008ba",
+    "pr-114811b793e0d8a2b41b9519",
+    "pr-3e023247e173f1c2c07c5338",
+    "pr-386d981a56e208aee574b032",
+    "pr-adfa48e2f6c022d8144f7ddb",
+    "pr-c1a7a5f92ec097e571dd07c9",
+    "pr-b1f02c61856efba0c20cf7c5",
+    "pr-5051b40142d90a375d41cc6e",
+    "pr-9d57d6b5e60246c6accf70d3",
+    "pr-bb7e80a3440861489ca04ba7",
+    "pr-26a6d02177a43c706ea9786d",
+    "pr-02cc946458085670957ebccc",
+    "pr-e2e0697654e93e06e6d0f333",
+    "pr-bdd8fdb3d836d08e329bf7f1",
+    "pr-afa8d93104581eea8756fc0f",
+    "pr-a9032da35919d49594040811",
+    "pr-021d31d9638dbb553e66bd06",
+    "pr-8ea870ea59d44248167dca2d",
+    "pr-b091d7dc5eafca06e7106090",
+    "pr-e08c6ee893e98f2ca3fb2517",
+    "pr-b49fb956c7a68f818077a1b5",
+    "pr-1bf0890c2f4cea1d3705825e",
+    "pr-f806de9f548019ac9823d059",
+    "pr-1b057ccfcceb27613f2e1b6a",
+    "pr-1d8fbfe76a3f4bf18db2b39e",
+    "pr-406be32a07d671252ec97431",
+    "pr-c69645cda609fd4cdab386bd",
+    "pr-4b366643f3e6cabb8349e347",
+    "pr-6bbd356c8f7d15fc025bb44e",
+    "pr-e92ec4e353d26cb26db36650",
+    "pr-278776ce279362b0b45713b6",
+    "pr-64dc16522ccdc98d4143fe4b",
+    "pr-e0c59252b61b3952528e8238",
+    "pr-b4595f014f13e1073e2479ed",
+    "pr-53360a6dad4e9ed23966483b",
+    "pr-c7ac1d58862ebe23f4b91c51",
+    "pr-d46f4a3ab6cd413490885f3f"
+  ]
+}

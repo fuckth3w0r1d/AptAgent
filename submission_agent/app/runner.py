@@ -73,6 +73,7 @@ def _fallback_deterministic(
         detectors=dict(config.detectors),
         correlator=dict(config.correlator),
         harness=dict(config.harness),
+        budget=dict(config.budget),
         llm=dict(config.llm),
         output=dict(config.output),
     )
@@ -344,7 +345,8 @@ def run_scenarios(
                 scenario_budget = budget.allocate_scenario_budget(
                     unstarted,
                     default_per_scenario_cny=cfg.per_scenario_budget_cny,
-                    tail_reserve_per_scenario=float(cfg.budget.get("tail_reserve_per_scenario", 0.55)),
+                    tail_reserve_per_scenario=float(cfg.budget.get("tail_reserve_per_scenario", 0.25)),
+                    max_per_scenario_cny=float(cfg.budget.get("max_per_scenario_cny", 1.35)),
                     available_pool_cny=uncommitted_pool,
                     scenario_workers=scenario_workers,
                     complexity_weight=comp_weight,

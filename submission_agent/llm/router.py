@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import threading
 import time
 from collections.abc import Sequence
@@ -9,7 +8,7 @@ from typing import Any
 
 from submission_agent.config import PipelineConfig
 from submission_agent.llm.catalog import (
-    estimate_cost_cny,
+    estimate_request_cost_cny,
     get_model_spec,
     safe_reasoning_effort,
     select_available_model,
@@ -55,6 +54,40 @@ def model_family(model_name: str) -> str:
     if base.startswith("hy4") or "hunyuan" in base:
         return FAMILY_HY4
     return "other"
+
+
+def _match_preferred_model(
+    available_models: Sequence[str],
+    preferred_order: Sequence[str],
+) -> str | None:
+    orig_by_low: dict[str, str] = {}
+    orig_by_base: dict[str, str] = {}
+    orig_by_canon: dict[str, str] = {}
+    for m in available_models:
+        s = m.strip()
+        if not s:
+            continue
+        low = s.lower()
+        base = low.rsplit("/", 1)[-1]
+        canon = get_model_spec(s).name
+        if low not in orig_by_low:
+            orig_by_low[low] = s
+        if base not in orig_by_base:
+            orig_by_base[base] = s
+        if canon != "unknown" and canon not in orig_by_canon:
+            orig_by_canon[canon] = s
+    for pref in preferred_order:
+        cand = pref.strip().lower()
+        if not cand:
+            continue
+        if cand in orig_by_low:
+            return orig_by_low[cand]
+        cand_base = cand.rsplit("/", 1)[-1]
+        if cand_base in orig_by_base:
+            return orig_by_base[cand_base]
+        if cand_base in orig_by_canon:
+            return orig_by_canon[cand_base]
+    return None
 
 
 def calibrate_max_tokens(effort: str, requested: int) -> int:
@@ -183,15 +216,53 @@ class ModelRouter:
                 pool = filtered_pool
         role_cfg = self.config.resolve_llm_role(role)
         if slot_preferences:
+            slot_raw_prefs = [list(slot_preferences[idx % len(slot_preferences)]) for idx in range(n)]
+            direct_matches = [_match_preferred_model(pool, rp) for rp in slot_raw_prefs]
+            claimed_fams = {model_family(m) for m in direct_matches if m}
+            all_active: list[str] | None = None
             slot_chosen: list[str] = []
             for idx in range(n):
-                prefs = list(slot_preferences[idx % len(slot_preferences)])
-                for extra in role_cfg.models:
-                    if extra not in prefs:
-                        prefs.append(extra)
-                picked = select_available_model(pool, prefs)
+                picked = direct_matches[idx]
+                raw_prefs = slot_raw_prefs[idx]
+                if not picked:
+                    unused_in_pool = [m for m in pool if model_family(m) not in claimed_fams]
+                    if unused_in_pool:
+                        prefs = list(raw_prefs)
+                        for extra in role_cfg.models:
+                            if extra not in prefs:
+                                prefs.append(extra)
+                        picked = select_available_model(unused_in_pool, prefs)
+                    elif only_flash:
+                        if all_active is None:
+                            all_active = self._active_models(flash_only=False)
+                            if excl_fams:
+                                filtered_all = [m for m in all_active if model_family(m) not in excl_fams]
+                                if filtered_all:
+                                    all_active = filtered_all
+                        safe_explicit_pool: list[str] = []
+                        for cand in all_active:
+                            if is_flash_model(cand):
+                                continue
+                            spec_name = get_model_spec(cand).name
+                            if spec_name == "glm-5.3" or model_family(cand) == FAMILY_GLM:
+                                continue
+                            sibling = _SAME_FAMILY_DOWNGRADE.get(spec_name)
+                            if sibling and any(
+                                get_model_spec(am).name == sibling and not self.client.is_model_unavailable(am)
+                                for am in self.available_models
+                            ):
+                                continue
+                            safe_explicit_pool.append(cand)
+                        picked = _match_preferred_model(safe_explicit_pool, raw_prefs)
+                    if not picked:
+                        prefs = list(raw_prefs)
+                        for extra in role_cfg.models:
+                            if extra not in prefs:
+                                prefs.append(extra)
+                        picked = select_available_model(pool, prefs)
                 if picked:
                     slot_chosen.append(picked)
+                    claimed_fams.add(model_family(picked))
             return slot_chosen[:n]
 
         fam_map = _FAMILY_PREFERRED_STRONG if use_strong else _FAMILY_PREFERRED_FLASH
@@ -286,23 +357,118 @@ class ModelRouter:
     def estimate_call_cost(
         self,
         model: str,
-        messages: list[dict[str, str]],
+        messages: Sequence[dict[str, str]],
         *,
         effort: str = "low",
         max_tokens: int = 2400,
     ) -> float:
-        utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
-        approx_in = max(100, math.ceil(utf8_bytes / 3.2) + 64)
-        eff = safe_reasoning_effort(model, effort)
-        if eff in {"high", "max"}:
-            exp_out = min(max_tokens, 4096)
-        elif eff == "medium":
-            exp_out = min(max_tokens, 2600)
-        elif eff == "none":
-            exp_out = min(max_tokens, 700)
-        else:
-            exp_out = min(max_tokens, 1400)
-        return estimate_cost_cny(model, approx_in, exp_out)
+        return estimate_request_cost_cny(
+            model,
+            messages,
+            effort=effort,
+            max_tokens=max_tokens,
+        )
+
+    def fit_panel_to_budget(
+        self,
+        role: str,
+        panel: list[str | None],
+        messages_by_slot: Sequence[list[dict[str, str]]],
+        *,
+        budget_cny: float,
+        effort_overrides: Sequence[str | None] | None = None,
+        max_tokens_overrides: Sequence[int | None] | None = None,
+    ) -> tuple[list[str | None], list[float]]:
+        fitted: list[str | None] = list(panel)
+        budget = max(0.0, float(budget_cny))
+
+        def _slot_msgs(idx: int) -> list[dict[str, str]]:
+            if idx < len(messages_by_slot):
+                return messages_by_slot[idx]
+            return messages_by_slot[-1] if messages_by_slot else []
+
+        def _slot_est(idx: int, mdl: str | None) -> float:
+            if not mdl or not str(mdl).strip():
+                return 0.0
+            eff_ovr = (
+                effort_overrides[idx]
+                if effort_overrides is not None and idx < len(effort_overrides)
+                else None
+            )
+            tok_ovr = (
+                max_tokens_overrides[idx]
+                if max_tokens_overrides is not None and idx < len(max_tokens_overrides)
+                else None
+            )
+            eff_val, max_toks = self.resolve_effort_and_tokens(
+                role,
+                mdl,
+                effort_override=eff_ovr,
+                max_tokens_override=tok_ovr,
+            )
+            return self.estimate_call_cost(
+                mdl,
+                _slot_msgs(idx),
+                effort=eff_val,
+                max_tokens=max_toks,
+            )
+
+        slot_ests = [_slot_est(idx, mdl) for idx, mdl in enumerate(fitted)]
+        if sum(slot_ests) <= budget:
+            return fitted, slot_ests
+
+        flash_pool = self._active_models(flash_only=True)
+        if not flash_pool:
+            return fitted, slot_ests
+
+        tried_slots: set[int] = set()
+        while sum(slot_ests) > budget:
+            non_flash_indices = [
+                idx
+                for idx, mdl in enumerate(fitted)
+                if idx not in tried_slots and mdl and not is_flash_model(mdl)
+            ]
+            if not non_flash_indices:
+                break
+            best_idx = max(non_flash_indices, key=lambda i: (slot_ests[i], -i))
+            cur_mdl = fitted[best_idx]
+            assert cur_mdl is not None
+            cur_spec_name = get_model_spec(cur_mdl).name
+            cur_base = cur_mdl.strip().lower().rsplit("/", 1)[-1]
+            same_flash = _SAME_FAMILY_DOWNGRADE.get(cur_spec_name) or _SAME_FAMILY_DOWNGRADE.get(cur_base)
+            replacement = _match_preferred_model(flash_pool, [same_flash]) if same_flash else None
+            replacement_est = _slot_est(best_idx, replacement) if replacement else 0.0
+            if replacement is None or replacement_est >= slot_ests[best_idx]:
+                other_sum = sum(slot_ests) - slot_ests[best_idx]
+                other_fams = {
+                    model_family(m)
+                    for i, m in enumerate(fitted)
+                    if i != best_idx and m
+                }
+                cheaper_cands: list[tuple[str, float]] = []
+                for cand in flash_pool:
+                    c_est = _slot_est(best_idx, cand)
+                    if c_est < slot_ests[best_idx] and c_est <= budget:
+                        cheaper_cands.append((cand, c_est))
+                fitting_cands = [item for item in cheaper_cands if other_sum + item[1] <= budget]
+                if fitting_cands:
+                    replacement, replacement_est = min(
+                        fitting_cands,
+                        key=lambda item: (0 if model_family(item[0]) not in other_fams else 1, item[1]),
+                    )
+                elif cheaper_cands:
+                    replacement, replacement_est = min(
+                        cheaper_cands,
+                        key=lambda item: (item[1], 0 if model_family(item[0]) not in other_fams else 1),
+                    )
+                else:
+                    replacement = None
+            if replacement is None:
+                tried_slots.add(best_idx)
+                continue
+            fitted[best_idx] = replacement
+            slot_ests[best_idx] = replacement_est
+        return fitted, slot_ests
 
     def resolve_effort_and_tokens(
         self,
@@ -376,7 +542,7 @@ class ModelRouter:
         last_outcome: CallOutcome | None = None
         last_resp: LLMResponse | None = None
 
-        max_attempts = 2 if allow_fallback else 1
+        max_attempts = 3 if allow_fallback else 1
         same_model_downgrades = 0
         cross_model_switches = 0
 
@@ -558,7 +724,7 @@ class ModelRouter:
             )
 
         sys_part = next(
-            (str(m.get("content", ""))[:2400] for m in messages if m.get("role") == "system"),
+            (str(m.get("content", "")) for m in messages if m.get("role") == "system"),
             "",
         )
         raw_user = next(
@@ -614,6 +780,7 @@ class ModelRouter:
             role=f"{effective_log_role}_repair",
         )
         total_cost += repair_outcome.charged_cny
+        repair_err = ""
         if repair_outcome.response is not None and repair_outcome.response.raw_json is not None:
             val2 = validate_role_output(
                 role,
@@ -631,13 +798,38 @@ class ModelRouter:
                     repaired=True,
                     cost_cny=total_cost,
                 )
+            repair_err = "; ".join(val2.errors)
+            logger.warning(
+                "Repair validation failed for role=%s model=%s errors=%s",
+                role,
+                repair_outcome.response.model,
+                repair_err,
+            )
+        elif repair_outcome.error:
+            repair_err = repair_outcome.error
+            logger.warning(
+                "Repair call failed for role=%s model=%s error=%s",
+                role,
+                repair_model,
+                repair_err,
+            )
+        else:
+            repair_err = "repair_unparseable_json"
+            logger.warning(
+                "Repair produced non-JSON output for role=%s model=%s",
+                role,
+                repair_model,
+            )
 
+        err_msg = "; ".join(val.errors)
+        if repair_err:
+            err_msg = f"{err_msg} | repair: {repair_err}"
         return StructuredCallResult(
             ok=False,
             data=val.normalized,
             response=last_resp,
             model=last_resp.model,
             effort=last_resp.reasoning_effort,
-            error="; ".join(val.errors),
+            error=err_msg,
             cost_cny=total_cost,
         )

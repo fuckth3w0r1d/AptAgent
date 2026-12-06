@@ -16,13 +16,15 @@ from submission_agent.llm.budget import BudgetTracker
 from submission_agent.llm.catalog import estimate_cost_cny, get_model_spec
 
 _LLM_OK_RE = re.compile(
-    r"LLM ok:(?: role=(\S+))? model=(\S+) effort=(\S+) pt=(\d+) ct=(\d+) r_chars=(\d+) c_chars=(\d+) dt=([\d.]+)s cost=([\d.]+)"
+    r"LLM ok:(?: scen=(\S+))?(?: role=(\S+))?(?: scen=(\S+))? model=(\S+) effort=(\S+) pt=(\d+) ct=(\d+) r_chars=(\d+) c_chars=(\d+) dt=([\d.]+)s cost=([\d.]+)"
 )
 _LLM_TIMEOUT_RE = re.compile(
-    r"LLM call timed out \((?:role=([^,\s]+),\s*)?model=([^,\s]+),(?:\s*charged=([\d.]+),)?\s*err="
+    r"LLM call timed out \((?:scen=([^,\s]+),\s*)?(?:role=([^,\s]+),\s*)?(?:scen=([^,\s]+),\s*)?model=([^,\s]+),(?:\s*charged=([\d.]+),)?\s*err="
 )
-_SCEN_LINE_RE = re.compile(r"\[([a-zA-Z0-9_.-]+)\]\s")
+_SCEN_INLINE_RE = re.compile(r"\bscen=([a-zA-Z0-9_.-]+)")
+_SCEN_BRACKET_RE = re.compile(r"\[([a-zA-Z0-9_.-]+)\]")
 _SCEN_HEADER_RE = re.compile(r"scenario=([a-zA-Z0-9_.-]+)")
+_LOG_LEVEL_TAGS = frozenset({"INFO", "WARNING", "ERROR", "DEBUG"})
 
 
 @dataclass(slots=True)
@@ -35,6 +37,7 @@ class ReplayCall:
     duration_s: float
     local_cost: float
     is_timeout: bool = False
+    scenario: str = "scenario_0"
 
 
 def _strip_repair_suffix(role: str) -> str:
@@ -52,6 +55,7 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> tuple[
     if r == "triage":
         slots = [
             ("deepseek-v4.1-flash", "none"),
+            ("deepseek-v4.1-flash", "none"),
             ("hy4-flash", "low"),
             ("glm-5.3-flash", "low"),
         ]
@@ -63,8 +67,12 @@ def _map_five_model_target(role: str, local_model: str, slot_idx: int) -> tuple[
             return ("glm-5.3", "low")
         if "hy4" in low_m and "flash" not in low_m:
             return ("hy4", "none")
+        if "deepseek" in low_m:
+            return ("deepseek-v4.1-flash", "low")
         if "glm-5.3-flash" in low_m:
             return ("glm-5.3-flash", "low")
+        if "hy4-flash" in low_m:
+            return ("hy4-flash", "low")
         return ("hy4", "none")
     if r in {"adjudicator_tiebreak", "ta_tiebreak", "adjudicator_rescue", "ta_rescue"}:
         if "glm-5.3" in low_m and "flash" not in low_m:
@@ -123,6 +131,26 @@ def _scale_timeout_cost(local_cost: float, local_model: str, target_model: str) 
     return local_cost * (dst_rate / src_rate)
 
 
+def _find_bracket_scenario(line: str) -> str:
+    for tag in _SCEN_BRACKET_RE.findall(line):
+        if tag not in _LOG_LEVEL_TAGS:
+            return tag
+    return ""
+
+
+def _resolve_inline_scenario(line: str, *candidates: str | None) -> str:
+    for cand in candidates:
+        s = (cand or "").strip()
+        if s and s != "-":
+            return s
+    mi = _SCEN_INLINE_RE.search(line)
+    if mi:
+        s = mi.group(1).strip()
+        if s and s != "-":
+            return s
+    return ""
+
+
 def _extract_scenario_traces(log_paths: list[Path]) -> tuple[list[ReplayCall], dict[str, list[ReplayCall]]]:
     flat_calls: list[ReplayCall] = []
     by_scen: dict[str, list[ReplayCall]] = defaultdict(list)
@@ -130,16 +158,14 @@ def _extract_scenario_traces(log_paths: list[Path]) -> tuple[list[ReplayCall], d
     for lp in log_paths:
         text = lp.read_text(encoding="utf-8", errors="ignore")
         for line in text.splitlines():
-            mh = _SCEN_HEADER_RE.search(line)
-            if mh:
-                active_scen = mh.group(1)
-            else:
-                ms = _SCEN_LINE_RE.search(line)
-                if ms and ms.group(1) not in {"INFO", "WARNING", "ERROR"}:
-                    active_scen = ms.group(1)
             m = _LLM_OK_RE.search(line)
             if m:
-                role_s, model, effort_s, pt_s, ct_s, _, _, dt_s, cost_s = m.groups()
+                scen_a, role_s, scen_b, model, effort_s, pt_s, ct_s, _, _, dt_s, cost_s = m.groups()
+                call_scen = (
+                    _resolve_inline_scenario(line, scen_a, scen_b)
+                    or _find_bracket_scenario(line)
+                    or active_scen
+                )
                 rc = ReplayCall(
                     role=(role_s or "unknown").strip().lower(),
                     local_model=model,
@@ -149,13 +175,19 @@ def _extract_scenario_traces(log_paths: list[Path]) -> tuple[list[ReplayCall], d
                     duration_s=float(dt_s),
                     local_cost=float(cost_s),
                     is_timeout=False,
+                    scenario=call_scen,
                 )
                 flat_calls.append(rc)
-                by_scen[active_scen].append(rc)
+                by_scen[call_scen].append(rc)
                 continue
             mt = _LLM_TIMEOUT_RE.search(line)
             if mt:
-                t_role_s, t_model, t_charged_s = mt.groups()
+                scen_a, t_role_s, scen_b, t_model, t_charged_s = mt.groups()
+                call_scen = (
+                    _resolve_inline_scenario(line, scen_a, scen_b)
+                    or _find_bracket_scenario(line)
+                    or active_scen
+                )
                 rc = ReplayCall(
                     role=(t_role_s or "timeout").strip().lower(),
                     local_model=t_model,
@@ -165,9 +197,18 @@ def _extract_scenario_traces(log_paths: list[Path]) -> tuple[list[ReplayCall], d
                     duration_s=45.0,
                     local_cost=float(t_charged_s) if t_charged_s else 0.03,
                     is_timeout=True,
+                    scenario=call_scen,
                 )
                 flat_calls.append(rc)
-                by_scen[active_scen].append(rc)
+                by_scen[call_scen].append(rc)
+                continue
+            mh = _SCEN_HEADER_RE.search(line)
+            if mh:
+                active_scen = mh.group(1)
+            else:
+                bracket_scen = _find_bracket_scenario(line)
+                if bracket_scen:
+                    active_scen = bracket_scen
     return flat_calls, by_scen
 
 
@@ -176,7 +217,7 @@ def _replay_21_scenarios(
     *,
     workers: int = 3,
     per_scenario_budget: float = 1.00,
-    tail_reserve: float = 0.55,
+    tail_reserve: float = 0.25,
 ) -> dict[str, object]:
     tracker = BudgetTracker(
         max_budget_cny=20.0,
@@ -187,7 +228,6 @@ def _replay_21_scenarios(
     )
     active_allocs: dict[str, float] = {}
     tier_counts: Counter[int] = Counter()
-    role_counts: dict[str, int] = defaultdict(int)
     model_calls: dict[str, int] = defaultdict(int)
     downgrades_to_flash = 0
     total_calls = 0
@@ -207,6 +247,7 @@ def _replay_21_scenarios(
             unstarted,
             default_per_scenario_cny=per_scenario_budget,
             tail_reserve_per_scenario=tail_reserve,
+            max_per_scenario_cny=1.35,
             available_pool_cny=pool,
             scenario_workers=workers,
         )
@@ -214,12 +255,13 @@ def _replay_21_scenarios(
         tier = tracker.execution_tier(remaining, scenario_workers=workers)
         tier_counts[tier] += 1
         scen_spent = 0.0
+        scen_role_counts: dict[str, int] = defaultdict(int)
         for rc in trace:
-            s_idx = role_counts[rc.role]
-            role_counts[rc.role] += 1
+            s_idx = scen_role_counts[rc.role]
+            scen_role_counts[rc.role] += 1
             if tier >= 3 and _strip_repair_suffix(rc.role) in {"challenge"}:
                 continue
-            target_model, _ = _map_five_model_target(rc.role, rc.local_model, s_idx)
+            target_model, target_eff = _map_five_model_target(rc.role, rc.local_model, s_idx)
             if (tier >= 3 or (alloc - scen_spent) < 0.08) and target_model in {"glm-5.3", "hy4"}:
                 target_model = "glm-5.3-flash" if target_model == "glm-5.3" else "hy4-flash"
                 downgrades_to_flash += 1
@@ -237,7 +279,18 @@ def _replay_21_scenarios(
                 total_calls += 1
                 model_calls[f"{target_model}:timeout"] += 1
                 continue
-            call_cost = estimate_cost_cny(target_model, rc.prompt_tokens, rc.completion_tokens)
+            base_role = _strip_repair_suffix(rc.role)
+            sim_ct = (
+                max(rc.completion_tokens, 900)
+                if (
+                    base_role == "triage"
+                    and target_model in {"hy4-flash", "glm-5.3-flash"}
+                    and target_eff == "low"
+                    and rc.effort == "none"
+                )
+                else rc.completion_tokens
+            )
+            call_cost = estimate_cost_cny(target_model, rc.prompt_tokens, sim_ct)
             res = tracker.reserve(call_cost, min_remaining_seconds=0.0)
             if res is None:
                 continue
@@ -245,7 +298,7 @@ def _replay_21_scenarios(
                 res,
                 target_model,
                 rc.prompt_tokens,
-                rc.completion_tokens,
+                sim_ct,
                 scenario_name=scen_name,
             )
             total_sim_cost += call_cost
@@ -287,12 +340,14 @@ def simulate_log_to_five_model_platform(
     timeout_calls = 0
     timeout_cost = 0.0
     role_counts: dict[str, int] = defaultdict(int)
+    scen_role_counts: dict[tuple[str, str], int] = defaultdict(int)
     role_sim_cost: dict[str, float] = defaultdict(float)
     role_in_tokens: dict[str, int] = defaultdict(int)
     model_sim_calls: dict[str, int] = defaultdict(int)
 
     for rc in flat_calls:
-        slot_idx = role_counts[rc.role]
+        slot_idx = scen_role_counts[(rc.scenario, rc.role)]
+        scen_role_counts[(rc.scenario, rc.role)] += 1
         role_counts[rc.role] += 1
         target_model, target_eff = _map_five_model_target(rc.role, rc.local_model, slot_idx)
         if rc.is_timeout:
@@ -352,6 +407,7 @@ def simulate_log_to_five_model_platform(
         "per_role_calls": dict(sorted(role_counts.items())),
         "per_role_sim_cost_cny": {k: round(v, 4) for k, v in sorted(role_sim_cost.items())},
         "per_role_prompt_tokens": dict(sorted(role_in_tokens.items())),
+        "per_scenario_calls": {k: len(v) for k, v in sorted(by_scen.items())},
         "simulated_5model_calls": dict(sorted(model_sim_calls.items())),
     }
     if mode in {"mixed", "both"}:

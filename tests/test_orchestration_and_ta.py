@@ -364,7 +364,9 @@ class TestOrchestrationAndTA(unittest.TestCase):
             self.assertEqual(state.mode, "adjudicator_benign")
             self.assertTrue(captured)
             self.assertIn("<BASELINE_STATS>", captured[0])
-            self.assertIn("No cluster triggered a high-confidence (>=0.85) behavioral rule", captured[0])
+            self.assertTrue(state.adjudicate_meta.get("zero_anchor_blind"))
+            self.assertNotIn("BLIND AUDIT MODE", captured[0])
+            self.assertIn("(pid=- proc=admin.exe parent=-)", captured[0])
             self.assertIn("Investigator speculated malicious admin tool", captured[0])
 
     def test_ta_primary_secondary_split_and_borda_diversity(self) -> None:

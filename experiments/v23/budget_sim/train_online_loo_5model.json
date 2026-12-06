@@ -1,0 +1,101 @@
+{
+  "scenarios_observed": 3,
+  "calls": 50,
+  "timeout_calls": 2,
+  "prompt_tokens": 467324,
+  "completion_tokens": 28931,
+  "projected_21_prompt_tokens": 3271268,
+  "projected_21_completion_tokens": 218477,
+  "local_cost_cny": 1.9233,
+  "simulated_5model_cost_cny": 1.8674,
+  "timeout_cost_cny": 0.0634,
+  "projected_21_scenarios_cny": 13.0721,
+  "projected_21_scenarios_buffered_cny": 14.1179,
+  "b_board_effective_limit_cny": 18.8,
+  "b_board_hard_cap_cny": 20.0,
+  "headroom_vs_effective_cny": 4.6821,
+  "safe_for_b_board": true,
+  "per_role_calls": {
+    "adjudicator": 9,
+    "challenge": 2,
+    "investigator": 12,
+    "ta_specialist": 15,
+    "triage": 14
+  },
+  "per_role_sim_cost_cny": {
+    "adjudicator": 0.3962,
+    "challenge": 0.1322,
+    "investigator": 0.4307,
+    "investigator_timeout": 0.0496,
+    "ta_specialist": 0.5746,
+    "triage": 0.2703,
+    "triage_timeout": 0.0138
+  },
+  "per_role_prompt_tokens": {
+    "adjudicator": 50181,
+    "challenge": 9934,
+    "investigator": 175237,
+    "ta_specialist": 66178,
+    "triage": 165794
+  },
+  "per_scenario_calls": {
+    "2024-05-30-apt28": 18,
+    "apt29-adfs": 15,
+    "uat4356": 19
+  },
+  "simulated_5model_calls": {
+    "deepseek-v4.1-flash": 22,
+    "deepseek-v4.1-flash:timeout": 1,
+    "glm-5.3": 12,
+    "glm-5.3-flash": 2,
+    "glm-5.3-flash:timeout": 1,
+    "hy4": 11,
+    "hy4-flash": 3
+  },
+  "stateful_mixed_17_4": {
+    "scenarios_replayed": 21,
+    "workers": 3,
+    "peak_concurrent_scenarios": 3,
+    "total_calls": 316,
+    "projected_cny": 11.0154,
+    "projected_buffered_cny": 11.8966,
+    "headroom_vs_effective_cny": 7.7846,
+    "safe_for_b_board": true,
+    "tier_distribution": {
+      "1": 21
+    },
+    "downgrades_to_flash": 0,
+    "model_calls": {
+      "deepseek-v4.1-flash": 140,
+      "deepseek-v4.1-flash:timeout": 5,
+      "glm-5.3": 67,
+      "glm-5.3-flash": 13,
+      "glm-5.3-flash:timeout": 8,
+      "hy4": 62,
+      "hy4-flash": 21
+    }
+  },
+  "stateful_stress21": {
+    "scenarios_replayed": 21,
+    "workers": 3,
+    "peak_concurrent_scenarios": 3,
+    "total_calls": 364,
+    "projected_cny": 13.0721,
+    "projected_buffered_cny": 14.1179,
+    "headroom_vs_effective_cny": 5.7279,
+    "safe_for_b_board": true,
+    "tier_distribution": {
+      "1": 21
+    },
+    "downgrades_to_flash": 0,
+    "model_calls": {
+      "deepseek-v4.1-flash": 154,
+      "deepseek-v4.1-flash:timeout": 7,
+      "glm-5.3": 84,
+      "glm-5.3-flash": 14,
+      "glm-5.3-flash:timeout": 7,
+      "hy4": 77,
+      "hy4-flash": 21
+    }
+  }
+}

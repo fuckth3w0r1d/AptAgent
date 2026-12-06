@@ -432,8 +432,6 @@ def build_entity_key(event: NormalizedEvent) -> str | None:
             return f"ent:ip|{event.dst_ip}"
         if src in {"zeek_http", "zeek_conn"} and event.src_ip and ip_class(event.src_ip) == "ext":
             return f"ent:src_ip|{event.src_ip}"
-        if event.dst_ip and ip_class(event.dst_ip) == "int" and event.dst_port in LATERAL_PORTS:
-            return f"ent:int_lat|{event.dst_ip}:{event.dst_port}"
     if src == "web_access" and event.src_ip and ip_class(event.src_ip) == "ext":
         return f"ent:web_src|{event.src_ip}"
     if src == "zeek_smtp" and event.src_ip and ip_class(event.src_ip) == "ext":

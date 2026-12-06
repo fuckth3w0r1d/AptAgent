@@ -34,14 +34,6 @@ def ip_class(ip: str) -> str:
 
 
 LATERAL_PORTS = frozenset({"22", "135", "139", "445", "3389", "5985", "5986"})
-ROUTINE_CLOUD_CDN_SUFFIXES: tuple[str, ...] = (
-    ".amazonaws.com",
-    ".cloudfront.net",
-    ".cloudflare.com",
-    ".azure.com",
-    ".azureedge.net",
-    ".googleapis.com",
-)
 BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".local",
     ".internal",
@@ -57,6 +49,12 @@ BENIGN_INFRA_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".live.com",
     ".google.com",
     ".gstatic.com",
+    ".googleapis.com",
+    ".amazonaws.com",
+    ".cloudfront.net",
+    ".cloudflare.com",
+    ".azure.com",
+    ".azureedge.net",
     ".akamai.net",
     ".akamaiedge.net",
     ".akadns.net",
@@ -161,22 +159,6 @@ def is_benign_infra_domain(domain: str) -> bool:
     if ip_class(d) != "other":
         return False
     return any(d == sfx[1:] or d.endswith(sfx) for sfx in BENIGN_INFRA_DOMAIN_SUFFIXES)
-
-
-def is_tenant_cloud_domain(domain: str) -> bool:
-    raw = (domain or "").strip().lower()
-    if not raw or raw.startswith("["):
-        return False
-    if raw.count(":") == 1:
-        host_part, port_part = raw.rsplit(":", 1)
-        if port_part.isdigit():
-            raw = host_part
-    elif ":" in raw:
-        return False
-    d = raw.rstrip(".")
-    if not d or "." not in d or ip_class(d) != "other":
-        return False
-    return any(d == sfx[1:] or d.endswith(sfx) for sfx in ROUTINE_CLOUD_CDN_SUFFIXES)
 
 
 def normalize_logon_id(raw: str) -> str:

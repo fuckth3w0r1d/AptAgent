@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 from collections import defaultdict
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from submission_agent.context.prompts import (
     SYSTEM_ADJUDICATOR_PROMPT,
@@ -16,17 +16,12 @@ from submission_agent.context.prompts import (
 from submission_agent.context.skills import render_skills_block, select_skills_for_scenario
 from submission_agent.detectors.ta_semantics import build_semantic_ta_pool
 from submission_agent.env.graph_builder import EntityCluster, ScenarioEntityGraph
-from submission_agent.env.models import (
-    CONTAINER_BASENAMES,
-    REMOTE_EXEC_PARENTS,
-    cluster_core_ids,
-)
+from submission_agent.env.models import cluster_core_ids
 from submission_agent.env.templates import ip_class, normalize_text
 from submission_agent.schema import (
     SKELETON_EVENT_TYPES,
     TERM_EVENT_TYPES,
     NormalizedEvent,
-    norm_path,
     path_basename,
 )
 
@@ -481,6 +476,223 @@ def build_auto_baseline_summary(
     return "\n".join(blocks)
 
 
+def _build_pid_to_proc_map(
+    graph: ScenarioEntityGraph,
+    clusters: list[EntityCluster],
+) -> dict[str, str]:
+    pid_to_proc: dict[str, str] = {}
+    for c in clusters:
+        for pk in c.process_keys:
+            node = graph.procs.get(pk)
+            if node is None:
+                continue
+            for xpid in (
+                *node.create_ids,
+                *node.action_ids,
+                *node.aux_ids,
+                *(mev.physical_id for mev in node.module_events),
+                *(fev.physical_id for fev in node.flow_events),
+                *node.term_ids,
+            ):
+                if xpid not in pid_to_proc:
+                    pid_to_proc[xpid] = pk
+            for zuid in node.zeek_uids:
+                for zpid in graph._expand_zeek_uid(zuid):
+                    if zpid not in pid_to_proc:
+                        pid_to_proc[zpid] = pk
+    return pid_to_proc
+
+
+def _format_flat_event_line(
+    graph: ScenarioEntityGraph,
+    basket: EvidenceBasket,
+    pid: str,
+    *,
+    pid_to_clusters: dict[str, list[str]],
+    pid_to_proc: dict[str, str],
+    max_len: int = 360,
+) -> str:
+    base = basket.format_event_line(
+        pid,
+        max_len=max_len,
+        is_discovery=False,
+        pid_to_clusters=pid_to_clusters,
+    )
+    if not base:
+        return ""
+    ev = graph.events.get(pid)
+    if ev is None:
+        return base
+    pkey = pid_to_proc.get(pid, "")
+    node = graph.procs.get(pkey) if pkey else None
+    ev_pid = ev.pid or (node.pid if node is not None else "")
+    proc_name = path_basename(ev.image_path) or (path_basename(node.image) if node is not None else "")
+    parent_name = path_basename(ev.parent_image) or (
+        path_basename(node.parent_image) if node is not None else ""
+    )
+    if not (ev_pid or proc_name or parent_name):
+        return base
+    return f"{base} (pid={ev_pid or '-'} proc={proc_name or '-'} parent={parent_name or '-'})"
+
+
+def _render_flat_cluster_bundle(
+    *,
+    graph: ScenarioEntityGraph,
+    basket: EvidenceBasket,
+    confirmed_clusters: list[EntityCluster],
+    extra_pids: list[str],
+    excluded_pids: set[str],
+    pid_to_clusters: dict[str, list[str]],
+    det_anchor_cids: set[str] | None = None,
+    companion_cids: set[str] | None = None,
+    max_events: int = 150,
+    max_line_len: int = 360,
+) -> str:
+    for pid in extra_pids:
+        if pid not in excluded_pids and pid not in graph.events and graph.store.has_pid(pid):
+            graph.get_event_or_hydrate(pid)
+
+    det_set = set(det_anchor_cids or ())
+    comp_set = set(companion_cids or ())
+    pid_to_proc = _build_pid_to_proc_map(graph, confirmed_clusters)
+
+    active_clusters: list[EntityCluster] = []
+    cluster_clean: list[list[str]] = []
+    cluster_ranked: list[list[str]] = []
+    cluster_pos: list[dict[str, int]] = []
+    all_cluster_pids: set[str] = set()
+
+    for c in confirmed_clusters:
+        ev_ids = [
+            pid
+            for pid in cluster_core_ids(c)
+            if pid not in excluded_pids and pid not in all_cluster_pids and pid in graph.events
+        ]
+        if not ev_ids:
+            continue
+        all_cluster_pids.update(ev_ids)
+        active_clusters.append(c)
+        cluster_clean.append(ev_ids)
+        cluster_ranked.append(_rank_cluster_bundle_events(graph, c, ev_ids))
+        cluster_pos.append({pid: idx for idx, pid in enumerate(ev_ids)})
+
+    extra_clean: list[str] = []
+    seen_extra: set[str] = set()
+    for pid in extra_pids:
+        if pid not in excluded_pids and pid not in all_cluster_pids and pid not in seen_extra and pid in graph.events:
+            seen_extra.add(pid)
+            extra_clean.append(pid)
+
+    total_budget = max(40, int(max_events))
+    n_clusters = len(active_clusters)
+    extra_reserve = min(len(extra_clean), 24)
+    cluster_budget = max(0, total_budget - extra_reserve)
+    base_per_cluster = max(8, cluster_budget // n_clusters) if n_clusters > 0 else 0
+
+    picked_per_cluster: list[list[str]] = [[] for _ in range(n_clusters)]
+    cursors: list[int] = [0] * n_clusters
+    allocated = 0
+
+    for idx in range(n_clusters):
+        ranked = cluster_ranked[idx]
+        take = min(len(ranked), base_per_cluster, max(0, cluster_budget - allocated))
+        if take > 0:
+            picked_per_cluster[idx].extend(ranked[:take])
+            cursors[idx] = take
+            allocated += take
+
+    picked_extra = extra_clean[:extra_reserve]
+    extra_cursor = len(picked_extra)
+    allocated += extra_cursor
+
+    progressed = True
+    while allocated < total_budget and progressed:
+        progressed = False
+        for idx in range(n_clusters):
+            if allocated >= total_budget:
+                break
+            ranked = cluster_ranked[idx]
+            if cursors[idx] < len(ranked):
+                picked_per_cluster[idx].append(ranked[cursors[idx]])
+                cursors[idx] += 1
+                allocated += 1
+                progressed = True
+
+    while allocated < total_budget and extra_cursor < len(extra_clean):
+        picked_extra.append(extra_clean[extra_cursor])
+        extra_cursor += 1
+        allocated += 1
+
+    lines: list[str] = []
+    for c, picked, orig_clean, pos_map in zip(
+        active_clusters,
+        picked_per_cluster,
+        cluster_clean,
+        cluster_pos,
+        strict=False,
+    ):
+        if c.cluster_id in det_set:
+            src_tag = "AUTO_DET_ANCHOR"
+        elif c.cluster_id in comp_set:
+            src_tag = "COMPANION_CANDIDATE"
+        else:
+            src_tag = "PROPOSED"
+        rule_tags = sorted({h.rule_id for h in c.rule_hits})
+        bin_flag = ", NEW_BIN" if c.has_novel_image else ""
+        cad_flag = f", {c.cadence_tag}" if c.cadence_tag else ""
+        win_str = f"{_fmt_step_time(c.start_ts)}..{_fmt_step_time(c.end_ts)}"
+        lines.append(
+            f"=== CLUSTER {c.cluster_id} [{src_tag}] "
+            f"(hosts={','.join(c.hosts)}, time={win_str}, core={len(orig_clean)}, shown={len(picked)}, "
+            f"max_rule={c.max_rule_score:.2f}{bin_flag}{cad_flag}) ==="
+        )
+        if rule_tags:
+            lines.append(f"  Rules: {', '.join(rule_tags[:8])}")
+        ordered_picked = sorted(
+            picked,
+            key=lambda pid: (
+                graph.events[pid].timestamp is None,
+                graph.events[pid].timestamp or 0.0,
+                pos_map.get(pid, 0),
+            ),
+        )
+        for pid in ordered_picked:
+            ev_line = _format_flat_event_line(
+                graph,
+                basket,
+                pid,
+                pid_to_clusters=pid_to_clusters,
+                pid_to_proc=pid_to_proc,
+                max_len=max_line_len,
+            )
+            if ev_line:
+                lines.append("  " + ev_line)
+
+    if picked_extra:
+        ordered_extra = sorted(
+            picked_extra,
+            key=lambda pid: (
+                graph.events[pid].timestamp is None,
+                graph.events[pid].timestamp or 0.0,
+                pid,
+            ),
+        )
+        lines.append(f"=== ADDITIONAL INCLUDED EVENTS ({len(ordered_extra)}/{len(extra_clean)}) ===")
+        for pid in ordered_extra:
+            ev_line = _format_flat_event_line(
+                graph,
+                basket,
+                pid,
+                pid_to_clusters=pid_to_clusters,
+                pid_to_proc=pid_to_proc,
+                max_len=max_line_len,
+            )
+            if ev_line:
+                lines.append("  " + ev_line)
+
+    return "\n".join(lines)
+
+
 def build_challenge_messages(
     *,
     graph: ScenarioEntityGraph,
@@ -490,49 +702,46 @@ def build_challenge_messages(
     excluded_pids: set[str],
     attack_summary: str,
     pid_to_clusters: dict[str, list[str]],
+    companion_cids: set[str] | None = None,
+    det_anchor_cids: set[str] | None = None,
     ledger_summary: str = "",
     baseline_stats: str = "",
+    trigger_reason: str = "",
+    max_events: int = 150,
 ) -> list[dict[str, str]]:
-    for pid in extra_pids:
-        if pid not in excluded_pids and pid not in graph.events and graph.store.has_pid(pid):
-            graph.get_event_or_hydrate(pid)
     overview = graph.render_scenario_overview()
-    lines: list[str] = []
-    seen_pids: set[str] = set()
-    for c in confirmed_clusters:
-        core_pids = [pid for pid in cluster_core_ids(c) if pid not in excluded_pids and pid in graph.events]
-        ranked_pids = _rank_cluster_bundle_events(graph, c, core_pids)
-        rule_tags = sorted({h.rule_id for h in c.rule_hits})
-        cad = f", {c.cadence_tag}" if c.cadence_tag else ""
-        nb = ", NEW_BIN" if c.has_novel_image else ""
-        lines.append(
-            f"=== CLUSTER {c.cluster_id} (hosts={','.join(c.hosts)}, max_rule={c.max_rule_score:.2f}, events={len(ranked_pids)}{nb}{cad}) ==="
-        )
-        if rule_tags:
-            lines.append(f"  Rules: {', '.join(rule_tags[:8])}")
-        for pid in ranked_pids[:16]:
-            seen_pids.add(pid)
-            ev_line = basket.format_event_line(pid, max_len=300, is_discovery=False, pid_to_clusters=pid_to_clusters)
-            if ev_line:
-                lines.append("  " + ev_line)
-        if len(ranked_pids) > 16:
-            lines.append(f"  ... (+{len(ranked_pids) - 16} additional events in {c.cluster_id})")
-    unrendered = [p for p in extra_pids if p not in excluded_pids and p not in seen_pids and p in graph.events]
-    if unrendered:
-        lines.append(f"=== ADDITIONAL EVENTS ({len(unrendered)}) ===")
-        for pid in unrendered[:20]:
-            ev_line = basket.format_event_line(pid, max_len=300, is_discovery=False, pid_to_clusters=pid_to_clusters)
-            if ev_line:
-                lines.append("  " + ev_line)
-    base_blk = f"\n<BASELINE_STATS>\n{baseline_stats[:1600]}\n</BASELINE_STATS>\n" if baseline_stats else ""
+    comp_set = set(companion_cids or ())
+    det_set = set(det_anchor_cids or ())
+    bundle = _render_flat_cluster_bundle(
+        graph=graph,
+        basket=basket,
+        confirmed_clusters=confirmed_clusters,
+        extra_pids=extra_pids,
+        excluded_pids=excluded_pids,
+        pid_to_clusters=pid_to_clusters,
+        det_anchor_cids=det_set,
+        companion_cids=comp_set,
+        max_events=max_events,
+        max_line_len=360,
+    )
+    comp_list = sorted(c.cluster_id for c in confirmed_clusters if c.cluster_id in comp_set)
+    comp_note = (
+        f"\nCompanion candidates included for review [COMPANION_CANDIDATE]: {comp_list}"
+        if comp_list
+        else ""
+    )
+    trig_line = f"Challenge trigger: {trigger_reason}\n" if trigger_reason else ""
     led_blk = f"\n<INVESTIGATION_LEDGER>\n{ledger_summary[:900]}\n</INVESTIGATION_LEDGER>\n" if ledger_summary else ""
+    base_blk = f"\n<BASELINE_STATS>\n{baseline_stats[:1800]}\n</BASELINE_STATS>\n" if baseline_stats else ""
     user_text = (
         f"{overview}\n\n"
+        f"{trig_line}"
         f"Preliminary hypothesis: {attack_summary or '-'}\n"
-        f"Candidate clusters: {[c.cluster_id for c in confirmed_clusters]} | Extra: {len(extra_pids)}\n"
+        f"Candidate clusters: {[c.cluster_id for c in confirmed_clusters]} | Extra: {len(extra_pids)}"
+        f"{comp_note}"
         f"{led_blk}{base_blk}\n"
-        "<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>\n\n"
-        "Challenge this incident hypothesis from a rigorous blue-team perspective and return your JSON assessment."
+        f"<TELEMETRY_DATA>\n{bundle}\n</TELEMETRY_DATA>\n\n"
+        'Audit the candidate clusters and E# events objectively from a blue-team perspective. Return action="challenge" JSON.'
     )
     return [
         {"role": "system", "content": SYSTEM_CHALLENGE_PROMPT},
@@ -556,12 +765,9 @@ def build_adjudicator_bundle(
     baseline_stats: str = "",
     challenge_summary: str = "",
     triage_dissent: bool = False,
-    max_events: int = 180,
+    max_events: int = 150,
 ) -> tuple[list[dict[str, str]], bool]:
-    for pid in extra_pids:
-        if pid not in excluded_pids and pid not in graph.events and graph.store.has_pid(pid):
-            graph.get_event_or_hydrate(pid)
-
+    del triage_dissent
     overview = graph.render_scenario_overview()
     det_set = set(det_anchor_cids or ())
     comp_set = set(companion_cids or ())
@@ -579,419 +785,18 @@ def build_adjudicator_bundle(
     )
     has_weak_anchor_only = not has_strong_rule
 
-    active_clusters: list[tuple[EntityCluster, list[str]]] = []
-    for c in confirmed_clusters:
-        core_pids = [pid for pid in cluster_core_ids(c) if pid not in excluded_pids and pid in graph.events]
-        if core_pids:
-            active_clusters.append((c, core_pids))
-
-    total_budget = max(40, int(max_events))
-    n_active = len(active_clusters)
-    cluster_quotas: list[int] = [0] * n_active
-    if n_active > 0:
-        per_cluster_floor = max(10, total_budget // n_active)
-        rem_b = total_budget
-        needs = [len(cpids) for _, cpids in active_clusters]
-        for i in range(n_active):
-            take = min(needs[i], per_cluster_floor, rem_b)
-            cluster_quotas[i] = take
-            rem_b -= take
-        active_indices = [i for i in range(n_active) if cluster_quotas[i] < needs[i]]
-        while rem_b > 0 and active_indices:
-            share = max(1, rem_b // len(active_indices))
-            next_active: list[int] = []
-            for i in active_indices:
-                need_i = needs[i] - cluster_quotas[i]
-                take = min(need_i, share, rem_b)
-                cluster_quotas[i] += take
-                rem_b -= take
-                if cluster_quotas[i] < needs[i]:
-                    next_active.append(i)
-                if rem_b <= 0:
-                    break
-            active_indices = next_active
-
-    def _is_container_pk(pk: str) -> bool:
-        node = graph.procs.get(pk)
-        return node is not None and path_basename(node.image) in CONTAINER_BASENAMES
-
-    lines: list[str] = []
-    proc_counter = 0
-    rendered_pids: set[str] = set()
-    carryover = 0
-
-    for c_idx, (c, core_pids) in enumerate(active_clusters):
-        core_set = set(core_pids)
-        cluster_budget = cluster_quotas[c_idx] + carryover
-        used_in_cluster = 0
-        if c.cluster_id in det_set:
-            src_tag = "AUTO_DET_ANCHOR"
-        elif c.cluster_id in comp_set:
-            src_tag = "COMPANION_CANDIDATE"
-        else:
-            src_tag = "PROPOSED"
-        rule_tags = sorted({h.rule_id for h in c.rule_hits})
-        bin_flag = ", NEW_BIN" if c.has_novel_image else ""
-        cad_flag = f", {c.cadence_tag}" if c.cadence_tag else ""
-        lines.append(
-            f"=== CLUSTER {c.cluster_id} [{src_tag}] (hosts={','.join(c.hosts)}, core={len(core_pids)}, max_rule={c.max_rule_score:.2f}{bin_flag}{cad_flag}) ==="
-        )
-        if rule_tags:
-            lines.append(f"  Rules: {', '.join(rule_tags[:8])}")
-
-        claimed_by_proc: set[str] = set()
-        valid_pkeys = [pk for pk in c.process_keys if pk in graph.procs]
-        valid_pkeys.sort(key=lambda pk: (graph.procs[pk].create_ts is None, graph.procs[pk].create_ts or 0.0, pk))
-
-        cluster_proc_entries: list[tuple[str, str, list[str]]] = []
-        pkey_to_ptag: dict[str, str] = {}
-        for pk in valid_pkeys:
-            node = graph.procs[pk]
-            proc_all: list[str] = []
-            seen_p: set[str] = set()
-            for xpid in (
-                *node.create_ids,
-                *node.action_ids,
-                *node.aux_ids,
-                *(mev.physical_id for mev in node.module_events),
-                *(fev.physical_id for fev in node.flow_events),
-                *node.term_ids,
-            ):
-                if xpid in core_set and xpid not in seen_p:
-                    seen_p.add(xpid)
-                    proc_all.append(xpid)
-            for zuid in sorted(node.zeek_uids):
-                for zpid in graph._expand_zeek_uid(zuid):
-                    if zpid in core_set and zpid not in seen_p:
-                        seen_p.add(zpid)
-                        proc_all.append(zpid)
-            if not proc_all:
-                continue
-            claimed_by_proc.update(proc_all)
-            proc_counter += 1
-            p_tag = f"P{proc_counter}"
-            pkey_to_ptag[pk] = p_tag
-            cluster_proc_entries.append((pk, p_tag, proc_all))
-
-        def _ev_has_ext_c2_signal(ev: NormalizedEvent, *, owner_is_strong: bool) -> bool:
-            is_strong = owner_is_strong or bool(graph.rule_hits_by_id.get(ev.physical_id))
-            for cand_ip in (ev.dst_ip, ev.src_ip):
-                if not cand_ip:
-                    continue
-                if cand_ip in graph.ext_ip_c2_rule_ips:
-                    return True
-                if cand_ip in graph.ext_ip_bare_access and is_strong:
-                    return True
-            return False
-
-        anchor_pkeys: set[str] = set()
-        rare_ext_pkeys: set[str] = set()
-        proc_risk_keys: dict[str, tuple[float, int, int, int, float]] = {}
-        for pk, _, proc_all in cluster_proc_entries:
-            node = graph.procs[pk]
-            proc_max_rule = max((h.score for h in node.rule_hits), default=0.0)
-            owner_is_strong = node.has_novel_image or proc_max_rule >= 0.85
-            if owner_is_strong:
-                anchor_pkeys.add(pk)
-            has_rare_ext = any(
-                _ev_has_ext_c2_signal(fev, owner_is_strong=owner_is_strong)
-                for fev in node.flow_events
-            ) or any(
-                (xev := graph.events.get(xpid)) is not None
-                and _ev_has_ext_c2_signal(xev, owner_is_strong=owner_is_strong)
-                for xpid in proc_all
-            )
-            if has_rare_ext:
-                rare_ext_pkeys.add(pk)
-            max_nov = max((graph.novelty_scores.get(xpid, 0.0) for xpid in proc_all), default=0.0)
-            proc_risk_keys[pk] = (
-                proc_max_rule,
-                1 if node.has_novel_image else 0,
-                1 if has_rare_ext else 0,
-                1 if node.aux_ids else 0,
-                max_nov,
-            )
-
-        context_locked_pkeys: set[str] = set()
-        for pk, _, _ in cluster_proc_entries:
-            if pk in anchor_pkeys:
-                continue
-            node = graph.procs[pk]
-            proc_max_rule = proc_risk_keys[pk][0]
-            has_remote_exec_anc = False
-            if not _is_container_pk(pk):
-                if path_basename(node.parent_image) in REMOTE_EXEC_PARENTS:
-                    has_remote_exec_anc = True
-                else:
-                    cur_anc = node.parent_key
-                    seen_anc: set[str] = {pk}
-                    hops = 0
-                    while cur_anc and cur_anc not in seen_anc and cur_anc in graph.procs and hops < 3:
-                        seen_anc.add(cur_anc)
-                        anc_node = graph.procs[cur_anc]
-                        anc_base = path_basename(anc_node.image)
-                        if anc_base in REMOTE_EXEC_PARENTS:
-                            has_remote_exec_anc = True
-                            break
-                        if anc_base in CONTAINER_BASENAMES:
-                            break
-                        cur_anc = anc_node.parent_key
-                        hops += 1
-            if proc_max_rule >= 0.72 or bool(node.aux_ids) or pk in rare_ext_pkeys or has_remote_exec_anc:
-                context_locked_pkeys.add(pk)
-
-        lineage_roots = anchor_pkeys | {pk for pk in context_locked_pkeys if not _is_container_pk(pk)}
-        for rpk in lineage_roots:
-            stack = list(graph.procs[rpk].child_keys)
-            visited_down: set[str] = {rpk}
-            while stack:
-                ck = stack.pop()
-                if not ck or ck in visited_down or ck not in graph.procs:
-                    continue
-                visited_down.add(ck)
-                if _is_container_pk(ck):
-                    continue
-                if ck in pkey_to_ptag and ck not in anchor_pkeys:
-                    context_locked_pkeys.add(ck)
-                stack.extend(graph.procs[ck].child_keys)
-
-            cur_parent = graph.procs[rpk].parent_key
-            visited_up: set[str] = {rpk}
-            while cur_parent and cur_parent not in visited_up and cur_parent in graph.procs:
-                visited_up.add(cur_parent)
-                if _is_container_pk(cur_parent):
-                    break
-                if cur_parent in pkey_to_ptag and cur_parent not in anchor_pkeys:
-                    context_locked_pkeys.add(cur_parent)
-                cur_parent = graph.procs[cur_parent].parent_key
-
-        def _norm_causal_file(raw_path: str) -> str:
-            np = norm_path(raw_path)
-            while "//" in np:
-                np = np.replace("//", "/")
-            return np
-
-        _causal_skip_exts = (".tmp", ".log", ".etl", ".cache", ".lock", ".ldb", ".wal", ".journal")
-        writes_by_pk: dict[str, set[str]] = defaultdict(set)
-        reads_by_pk: dict[str, set[str]] = defaultdict(set)
-        for pk, _, _ in cluster_proc_entries:
-            if _is_container_pk(pk):
-                continue
-            node = graph.procs[pk]
-            img_np = _norm_causal_file(node.image)
-            if img_np:
-                reads_by_pk[pk].add(img_np)
-            for mev in node.module_events:
-                mnp = _norm_causal_file(mev.target_path)
-                if mnp and not mnp.endswith(_causal_skip_exts):
-                    reads_by_pk[pk].add(mnp)
-            for aid in node.action_ids:
-                aev = graph.events.get(aid)
-                if aev is None or not aev.target_path:
-                    continue
-                anp = _norm_causal_file(aev.target_path)
-                if not anp or anp.endswith(_causal_skip_exts):
-                    continue
-                if aev.event_type in {"Sysmon:11", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY"}:
-                    writes_by_pk[pk].add(anp)
-                elif aev.event_type in {"eCAR:FILE:READ", "eCAR:FILE:OPEN"}:
-                    reads_by_pk[pk].add(anp)
-
-        causal_tags: dict[str, str] = {}
-        protected_seeds = anchor_pkeys | context_locked_pkeys
-        locked_read_owners: dict[str, str] = {}
-        locked_write_owners: dict[str, str] = {}
-        for lpk in protected_seeds:
-            ltag = pkey_to_ptag.get(lpk, "")
-            if not ltag:
-                continue
-            for pth in reads_by_pk.get(lpk, ()):
-                locked_read_owners.setdefault(pth, ltag)
-            for pth in writes_by_pk.get(lpk, ()):
-                locked_write_owners.setdefault(pth, ltag)
-
-        inj_links_by_pk: dict[str, str] = {}
-        for src_pk, tgt_pk, _ in graph.proc_injection_edges:
-            if src_pk in protected_seeds and tgt_pk in pkey_to_ptag and tgt_pk not in protected_seeds and not _is_container_pk(tgt_pk):
-                inj_links_by_pk.setdefault(tgt_pk, pkey_to_ptag.get(src_pk, ""))
-            elif tgt_pk in protected_seeds and src_pk in pkey_to_ptag and src_pk not in protected_seeds and not _is_container_pk(src_pk):
-                inj_links_by_pk.setdefault(src_pk, pkey_to_ptag.get(tgt_pk, ""))
-
-        for pk, _, _ in cluster_proc_entries:
-            if pk in protected_seeds or _is_container_pk(pk):
-                continue
-            matched_tag = ""
-            for pth in writes_by_pk.get(pk, ()):
-                owner = locked_read_owners.get(pth)
-                if owner:
-                    matched_tag = f"file->{owner}"
-                    break
-            if not matched_tag:
-                for pth in reads_by_pk.get(pk, ()):
-                    owner = locked_write_owners.get(pth)
-                    if owner:
-                        matched_tag = f"file<-{owner}"
-                        break
-            if not matched_tag and pk in inj_links_by_pk:
-                inj_owner = inj_links_by_pk[pk]
-                matched_tag = f"inject:{inj_owner}" if inj_owner else "inject"
-            if matched_tag:
-                context_locked_pkeys.add(pk)
-                causal_tags[pk] = matched_tag
-
-        standalone_pids = [pid for pid in core_pids if pid not in claimed_by_proc]
-        if not standalone_pids:
-            standalone_reserve = 0
-        elif not cluster_proc_entries:
-            standalone_reserve = min(len(standalone_pids), cluster_budget)
-        else:
-            standalone_reserve = min(len(standalone_pids), max(4, cluster_budget // 3))
-        proc_budget_left = max(0, cluster_budget - standalone_reserve)
-        n_procs = len(cluster_proc_entries)
-
-        proc_quotas: dict[str, int] = {pk: 0 for pk, _, _ in cluster_proc_entries}
-        if cluster_proc_entries and proc_budget_left > 0:
-            risk_order = sorted(
-                range(n_procs),
-                key=lambda i: (
-                    -proc_risk_keys[cluster_proc_entries[i][0]][0],
-                    -proc_risk_keys[cluster_proc_entries[i][0]][1],
-                    -proc_risk_keys[cluster_proc_entries[i][0]][2],
-                    -proc_risk_keys[cluster_proc_entries[i][0]][3],
-                    -proc_risk_keys[cluster_proc_entries[i][0]][4],
-                    i,
-                ),
-            )
-            rem_pb = proc_budget_left
-            for rank_pos, idx_p in enumerate(risk_order):
-                if rem_pb <= 0:
-                    break
-                pk_i, _, proc_all_i = cluster_proc_entries[idx_p]
-                rem_procs_i = max(1, n_procs - rank_pos)
-                per_share = rem_pb // rem_procs_i
-                is_prot_i = pk_i in anchor_pkeys or pk_i in context_locked_pkeys or not anchor_pkeys
-                if rem_pb >= rem_procs_i * 2:
-                    cap_i = (
-                        max(4, min(12, per_share))
-                        if (is_prot_i or n_procs <= 6)
-                        else max(2, min(8, per_share))
-                    )
-                else:
-                    cap_i = max(2, min(4, rem_pb)) if is_prot_i else 1
-                alloc_i = min(len(proc_all_i), cap_i, rem_pb)
-                proc_quotas[pk_i] = alloc_i
-                rem_pb -= alloc_i
-            if rem_pb > 0:
-                for idx_p in risk_order:
-                    if rem_pb <= 0:
-                        break
-                    pk_i, _, proc_all_i = cluster_proc_entries[idx_p]
-                    room = len(proc_all_i) - proc_quotas[pk_i]
-                    if room > 0:
-                        add_i = min(room, rem_pb)
-                        proc_quotas[pk_i] += add_i
-                        rem_pb -= add_i
-
-        for pk, p_tag, proc_all in cluster_proc_entries:
-            node = graph.procs[pk]
-            seen_p = set(proc_all)
-            max_samples = min(proc_quotas.get(pk, 0), proc_budget_left)
-
-            sample_pids: list[str] = []
-            if max_samples > 0:
-                for cid_ev in node.create_ids:
-                    if cid_ev in seen_p:
-                        sample_pids.append(cid_ev)
-                        break
-                non_lifecycle = [
-                    xpid
-                    for xpid in proc_all
-                    if xpid not in node.create_ids and xpid not in node.term_ids
-                ]
-                non_lifecycle.sort(
-                    key=lambda p: (
-                        -max((h.score for h in graph.rule_hits_by_id.get(p, ())), default=0.0),
-                        -graph.novelty_scores.get(p, 0.0),
-                        graph.events[p].timestamp or 0.0,
-                        p,
-                    )
-                )
-                for xpid in non_lifecycle:
-                    if len(sample_pids) >= max_samples:
-                        break
-                    if xpid not in sample_pids:
-                        sample_pids.append(xpid)
-                for tid_ev in node.term_ids:
-                    if tid_ev in seen_p and tid_ev not in sample_pids and len(sample_pids) < max_samples:
-                        sample_pids.append(tid_ev)
-                        break
-
-            if pk in anchor_pkeys:
-                proc_label = "[RULE_OR_NOVEL_ANCHOR]"
-            elif pk in context_locked_pkeys:
-                proc_label = "[ATTACK_CONTEXT]"
-            else:
-                proc_label = "[CLUSTER_PROCESS]"
-
-            p_rules = sorted({h.rule_id for h in node.rule_hits})
-            p_parent = path_basename(node.parent_image) or "-"
-            p_img = path_basename(node.image) or "-"
-            p_cmd = (node.command_line or node.image or "")[:140]
-            rule_part = f" rules={','.join(p_rules[:4])}" if p_rules else ""
-            nb_part = " NEW_BIN" if node.has_novel_image else ""
-            parent_ptag = pkey_to_ptag.get(node.parent_key, "")
-            parent_ref = f" | parent={parent_ptag}" if parent_ptag else ""
-            causal_ref = f" | causal={causal_tags[pk]}" if pk in causal_tags else ""
-            lines.append(
-                f"  {p_tag} {proc_label} [{node.host} | {node.user or '-'} | pid={node.pid or '-'}{parent_ref}{causal_ref}] "
-                f"{p_parent}->{p_img} (events={len(proc_all)}{nb_part}{rule_part}) cmd={p_cmd}"
-            )
-
-            rendered_here_pids: set[str] = set()
-            for spid in sample_pids:
-                if proc_budget_left <= 0:
-                    break
-                ev_line = basket.format_event_line(spid, max_len=320, is_discovery=False, pid_to_clusters=pid_to_clusters)
-                if ev_line:
-                    lines.append("    " + ev_line)
-                    rendered_pids.add(spid)
-                    rendered_here_pids.add(spid)
-                    proc_budget_left -= 1
-                    used_in_cluster += 1
-            omitted_p = len(proc_all) - len(rendered_here_pids)
-            if omitted_p > 0:
-                et_counts: dict[str, int] = defaultdict(int)
-                for xpid in proc_all:
-                    if xpid not in rendered_here_pids:
-                        et_counts[graph.events[xpid].event_type] += 1
-                summary_et = ", ".join(f"{et}x{cnt}" for et, cnt in sorted(et_counts.items(), key=lambda x: -x[1])[:4])
-                lines.append(f"    ... (+{omitted_p} process events: {summary_et})")
-
-        if standalone_pids:
-            ranked_st = _rank_cluster_bundle_events(graph, c, standalone_pids)
-            st_budget = max(0, cluster_budget - used_in_cluster)
-            take_st = min(len(ranked_st), st_budget)
-            pos_map = {pid: idx for idx, pid in enumerate(standalone_pids)}
-            chosen_st = sorted(ranked_st[:take_st], key=lambda p: pos_map[p])
-            lines.append(f"  Standalone / Network / Auth events ({len(chosen_st)}/{len(standalone_pids)}):")
-            for spid in chosen_st:
-                ev_line = basket.format_event_line(spid, max_len=340, is_discovery=False, pid_to_clusters=pid_to_clusters)
-                if ev_line:
-                    lines.append("    " + ev_line)
-                    rendered_pids.add(spid)
-                    used_in_cluster += 1
-
-        carryover = max(0, cluster_budget - used_in_cluster)
-
-    unrendered_extra = [
-        pid for pid in extra_pids if pid not in excluded_pids and pid not in rendered_pids and pid in graph.events
-    ]
-    if unrendered_extra:
-        lines.append(f"=== ADDITIONAL INCLUDED EVENTS ({len(unrendered_extra)}) ===")
-        for pid in unrendered_extra[:48]:
-            ev_line = basket.format_event_line(pid, max_len=340, is_discovery=False, pid_to_clusters=pid_to_clusters)
-            if ev_line:
-                lines.append("  " + ev_line)
+    bundle = _render_flat_cluster_bundle(
+        graph=graph,
+        basket=basket,
+        confirmed_clusters=confirmed_clusters,
+        extra_pids=extra_pids,
+        excluded_pids=excluded_pids,
+        pid_to_clusters=pid_to_clusters,
+        det_anchor_cids=det_set,
+        companion_cids=comp_set,
+        max_events=max_events,
+        max_line_len=360,
+    )
 
     det_anchor_list = sorted(c.cluster_id for c in confirmed_clusters if c.cluster_id in det_set)
     comp_only_list = sorted(
@@ -1000,14 +805,14 @@ def build_adjudicator_bundle(
         if c.cluster_id in comp_set and c.cluster_id not in det_set
     )
     anchor_note = (
-        f"\nAuto-attached deterministic high-confidence stages [AUTO_DET_ANCHOR]: {det_anchor_list} "
-        "(keep these in confirmed_clusters if they belong to the intrusion on compromised/linked hosts; drop only if benign)."
+        f"\nAuto-attached deterministic stages [AUTO_DET_ANCHOR]: {det_anchor_list} "
+        "(keep in confirmed_clusters if they belong to the intrusion on compromised/linked hosts; drop if benign)."
         if det_anchor_list
         else ""
     )
     comp_note = (
         f"\nSame-host companion candidates [COMPANION_CANDIDATE]: {comp_only_list} "
-        "(review objectively: keep in confirmed_clusters if they represent co-occurring intrusion activity or novel attacker binaries on the compromised host; drop if routine background)."
+        "(review objectively: keep in confirmed_clusters if co-occurring intrusion activity or novel attacker binaries; drop if routine background)."
         if comp_only_list
         else ""
     )
@@ -1018,14 +823,7 @@ def build_adjudicator_bundle(
         if challenge_summary
         else ""
     )
-    weak_anchor_note = (
-        "BLIND AUDIT MODE: No cluster triggered a high-confidence (>=0.85) behavioral rule or triage votes dissented. "
-        "Judge independently from <BASELINE_STATS>, <BLUE_TEAM_CHALLENGE>, and raw cross-source telemetry whether this represents stealth intrusion activity or routine enterprise operations.\n"
-        if (has_weak_anchor_only or triage_dissent)
-        else ""
-    )
     header_block = (
-        f"{weak_anchor_note}"
         f"Proposed attack summary: {attack_summary or '-'}\n"
         f"Proposed clusters: {[c.cluster_id for c in confirmed_clusters]} | Extra events: {len(extra_pids)} | Already excluded: {len(excluded_pids)}"
         f"{anchor_note}"
@@ -1038,8 +836,8 @@ def build_adjudicator_bundle(
         f"{overview}\n\n"
         f"{header_block}"
         f"{baseline_block}\n"
-        "<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>\n\n"
-        'Audit this candidate incident for false positives, unrelated bystander clusters, or genuine standalone noise (E# via exclude_event_aliases). Return action="verdict" directly.'
+        f"<TELEMETRY_DATA>\n{bundle}\n</TELEMETRY_DATA>\n\n"
+        'Audit this candidate incident for false positives, unrelated bystander clusters, or clearly unrelated noise events (E# via exclude_event_aliases). Return action="verdict" directly.'
     )
     return (
         [
@@ -1078,6 +876,8 @@ def build_ta_specialist_messages(
     pid_to_clusters: dict[str, list[str]],
     ledger_summary: str = "",
     max_events: int = 150,
+    draft_tactics: list[dict[str, Any]] | None = None,
+    include_draft: bool = False,
 ) -> list[dict[str, str]]:
     for pid in confirmed_ids:
         if pid not in graph.events and graph.store.has_pid(pid):
@@ -1295,8 +1095,9 @@ def build_ta_specialist_messages(
     bucket_idx_map: dict[tuple[str, str, int], int] = {}
     for pid in ordered:
         ev = graph.events[pid]
-        actor = ev.actor_id or ev.object_id or ev.pid or ev.uid or ev.physical_id
-        bkey = (ev.host or "-", actor, int((ev.timestamp or 0.0) // 15.0))
+        ev_pid_str = str(ev.pid).strip() if ev.pid is not None else ""
+        actor = ev_pid_str if ev_pid_str else (ev.uid or ev.actor_id or ev.object_id or "-")
+        bkey = ((ev.host or "-").lower(), actor, int((ev.timestamp or 0.0) // 15.0))
         idx = bucket_idx_map.get(bkey)
         if idx is None:
             bucket_idx_map[bkey] = len(buckets)
@@ -1345,9 +1146,6 @@ def build_ta_specialist_messages(
                 tags.append("NEW_BIN")
             if rh:
                 tags.append("RULE:" + ",".join(f"{h.rule_id}({'/'.join(h.tactics)})" for h in rh[:2]))
-            sem_tas = pid_sem_tas.get(pid, ())
-            if sem_tas:
-                tags.append("CAND:" + ",".join(sem_tas[:3]))
             tag_str = f" [{' '.join(tags)}]" if tags else ""
             lines.append("  " + ev.to_prompt_line(max_len=520, alias=alias) + tag_str)
 
@@ -1362,6 +1160,42 @@ def build_ta_specialist_messages(
         if ledger_summary
         else ""
     )
+    draft_suffix = ""
+    if include_draft and draft_tactics:
+        draft_parts: list[str] = []
+        for item in draft_tactics:
+            if not isinstance(item, dict):
+                continue
+            ta_code = str(item.get("ta") or item.get("tactic") or "").strip().upper()
+            if not ta_code:
+                continue
+            raw_evs = (
+                item.get("evidence_aliases")
+                if item.get("evidence_aliases") is not None
+                else (item.get("evidence") if item.get("evidence") is not None else item.get("evidence_ids"))
+            )
+            if isinstance(raw_evs, str):
+                evs = [raw_evs.strip()] if raw_evs.strip() else []
+            elif isinstance(raw_evs, list):
+                evs = [str(x).strip() for x in raw_evs if str(x).strip()]
+            else:
+                evs = []
+            conf_raw = item.get("confidence")
+            conf_tag = f"{float(conf_raw):.2f}" if isinstance(conf_raw, (int, float)) else ""
+            if evs and conf_tag:
+                draft_parts.append(f"{ta_code}({conf_tag}:{','.join(evs[:3])})")
+            elif evs:
+                draft_parts.append(f"{ta_code}({','.join(evs[:3])})")
+            elif conf_tag:
+                draft_parts.append(f"{ta_code}({conf_tag})")
+            else:
+                draft_parts.append(ta_code)
+        if draft_parts:
+            draft_suffix = (
+                "Investigator draft tactics hint (verify critically against the timeline; drop unsupported tactics, add missed ones): "
+                + ", ".join(draft_parts[:10])
+                + "\n"
+            )
     user_text = (
         "Scenario: isolated_enterprise_case\n"
         f"Verified attack chain summary: {attack_summary or '-'}\n"
@@ -1369,6 +1203,7 @@ def build_ta_specialist_messages(
         f"Representative malicious events shown: {len(ordered)} / {len(confirmed_ids)} across {len(buckets)} steps\n\n"
         f"{findings_block}"
         "<TELEMETRY_DATA>\n" + "\n".join(lines) + "\n</TELEMETRY_DATA>\n\n"
+        f"{draft_suffix}"
         "Walk through each step above, accept ONLY tactics directly evidenced by concrete malicious events (reject speculative candidates), and rank up to 3 diverse, orthogonal E# evidence_aliases per tactic."
     )
     return [

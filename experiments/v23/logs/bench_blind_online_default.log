@@ -1,0 +1,184 @@
+13:45:32 [INFO] aptagent.app.runner: LLM enabled: models=['deepseek-flash', 'glm-5.3', 'glm-5.3-flash', 'hy4'] max_budget=8.00 CNY (effective=7.36 hard=7.80) scenarios=8 workers=3
+13:45:41 [INFO] aptagent.app.runner: Cross-scenario baseline ready: online=8 prior=3 templates=16466 entities=213 elapsed=9.16s
+13:45:43 [INFO] aptagent.app.runner: [2/8] scenario=blind-02-purplesharp-ad-winrm budget=1.1500 CNY (w=1.15) time_slice=380s tier=1
+13:45:43 [INFO] aptagent.orchestration.build_env: [blind-02-purplesharp-ad-winrm] scanned=8165 store=8165 clusters=106 graph_s=1.46
+13:45:47 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=triage model=deepseek-flash effort=none pt=10932 ct=193 r_chars=0 c_chars=571 dt=3.5s cost=0.0234
+13:45:47 [INFO] aptagent.app.runner: [3/8] scenario=blind-03-cobaltstrike-dcom-namedpipe budget=1.1592 CNY (w=1.15) time_slice=380s tier=1
+13:45:47 [INFO] aptagent.orchestration.build_env: [blind-03-cobaltstrike-dcom-namedpipe] scanned=17481 store=17481 clusters=182 graph_s=4.60
+13:45:47 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=triage model=deepseek-flash effort=none pt=10932 ct=207 r_chars=0 c_chars=620 dt=3.6s cost=0.0235
+13:45:49 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=triage model=hy4 effort=none pt=10758 ct=254 r_chars=0 c_chars=873 dt=5.7s cost=0.0691
+13:45:51 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=triage model=deepseek-flash effort=none pt=11370 ct=234 r_chars=0 c_chars=738 dt=3.6s cost=0.0246
+13:45:51 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=triage model=deepseek-flash effort=none pt=11370 ct=235 r_chars=0 c_chars=703 dt=3.7s cost=0.0246
+13:45:51 [INFO] aptagent.app.runner: [1/8] scenario=blind-01-msf-dumpert-direct-syscall budget=0.9889 CNY (w=0.90) time_slice=380s tier=1
+13:45:51 [INFO] aptagent.orchestration.build_env: [blind-01-msf-dumpert-direct-syscall] scanned=45513 store=45513 clusters=112 graph_s=8.03
+13:45:53 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=triage model=hy4 effort=none pt=11275 ct=195 r_chars=0 c_chars=671 dt=5.7s cost=0.0712
+13:45:54 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=triage model=deepseek-flash effort=none pt=9951 ct=120 r_chars=0 c_chars=403 dt=2.7s cost=0.0209
+13:45:54 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=triage model=deepseek-flash effort=none pt=9951 ct=120 r_chars=0 c_chars=441 dt=3.0s cost=0.0209
+13:45:55 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=triage model=glm-5.3-flash effort=low pt=9847 ct=126 r_chars=0 c_chars=444 dt=4.3s cost=0.0082
+13:45:55 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=triage model=hy4 effort=none pt=9844 ct=144 r_chars=0 c_chars=576 dt=4.4s cost=0.0617
+13:45:55 [INFO] aptagent.orchestration.triage: [blind-01-msf-dumpert-direct-syscall] Triage status=attack attack=4/4 consensus=['C001'] leads=['C040', 'C006', 'C011', 'C055', 'C063', 'C068']
+13:45:59 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=investigator model=deepseek-flash effort=none pt=16847 ct=129 r_chars=0 c_chars=468 dt=3.1s cost=0.0347
+13:46:06 [WARNING] aptagent.llm: LLM call timed out (scen=blind-02-purplesharp-ad-winrm, role=triage, model=glm-5.3-flash, charged=0.0130, err=TimeoutError: SSE stream exceeded empty reasoning cap (r_chars=6501, c_chars=0))
+13:46:09 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=triage model=deepseek-flash effort=none pt=10932 ct=178 r_chars=0 c_chars=563 dt=3.3s cost=0.0233
+13:46:09 [INFO] aptagent.orchestration.triage: [blind-02-purplesharp-ad-winrm] Triage status=attack attack=4/4 consensus=['C001', 'C002', 'C003', 'C004', 'C005', 'C006', 'C033', 'C060', 'C061', 'C073', 'C035'] leads=['C023', 'C029', 'C030', 'C031', 'C022', 'C026']
+13:46:12 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=investigator model=deepseek-flash effort=none pt=17906 ct=156 r_chars=0 c_chars=543 dt=3.0s cost=0.0371
+13:46:17 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=investigator model=deepseek-flash effort=low pt=23134 ct=2323 r_chars=8094 c_chars=506 dt=18.0s cost=0.0649
+13:46:21 [WARNING] aptagent.llm: LLM call timed out (scen=blind-03-cobaltstrike-dcom-namedpipe, role=triage, model=glm-5.3-flash, charged=0.0132, err=TimeoutError: SSE stream reached empty-content deadline guard (r_chars=6457, c_chars=0))
+13:46:24 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=triage model=deepseek-flash effort=none pt=11370 ct=206 r_chars=0 c_chars=622 dt=3.1s cost=0.0244
+13:46:24 [INFO] aptagent.orchestration.triage: [blind-03-cobaltstrike-dcom-namedpipe] Triage status=attack attack=4/4 consensus=['C001', 'C002', 'C003', 'C004', 'C006', 'C007', 'C012', 'C043', 'C049', 'C151', 'C035', 'C041', 'C042', 'C165'] leads=['C005', 'C009', 'C031', 'C097', 'C048', 'C037']
+13:46:25 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=investigator model=deepseek-flash effort=low pt=23228 ct=1884 r_chars=3549 c_chars=2137 dt=12.4s cost=0.0615
+13:46:25 [INFO] aptagent.orchestration.investigate: [blind-02-purplesharp-ad-winrm] Investigate verdict=attack clusters=['C001', 'C002', 'C003', 'C004', 'C005', 'C006', 'C033', 'C035', 'C060', 'C061', 'C073'] extra=31 excl=2 tools=1 conf=0.94
+13:46:27 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=investigator model=deepseek-flash effort=low pt=16265 ct=1143 r_chars=2346 c_chars=1429 dt=9.9s cost=0.0417
+13:46:27 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=investigator model=deepseek-flash effort=none pt=17616 ct=199 r_chars=0 c_chars=626 dt=3.0s cost=0.0368
+13:46:31 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=investigator model=deepseek-flash effort=low pt=12797 ct=630 r_chars=286 c_chars=1480 dt=4.4s cost=0.0306
+13:46:31 [INFO] aptagent.orchestration.investigate: [blind-01-msf-dumpert-direct-syscall] Investigate verdict=attack clusters=['C001', 'C044'] extra=5 excl=14 tools=3 conf=0.92
+13:46:38 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=challenge model=deepseek-flash effort=low pt=11395 ct=608 r_chars=890 c_chars=1191 dt=6.2s cost=0.0277
+13:46:38 [INFO] aptagent.orchestration.challenge: [blind-01-msf-dumpert-direct-syscall] Challenge trigger=high_ambient_or_periodic model=deepseek-flash verdict=attack conflict=True kept=['C001'] excl=23
+13:46:38 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=investigator model=deepseek-flash effort=low pt=24702 ct=1703 r_chars=3472 c_chars=1831 dt=10.9s cost=0.0630
+13:46:44 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=adjudicator model=hy4 effort=none pt=11845 ct=255 r_chars=0 c_chars=879 dt=6.2s cost=0.0757
+13:46:44 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=challenge model=deepseek-flash effort=low pt=12623 ct=3391 r_chars=11271 c_chars=1942 dt=19.6s cost=0.0524
+13:46:44 [INFO] aptagent.orchestration.challenge: [blind-02-purplesharp-ad-winrm] Challenge trigger=multi_host_proposal,high_ambient_or_periodic model=deepseek-flash verdict=attack conflict=True kept=['C001', 'C002', 'C003', 'C033', 'C004', 'C005', 'C006', 'C060', 'C061'] excl=8
+13:46:45 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=investigator model=deepseek-flash effort=low pt=12864 ct=814 r_chars=196 c_chars=2030 dt=6.1s cost=0.0322
+13:46:45 [INFO] aptagent.orchestration.investigate: [blind-03-cobaltstrike-dcom-namedpipe] Investigate verdict=attack clusters=['C001', 'C002', 'C003', 'C004', 'C006', 'C007', 'C012', 'C035', 'C041', 'C042', 'C043', 'C049', 'C151', 'C165'] extra=11 excl=25 tools=2 conf=0.90
+13:46:45 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=adjudicator model=glm-5.3 effort=low pt=11796 ct=508 r_chars=636 c_chars=1152 dt=7.5s cost=0.1086
+13:46:51 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=adjudicator model=deepseek-flash effort=low pt=12060 ct=1310 r_chars=4165 c_chars=769 dt=13.6s cost=0.0346
+13:46:51 [INFO] aptagent.orchestration.adjudicate: [blind-01-msf-dumpert-direct-syscall] Adjudicate clusters=['C001'] extra=5 excl=316 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': False}
+13:46:51 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=adjudicator model=hy4 effort=none pt=20640 ct=278 r_chars=0 c_chars=945 dt=7.0s cost=0.1288
+13:46:56 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=adjudicator model=deepseek-flash effort=low pt=21486 ct=1538 r_chars=5010 c_chars=890 dt=11.8s cost=0.0553
+13:46:58 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=ta_specialist model=hy4 effort=none pt=6931 ct=337 r_chars=0 c_chars=1033 dt=6.1s cost=0.0477
+13:46:58 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=ta_specialist model=hy4 effort=none pt=6931 ct=342 r_chars=0 c_chars=1073 dt=6.6s cost=0.0477
+13:47:00 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=adjudicator model=glm-5.3 effort=low pt=20875 ct=697 r_chars=1226 c_chars=1166 dt=15.1s cost=0.1865
+13:47:00 [INFO] aptagent.orchestration.adjudicate: [blind-02-purplesharp-ad-winrm] Adjudicate clusters=['C001', 'C002', 'C003', 'C004', 'C005', 'C006', 'C033', 'C060', 'C061'] extra=31 excl=36 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': False}
+13:47:03 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=ta_specialist model=deepseek-flash effort=low pt=7103 ct=1932 r_chars=5863 c_chars=1079 dt=12.0s cost=0.0297
+13:47:08 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=ta_specialist model=hy4 effort=none pt=16873 ct=410 r_chars=0 c_chars=1460 dt=8.4s cost=0.1086
+13:47:10 [WARNING] aptagent.llm: LLM call timed out (scen=blind-03-cobaltstrike-dcom-namedpipe, role=challenge, model=deepseek-flash, charged=0.0521, err=TimeoutError: SSE stream exceeded empty reasoning cap (r_chars=12289, c_chars=0))
+13:47:10 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=ta_specialist model=deepseek-flash effort=low pt=17571 ct=1626 r_chars=3745 c_chars=1474 dt=10.9s cost=0.0481
+13:47:12 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=ta_specialist model=hy4 effort=none pt=16873 ct=481 r_chars=0 c_chars=1618 dt=8.6s cost=0.1099
+13:47:13 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=ta_specialist model=deepseek-flash effort=low pt=17656 ct=1438 r_chars=3967 c_chars=770 dt=13.2s cost=0.0468
+13:47:14 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=challenge model=deepseek-flash effort=none pt=12122 ct=446 r_chars=0 c_chars=1457 dt=3.9s cost=0.0278
+13:47:14 [INFO] aptagent.orchestration.challenge: [blind-03-cobaltstrike-dcom-namedpipe] Challenge trigger=multi_host_proposal,high_ambient_or_periodic model=deepseek-flash verdict=attack conflict=True kept=['C001', 'C002', 'C003', 'C004', 'C006', 'C007', 'C012', 'C035', 'C041', 'C042', 'C043', 'C049'] excl=13
+13:47:20 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=adjudicator model=hy4 effort=none pt=20715 ct=282 r_chars=0 c_chars=945 dt=6.6s cost=0.1294
+13:47:21 [WARNING] aptagent.llm: LLM call timed out (scen=blind-01-msf-dumpert-direct-syscall, role=ta_specialist, model=deepseek-flash, charged=0.0546, err=TimeoutError: SSE stream exceeded empty reasoning cap (r_chars=16000, c_chars=0))
+13:47:25 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=ta_specialist model=deepseek-flash effort=none pt=6989 ct=373 r_chars=0 c_chars=1119 dt=3.5s cost=0.0170
+13:47:27 [INFO] aptagent.llm: LLM ok: scen=blind-01-msf-dumpert-direct-syscall role=ta_specialist model=glm-5.3 effort=low pt=6979 ct=1737 r_chars=4674 c_chars=1426 dt=35.3s cost=0.1045
+13:47:27 [INFO] aptagent.orchestration.ta_attribute: [blind-01-msf-dumpert-direct-syscall] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0006', 'TA0007', 'TA0011']
+13:47:27 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=adjudicator model=deepseek-flash effort=low pt=21237 ct=1827 r_chars=6436 c_chars=776 dt=13.2s cost=0.0571
+13:47:30 [INFO] aptagent.app.runner: [4/8] scenario=blind-04-linux-exfil-impact-combo budget=1.0410 CNY (w=1.00) time_slice=380s tier=1
+13:47:30 [INFO] aptagent.orchestration.build_env: [blind-04-linux-exfil-impact-combo] scanned=15632 store=15632 clusters=475 graph_s=2.56
+13:47:33 [INFO] aptagent.llm: LLM ok: scen=blind-02-purplesharp-ad-winrm role=ta_specialist model=glm-5.3 effort=low pt=17086 ct=1736 r_chars=3523 c_chars=2295 dt=33.0s cost=0.1853
+13:47:33 [INFO] aptagent.orchestration.ta_attribute: [blind-02-purplesharp-ad-winrm] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0006', 'TA0008', 'TA0011', 'TA0112']
+13:47:33 [INFO] aptagent.app.runner: [5/8] scenario=blind-05-stealth-evasion-lolbin-chain budget=1.0523 CNY (w=1.00) time_slice=380s tier=1
+13:47:33 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=triage model=deepseek-flash effort=none pt=6529 ct=123 r_chars=0 c_chars=405 dt=2.8s cost=0.0140
+13:47:33 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=adjudicator model=glm-5.3 effort=low pt=20412 ct=1034 r_chars=1937 c_chars=1295 dt=19.2s cost=0.1922
+13:47:33 [INFO] aptagent.orchestration.adjudicate: [blind-03-cobaltstrike-dcom-namedpipe] Adjudicate clusters=['C001', 'C002', 'C003', 'C004', 'C006', 'C007', 'C012', 'C035', 'C041', 'C042', 'C043', 'C049'] extra=11 excl=2957 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': False}
+13:47:33 [INFO] aptagent.orchestration.build_env: [blind-05-stealth-evasion-lolbin-chain] scanned=2854 store=2854 clusters=108 graph_s=0.54
+13:47:34 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=triage model=deepseek-flash effort=none pt=6529 ct=111 r_chars=0 c_chars=371 dt=3.6s cost=0.0139
+13:47:34 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=triage model=hy4 effort=none pt=6428 ct=126 r_chars=0 c_chars=482 dt=4.1s cost=0.0408
+13:47:37 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=triage model=deepseek-flash effort=none pt=7475 ct=220 r_chars=0 c_chars=689 dt=3.0s cost=0.0167
+13:47:37 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=triage model=deepseek-flash effort=none pt=7475 ct=186 r_chars=0 c_chars=616 dt=3.0s cost=0.0164
+13:47:41 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=triage model=hy4 effort=none pt=7444 ct=194 r_chars=0 c_chars=666 dt=4.8s cost=0.0482
+13:47:43 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=ta_specialist model=deepseek-flash effort=low pt=17899 ct=1475 r_chars=3008 c_chars=1652 dt=10.3s cost=0.0476
+13:47:44 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=ta_specialist model=glm-5.3-flash effort=low pt=17328 ct=586 r_chars=294 c_chars=1402 dt=10.8s cost=0.0155
+13:47:44 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=ta_specialist model=hy4 effort=none pt=17584 ct=536 r_chars=0 c_chars=1735 dt=10.9s cost=0.1152
+13:47:45 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=ta_specialist model=hy4 effort=none pt=17584 ct=543 r_chars=0 c_chars=1755 dt=11.7s cost=0.1153
+13:47:52 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=triage model=glm-5.3-flash effort=low pt=6293 ct=1253 r_chars=4152 c_chars=692 dt=22.2s cost=0.0085
+13:47:52 [INFO] aptagent.orchestration.triage: [blind-04-linux-exfil-impact-combo] Triage status=attack attack=4/4 consensus=['C001', 'C002', 'C003'] leads=['C007']
+13:47:56 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=investigator model=deepseek-flash effort=none pt=8789 ct=161 r_chars=0 c_chars=565 dt=3.2s cost=0.0189
+13:47:56 [INFO] aptagent.llm: LLM ok: scen=blind-03-cobaltstrike-dcom-namedpipe role=ta_specialist model=deepseek-flash effort=low pt=17994 ct=2966 r_chars=9273 c_chars=1531 dt=23.2s cost=0.0597
+13:47:56 [INFO] aptagent.orchestration.ta_attribute: [blind-03-cobaltstrike-dcom-namedpipe] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0003', 'TA0005', 'TA0007', 'TA0008', 'TA0011']
+13:47:59 [INFO] aptagent.app.runner: [6/8] scenario=blind-06-benign-pandalab-workstation budget=0.8800 CNY (w=0.90) time_slice=380s tier=1
+13:47:59 [INFO] aptagent.orchestration.build_env: [blind-06-benign-pandalab-workstation] scanned=15807 store=15807 clusters=126 graph_s=2.79
+13:48:02 [INFO] aptagent.llm: LLM ok: scen=blind-06-benign-pandalab-workstation role=triage model=deepseek-flash effort=none pt=11366 ct=129 r_chars=0 c_chars=510 dt=3.0s cost=0.0238
+13:48:03 [INFO] aptagent.llm: LLM ok: scen=blind-06-benign-pandalab-workstation role=triage model=deepseek-flash effort=none pt=11366 ct=118 r_chars=0 c_chars=444 dt=3.0s cost=0.0237
+13:48:04 [INFO] aptagent.llm: LLM ok: scen=blind-06-benign-pandalab-workstation role=triage model=hy4 effort=none pt=11267 ct=96 r_chars=0 c_chars=387 dt=4.0s cost=0.0693
+13:48:04 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=investigator model=deepseek-flash effort=low pt=13030 ct=852 r_chars=2574 c_chars=639 dt=8.4s cost=0.0329
+13:48:07 [WARNING] aptagent.llm: LLM call timed out (scen=blind-05-stealth-evasion-lolbin-chain, role=triage, model=glm-5.3-flash, charged=0.0105, err=TimeoutError: SSE stream reached empty-content deadline guard (r_chars=6022, c_chars=0))
+13:48:10 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=triage model=deepseek-flash effort=none pt=7475 ct=171 r_chars=0 c_chars=574 dt=3.0s cost=0.0163
+13:48:10 [INFO] aptagent.orchestration.triage: [blind-05-stealth-evasion-lolbin-chain] Triage status=attack attack=4/4 consensus=['C001', 'C002', 'C003', 'C004', 'C013', 'C008', 'C017', 'C020', 'C022'] leads=['C086', 'C087', 'C005', 'C006', 'C085', 'C021']
+13:48:12 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=investigator model=deepseek-flash effort=low pt=8450 ct=1216 r_chars=2729 c_chars=1461 dt=8.1s cost=0.0266
+13:48:13 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=investigator model=deepseek-flash effort=none pt=12158 ct=202 r_chars=0 c_chars=606 dt=3.2s cost=0.0259
+13:48:17 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=investigator model=deepseek-flash effort=low pt=9113 ct=436 r_chars=843 c_chars=735 dt=4.6s cost=0.0217
+13:48:21 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=investigator model=deepseek-flash effort=low pt=12063 ct=682 r_chars=255 c_chars=1618 dt=4.7s cost=0.0296
+13:48:21 [INFO] aptagent.orchestration.investigate: [blind-04-linux-exfil-impact-combo] Investigate verdict=attack clusters=['C001', 'C002', 'C007'] extra=8 excl=24 tools=3 conf=0.90
+13:48:26 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=investigator model=deepseek-flash effort=low pt=14976 ct=2014 r_chars=7278 c_chars=592 dt=13.2s cost=0.0461
+13:48:30 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=adjudicator model=glm-5.3 effort=low pt=3395 ct=451 r_chars=679 c_chars=991 dt=9.1s cost=0.0398
+13:48:31 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=adjudicator model=deepseek-flash effort=low pt=3677 ct=1220 r_chars=3995 c_chars=497 dt=9.4s cost=0.0171
+13:48:32 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=adjudicator model=hy4 effort=none pt=3549 ct=177 r_chars=0 c_chars=633 dt=10.8s cost=0.0245
+13:48:32 [INFO] aptagent.orchestration.adjudicate: [blind-04-linux-exfil-impact-combo] Adjudicate clusters=['C001', 'C002', 'C007'] extra=8 excl=24 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': False}
+13:48:33 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=investigator model=deepseek-flash effort=low pt=9738 ct=1127 r_chars=1317 c_chars=2336 dt=6.6s cost=0.0285
+13:48:33 [WARNING] aptagent.llm: LLM call timed out (scen=blind-06-benign-pandalab-workstation, role=triage, model=glm-5.3-flash, charged=0.0135, err=TimeoutError: SSE stream exceeded empty reasoning cap (r_chars=6500, c_chars=0))
+13:48:37 [INFO] aptagent.llm: LLM ok: scen=blind-06-benign-pandalab-workstation role=triage model=deepseek-flash effort=none pt=11366 ct=137 r_chars=0 c_chars=536 dt=3.6s cost=0.0238
+13:48:37 [INFO] aptagent.orchestration.triage: [blind-06-benign-pandalab-workstation] Triage status=benign attack=0/4 consensus=[] leads=[]
+13:48:37 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=ta_specialist model=hy4 effort=none pt=2639 ct=261 r_chars=0 c_chars=829 dt=4.7s cost=0.0205
+13:48:38 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=ta_specialist model=deepseek-flash effort=low pt=2807 ct=875 r_chars=1813 c_chars=1117 dt=5.8s cost=0.0126
+13:48:39 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=investigator model=deepseek-flash effort=low pt=11664 ct=1139 r_chars=1608 c_chars=2419 dt=6.4s cost=0.0324
+13:48:39 [INFO] aptagent.orchestration.investigate: [blind-05-stealth-evasion-lolbin-chain] Investigate verdict=attack clusters=['C001', 'C002', 'C003', 'C004', 'C008', 'C013', 'C017'] extra=2 excl=10 tools=3 conf=0.92
+13:48:41 [INFO] aptagent.llm: LLM ok: scen=blind-06-benign-pandalab-workstation role=blindspot_audit model=deepseek-flash effort=low pt=5861 ct=304 r_chars=454 c_chars=765 dt=3.9s cost=0.0142
+13:48:41 [INFO] aptagent.orchestration.blindspot_audit: [blind-06-benign-pandalab-workstation] BlindspotAudit confirmed benign (tools=0)
+13:48:41 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=ta_specialist model=deepseek-flash effort=low pt=2734 ct=1339 r_chars=3442 c_chars=1266 dt=8.6s cost=0.0162
+13:48:45 [INFO] aptagent.app.runner: [7/8] scenario=blind-07-benign-dev-soc-mixed budget=1.1857 CNY (w=0.90) time_slice=380s tier=1
+13:48:45 [INFO] aptagent.orchestration.build_env: [blind-07-benign-dev-soc-mixed] scanned=27292 store=27292 clusters=479 graph_s=4.26
+13:48:46 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=ta_specialist model=glm-5.3 effort=low pt=2567 ct=1016 r_chars=2056 c_chars=1272 dt=13.6s cost=0.0490
+13:48:48 [INFO] aptagent.llm: LLM ok: scen=blind-07-benign-dev-soc-mixed role=triage model=deepseek-flash effort=none pt=8010 ct=168 r_chars=0 c_chars=638 dt=2.9s cost=0.0174
+13:48:48 [INFO] aptagent.llm: LLM ok: scen=blind-07-benign-dev-soc-mixed role=triage model=deepseek-flash effort=none pt=8010 ct=152 r_chars=0 c_chars=578 dt=3.2s cost=0.0172
+13:48:49 [INFO] aptagent.llm: LLM ok: scen=blind-04-linux-exfil-impact-combo role=ta_specialist model=glm-5.3 effort=low pt=2639 ct=879 r_chars=1937 c_chars=1206 dt=16.6s cost=0.0457
+13:48:49 [INFO] aptagent.orchestration.ta_attribute: [blind-04-linux-exfil-impact-combo] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0009', 'TA0010']
+13:48:50 [INFO] aptagent.llm: LLM ok: scen=blind-07-benign-dev-soc-mixed role=triage model=hy4 effort=none pt=7947 ct=110 r_chars=0 c_chars=486 dt=4.3s cost=0.0497
+13:48:51 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=challenge model=deepseek-flash effort=low pt=11161 ct=1514 r_chars=5433 c_chars=924 dt=11.9s cost=0.0344
+13:48:51 [INFO] aptagent.orchestration.challenge: [blind-05-stealth-evasion-lolbin-chain] Challenge trigger=high_ambient_or_periodic model=deepseek-flash verdict=attack conflict=True kept=['C001', 'C002', 'C003', 'C004', 'C013', 'C017'] excl=6
+13:48:53 [INFO] aptagent.llm: LLM ok: scen=blind-07-benign-dev-soc-mixed role=triage model=glm-5.3-flash effort=low pt=7897 ct=318 r_chars=606 c_chars=550 dt=8.2s cost=0.0072
+13:48:53 [INFO] aptagent.orchestration.triage: [blind-07-benign-dev-soc-mixed] Triage status=benign attack=0/4 consensus=[] leads=[]
+13:48:56 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=adjudicator model=hy4 effort=none pt=11657 ct=188 r_chars=0 c_chars=710 dt=4.8s cost=0.0733
+13:48:58 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=adjudicator model=glm-5.3 effort=low pt=11453 ct=422 r_chars=467 c_chars=1097 dt=6.9s cost=0.1034
+13:49:00 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=adjudicator model=deepseek-flash effort=low pt=11797 ct=1102 r_chars=3855 c_chars=582 dt=8.8s cost=0.0324
+13:49:00 [INFO] aptagent.orchestration.adjudicate: [blind-05-stealth-evasion-lolbin-chain] Adjudicate clusters=['C001', 'C002', 'C003', 'C004', 'C013', 'C017'] extra=2 excl=286 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': False}
+13:49:03 [INFO] aptagent.app.runner: [8/8] scenario=blind-08-apt29-eval-day2 budget=1.3500 CNY (w=1.15) time_slice=380s tier=1
+13:49:03 [INFO] aptagent.orchestration.build_env: [blind-08-apt29-eval-day2] scanned=65325 store=65325 clusters=1394 graph_s=12.34
+13:49:04 [INFO] aptagent.llm: LLM ok: scen=blind-07-benign-dev-soc-mixed role=blindspot_audit model=deepseek-flash effort=low pt=6203 ct=858 r_chars=1712 c_chars=1401 dt=11.0s cost=0.0193
+13:49:04 [INFO] aptagent.orchestration.blindspot_audit: [blind-07-benign-dev-soc-mixed] BlindspotAudit confirmed benign (tools=0)
+13:49:07 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=triage model=deepseek-flash effort=none pt=14332 ct=221 r_chars=0 c_chars=644 dt=3.5s cost=0.0304
+13:49:08 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=triage model=deepseek-flash effort=none pt=14332 ct=219 r_chars=0 c_chars=635 dt=4.8s cost=0.0304
+13:49:10 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=ta_specialist model=hy4 effort=none pt=8907 ct=603 r_chars=0 c_chars=1984 dt=9.3s cost=0.0643
+13:49:10 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=ta_specialist model=hy4 effort=none pt=8907 ct=610 r_chars=0 c_chars=2034 dt=9.9s cost=0.0644
+13:49:11 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=triage model=hy4 effort=none pt=14086 ct=258 r_chars=0 c_chars=825 dt=6.2s cost=0.0892
+13:49:21 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=ta_specialist model=deepseek-flash effort=low pt=8993 ct=2171 r_chars=5472 c_chars=1980 dt=20.8s cost=0.0354
+13:49:31 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=ta_specialist model=deepseek-flash effort=low pt=9082 ct=3905 r_chars=12638 c_chars=1392 dt=30.3s cost=0.0494
+13:49:33 [INFO] aptagent.llm: LLM ok: scen=blind-05-stealth-evasion-lolbin-chain role=ta_specialist model=glm-5.3 effort=low pt=8797 ct=2537 r_chars=5970 c_chars=2167 dt=32.4s cost=0.1414
+13:49:33 [INFO] aptagent.orchestration.ta_attribute: [blind-05-stealth-evasion-lolbin-chain] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0003', 'TA0004', 'TA0005', 'TA0112']
+13:49:41 [WARNING] aptagent.llm: LLM call timed out (scen=blind-08-apt29-eval-day2, role=triage, model=glm-5.3-flash, charged=0.0149, err=TimeoutError: SSE stream reached empty-content deadline guard (r_chars=6010, c_chars=0))
+13:49:44 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=triage model=deepseek-flash effort=none pt=14332 ct=232 r_chars=0 c_chars=649 dt=2.9s cost=0.0305
+13:49:44 [INFO] aptagent.orchestration.triage: [blind-08-apt29-eval-day2] Triage status=attack attack=4/4 consensus=['C001', 'C002', 'C003', 'C004', 'C005', 'C006', 'C009', 'C010', 'C021', 'C022', 'C245', 'C520', 'C554', 'C020', 'C046'] leads=['C007', 'C008', 'C041', 'C200', 'C036', 'C011']
+13:49:47 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=investigator model=deepseek-flash effort=none pt=21507 ct=206 r_chars=0 c_chars=602 dt=2.9s cost=0.0447
+13:49:52 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=investigator model=deepseek-flash effort=low pt=27886 ct=536 r_chars=1109 c_chars=585 dt=5.4s cost=0.0601
+13:49:56 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=investigator model=deepseek-flash effort=low pt=16733 ct=255 r_chars=431 c_chars=414 dt=4.2s cost=0.0355
+13:50:06 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=investigator model=deepseek-flash effort=low pt=17365 ct=1533 r_chars=2311 c_chars=1955 dt=9.4s cost=0.0470
+13:50:06 [INFO] aptagent.orchestration.investigate: [blind-08-apt29-eval-day2] Investigate verdict=attack clusters=['C001', 'C002', 'C003', 'C004', 'C006', 'C010', 'C020', 'C021', 'C022', 'C245', 'C520', 'C725'] extra=21 excl=0 tools=3 conf=0.92
+13:50:27 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=challenge model=deepseek-flash effort=low pt=13202 ct=2890 r_chars=9981 c_chars=1293 dt=21.3s cost=0.0495
+13:50:27 [INFO] aptagent.orchestration.challenge: [blind-08-apt29-eval-day2] Challenge trigger=multi_host_proposal,high_ambient_or_periodic model=deepseek-flash verdict=attack conflict=False kept=['C001', 'C002', 'C003', 'C004', 'C005', 'C006', 'C010', 'C020', 'C021', 'C022', 'C245', 'C520', 'C725'] excl=2
+13:50:34 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=adjudicator model=hy4 effort=none pt=21763 ct=269 r_chars=0 c_chars=907 dt=6.7s cost=0.1354
+13:50:40 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=adjudicator model=deepseek-flash effort=low pt=22663 ct=1823 r_chars=6250 c_chars=965 dt=13.2s cost=0.0599
+13:50:45 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=adjudicator model=glm-5.3 effort=low pt=21898 ct=848 r_chars=1052 c_chars=1786 dt=17.6s cost=0.1989
+13:50:45 [INFO] aptagent.orchestration.adjudicate: [blind-08-apt29-eval-day2] Adjudicate clusters=['C001', 'C002', 'C003', 'C004', 'C006', 'C010', 'C020', 'C021', 'C022', 'C245', 'C520', 'C725', 'C005', 'C007'] extra=21 excl=18 meta={'adjudicator': 'vote_attack', 'adjudicator_votes': '3/3', 'adjudicator_tiebreak': False, 'adjudicator_rescue': False, 'zero_anchor_blind': False}
+13:50:56 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=ta_specialist model=hy4 effort=none pt=22045 ct=629 r_chars=0 c_chars=2007 dt=10.6s cost=0.1436
+13:50:56 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=ta_specialist model=hy4 effort=none pt=22045 ct=625 r_chars=0 c_chars=1997 dt=10.8s cost=0.1435
+13:50:57 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=ta_specialist model=deepseek-flash effort=low pt=23051 ct=1780 r_chars=3277 c_chars=2381 dt=11.8s cost=0.0603
+13:51:13 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=ta_specialist model=deepseek-flash effort=low pt=22964 ct=3659 r_chars=10321 c_chars=1552 dt=27.7s cost=0.0752
+13:51:27 [INFO] aptagent.llm: LLM ok: scen=blind-08-apt29-eval-day2 role=ta_specialist model=glm-5.3 effort=low pt=22206 ct=2428 r_chars=5153 c_chars=2877 dt=42.2s cost=0.2456
+13:51:27 [INFO] aptagent.orchestration.ta_attribute: [blind-08-apt29-eval-day2] TAAttribute source=panel_5of5 tactics=['TA0002', 'TA0003', 'TA0004', 'TA0005', 'TA0006', 'TA0008', 'TA0011']
+13:51:28 [INFO] aptagent.app.runner: Finished all scenarios. verified=True Budget snapshot: {'calls': 116, 'prompt_tokens': 1452835, 'completion_tokens': 110093, 'spent_cny': 6.15144, 'reserved_cny': 0.0, 'max_budget_cny': 8.0, 'effective_budget_cny': 7.36, 'elapsed_seconds': 356.38, 'remaining_seconds': 2943.62, 'per_model_calls': {'deepseek-flash': 70, 'hy4': 25, 'glm-5.3-flash': 9, 'glm-5.3': 12}}
+
+=== AptAgent Local Benchmark (profile=default, analyzer=aptagent_v23) ===
+Scenario                             |  Score |   F1_TA (h/s/g) |   F1_ID (TP/FP/FN) |   Step (h/t, P) |    Cost |   Time
+-------------------------------------------------------------------------------------------------------------------------
+blind-01-msf-dumpert-direct-syscall  |  85.93 |   0.889 (4/4/5) |    0.756 (34/9/13) | 0.883 (4/4, 0.79) | 0.8311 | 103.6s
+blind-02-purplesharp-ad-winrm        |  81.62 |   0.889 (4/5/4) |   0.687 (89/38/43) | 0.824 (5/5, 0.70) | 1.1727 | 111.0s
+blind-03-cobaltstrike-dcom-namedpipe |  74.03 |   0.833 (5/6/6) |   0.653 (82/64/23) | 0.719 (5/5, 0.56) | 1.1020 | 134.2s
+blind-04-linux-exfil-impact-combo    |  65.19 |   0.667 (3/3/6) |     0.593 (8/0/11) | 0.667 (2/4, 1.00) | 0.4324 |  81.4s
+blind-05-stealth-evasion-lolbin-chain |  80.39 |   1.000 (5/5/5) |   0.656 (41/28/15) | 0.745 (4/4, 0.59) | 0.8396 | 120.1s
+blind-06-benign-pandalab-workstation | 100.00 |   1.000 (0/0/0) |      1.000 (0/0/0) | 1.000 (0/0, 1.00) | 0.1683 |  44.0s
+blind-07-benign-dev-soc-mixed        | 100.00 |   1.000 (0/0/0) |      1.000 (0/0/0) | 1.000 (0/0, 1.00) | 0.1107 |  23.4s
+blind-08-apt29-eval-day2             |  80.91 |   0.933 (7/7/8) |  0.683 (168/92/64) | 0.785 (9/9, 0.65) | 1.4947 | 156.9s
+-------------------------------------------------------------------------------------------------------------------------
+MEAN (8 scenarios)                   |  83.51 | calls=109 cost=6.1514 CNY wall=356.4s
+
+Summary written to: .local-output/v23_bench_blind_online_final/benchmark_summary.json

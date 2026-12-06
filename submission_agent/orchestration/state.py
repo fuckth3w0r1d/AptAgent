@@ -59,6 +59,7 @@ class InvestigationProposal:
     excluded_pids: set[str] = field(default_factory=set)
     attack_summary: str = ""
     confidence: float = 0.8
+    draft_tactics: list[dict[str, Any]] = field(default_factory=list)
     tool_turns: int = 0
     from_triage_fallback: bool = False
 
@@ -66,10 +67,12 @@ class InvestigationProposal:
 @dataclass(slots=True)
 class ChallengeOutcome:
     ran: bool = False
-    verdict: str = "uphold"
-    risk_level: str = "low"
+    verdict: str = ""
+    conflict: bool = False
+    confirmed_cids: list[str] = field(default_factory=list)
+    exclude_pids: set[str] = field(default_factory=set)
     objections: list[str] = field(default_factory=list)
-    suspect_benign_clusters: list[str] = field(default_factory=list)
+    summary: str = ""
     confidence: float = 0.0
     model: str = ""
 
@@ -83,7 +86,7 @@ class InvestigationState:
     ta_limit: int = 3
     max_physical_ids: int = 260
     max_clusters: int = 75
-    max_events: int = 120
+    max_events: int = 150
     min_time_for_llm: float = 20.0
     can_use_llm: bool = False
 
@@ -103,7 +106,6 @@ class InvestigationState:
     checkpoint_prediction: ScenarioPrediction | None = None
 
     triage: TriageOutcome = field(default_factory=TriageOutcome)
-    triage_fast_skipped: bool = False
     blindspot_audited: bool = False
     blindspot_escalated: bool = False
     blindspot_lead_clusters: list[EntityCluster] = field(default_factory=list)
@@ -144,11 +146,11 @@ class InvestigationState:
         )
         rem_b = self.remaining_budget()
         rem_s = self.remaining_seconds()
-        if rem_s < 20.0 or rem_b < 0.02:
+        if rem_s < 20.0 or rem_b < 0.01:
             local_tier = 4
-        elif rem_s < 40.0 or rem_b < 0.06:
+        elif rem_s < 40.0 or rem_b < 0.03:
             local_tier = 3
-        elif rem_b < 0.14:
+        elif rem_b < 0.08:
             local_tier = 2
         else:
             local_tier = 1

@@ -49,7 +49,7 @@ def _backfill_strong_anchor_tactics(
             continue
         scored.sort(key=lambda item: (-item[0], item[1]))
         if llm_zero_vote_tas and ta in llm_zero_vote_tas:
-            has_top_single = any(sc >= 0.92 and single for sc, _, single in scored)
+            has_top_single = any(sc >= 0.90 and single for sc, _, single in scored)
             if not has_top_single:
                 continue
         ranked = [pid for _, pid, _ in scored]
@@ -70,8 +70,9 @@ def _backfill_strong_anchor_tactics(
 
 def _step_bucket(ev: NormalizedEvent) -> tuple[str, str, int]:
     ts_bucket = int((ev.timestamp or 0.0) // 15.0)
-    actor = ev.actor_id or ev.object_id or ev.pid or ev.uid or ev.physical_id
-    return (ev.host, actor, ts_bucket)
+    ev_pid_str = str(ev.pid).strip() if ev.pid is not None else ""
+    actor = ev_pid_str if ev_pid_str else (ev.uid or ev.actor_id or ev.object_id or ev.physical_id)
+    return ((ev.host or "-").lower(), actor, ts_bucket)
 
 
 def _index_rule_tactics(
@@ -246,30 +247,29 @@ def select_diverse_evidence(
             best_gain = -1e9
             for idx, pid in enumerate(remaining):
                 ev = events_by_id[pid]
-                pos_div = 0.0
-                neg_pen = 0.0
+                gain = 0.0
                 cid = pid_to_cluster.get(pid) if pid_to_cluster else None
-                if cid and cid not in used_clusters:
-                    pos_div += 0.5
-                if _step_bucket(ev) not in used_steps:
-                    pos_div += 0.5
-                if ev.host and ev.host.lower() not in used_hosts:
-                    pos_div += 0.25
-                if ev.source_type not in used_sources:
-                    pos_div += 0.35
-                if ev.event_type not in TERM_EVENT_TYPES:
-                    pos_div += 0.4
-                if _action_equiv_key(ev) in used_equivs:
-                    neg_pen -= 3.5
-                if _mechanism_key(pid, ev, rule_hits_by_id, ta=ta) in used_mechs:
-                    neg_pen -= 2.0
-                else:
-                    pos_div += 0.35
                 if anchor_ids and pid in anchor_ids:
-                    pos_div += 0.8 if not has_anchor else 0.15
+                    gain += 3.0 if not has_anchor else 0.8
+                if _step_bucket(ev) not in used_steps:
+                    gain += 2.6
+                if cid and cid not in used_clusters:
+                    gain += 2.4
+                if ev.source_type not in used_sources:
+                    gain += 1.8
+                if ev.host and ev.host.lower() not in used_hosts:
+                    gain += 1.0
+                if ev.event_type not in TERM_EVENT_TYPES:
+                    gain += 1.2
+                if _mechanism_key(pid, ev, rule_hits_by_id, ta=ta) in used_mechs:
+                    gain -= 1.5
+                else:
+                    gain += 1.0
                 if preferred_ids and pid in preferred_ids:
-                    pos_div += 0.25
-                gain = min(1.5, pos_div) + neg_pen + max(0.0, 2.0 - 0.15 * idx)
+                    gain += 0.6
+                if _action_equiv_key(ev) in used_equivs:
+                    gain -= 3.2
+                gain += max(0.0, 0.50 - 0.05 * idx)
                 if gain > best_gain:
                     best_gain = gain
                     best_idx = idx
@@ -344,7 +344,12 @@ def _parse_raw_tactics_entries(
                 conf = float(item.get("confidence", 0.8))
             except (TypeError, ValueError):
                 conf = 0.8
-            raw_aliases = item.get("evidence_aliases") or item.get("evidence_ids") or []
+            raw_aliases = (
+                item.get("evidence_aliases")
+                or item.get("evidence_ids")
+                or item.get("evidence")
+                or []
+            )
             if isinstance(raw_aliases, str):
                 raw_aliases = [raw_aliases]
             cands: list[str] = []
@@ -708,7 +713,7 @@ def aggregate_voted_tactics(
 
     rule_vote_thresh = max(2, math.ceil(n_samples * 0.4))
     general_vote_thresh = max(2, math.ceil(n_samples * 0.6))
-    unanchored_vote_thresh = 2 if n_samples <= 3 else (3 if n_samples == 4 else 4)
+    unanchored_vote_thresh = 2 if n_samples <= 3 else 4
 
     out: dict[str, list[str]] = {}
     for ta, votes in sorted(ta_votes.items(), key=lambda item: (-item[1], item[0])):

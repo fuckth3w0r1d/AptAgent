@@ -40,6 +40,16 @@ if TYPE_CHECKING:
 
 
 _GENERIC_BRIDGE_FILENAMES = frozenset({"config.xml", "update.exe", "setup.exe", "install.exe"})
+_HIGH_RISK_BRIDGE_DROP_DIRS = (
+    "/temp/",
+    "/tmp/",
+    "/downloads/",
+    "/public/",
+    "/programdata/",
+    "/appdata/",
+    "/dev/shm/",
+    "/var/tmp/",
+)
 
 
 def _match_unambiguous_writer(
@@ -54,7 +64,7 @@ def _match_unambiguous_writer(
         and (
             wts is None
             or consume_ts is None
-            or -2.0 <= (consume_ts - wts) <= 43200.0
+            or -2.0 <= (consume_ts - wts) <= 3600.0
         )
     ]
     if not valid:
@@ -315,7 +325,7 @@ def _bridge_file_producers_and_drops(
                     in_win = (
                         wts is None
                         or node.create_ts is None
-                        or -2.0 <= (node.create_ts - wts) <= 43200.0
+                        or -2.0 <= (node.create_ts - wts) <= 3600.0
                     )
                     if not in_win or prod_k == pkey or fname not in cmd_low:
                         continue
@@ -323,6 +333,7 @@ def _bridge_file_producers_and_drops(
                         len(fname) >= 6
                         and fname not in _GENERIC_BRIDGE_FILENAMES
                         and fname.endswith(CONTAINER_DROP_EXTS)
+                        and any(d in fpath for d in _HIGH_RISK_BRIDGE_DROP_DIRS)
                     )
                     if fpath in cmd_low or safe_base:
                         path_writers[fpath if fpath in cmd_low else f"base:{fname}"].add(prod_k)
@@ -333,7 +344,7 @@ def _bridge_file_producers_and_drops(
                         in_win = (
                             wts is None
                             or node.create_ts is None
-                            or -2.0 <= (node.create_ts - wts) <= 43200.0
+                            or -2.0 <= (node.create_ts - wts) <= 3600.0
                         )
                         if not in_win or prod_k == pkey or fname not in cmd_low:
                             continue
@@ -341,6 +352,7 @@ def _bridge_file_producers_and_drops(
                             len(fname) >= 6
                             and fname not in _GENERIC_BRIDGE_FILENAMES
                             and fname.endswith(CONTAINER_DROP_EXTS)
+                            and any(d in fpath for d in _HIGH_RISK_BRIDGE_DROP_DIRS)
                         )
                         if fpath in cmd_low or safe_base:
                             path_writers[fpath if fpath in cmd_low else f"base:{fname}"].add(prod_k)
@@ -663,15 +675,17 @@ def _bridge_lateral_movement(
                     win = 90.0 if t_high else 60.0
                     in_win = tnode.create_ts is not None and -2.0 <= (tnode.create_ts - ft) <= win
                     t_su = short_user(tnode.user)
-                    user_compatible = (
-                        not matched_login_users
-                        or not t_su
-                        or t_su in matched_login_users
-                        or t_su in {"system", "root", "administrator"}
-                        or t_pimg_base in REMOTE_EXEC_PARENTS
-                    )
+                    if matched_login_users:
+                        user_compatible = (
+                            (bool(t_su) and t_su in matched_login_users)
+                            or (t_pimg_base in REMOTE_EXEC_PARENTS and (has_lateral_rule or t_high or bool(tnode.rule_hits)))
+                            or (t_pimg_base in {"services.exe", "psexesvc.exe"} and (t_high or bool(tnode.rule_hits)))
+                        )
+                    else:
+                        user_compatible = not t_su or t_pimg_base in REMOTE_EXEC_PARENTS
                     if (matched_logins and in_win and user_compatible) or (
-                        t_high
+                        has_lateral_rule
+                        and t_high
                         and tnode.create_ts is not None
                         and -2.0 <= (tnode.create_ts - ft) <= 45.0
                         and t_pimg_base in REMOTE_EXEC_PARENTS
@@ -1061,6 +1075,13 @@ def _bridge_shared_rare_ext_ips(
             ):
                 rare_ip_web_victims[ev.src_ip].append((ev.host, ev.timestamp))
 
+    local_c2_rule_ips: set[str] = set()
+    for node in graph.procs.values():
+        if any(h.rule_id.startswith("C2_") and h.score >= 0.85 for h in node.rule_hits):
+            for fev in node.flow_events:
+                if fev.dst_ip and ip_class(fev.dst_ip) == "ext":
+                    local_c2_rule_ips.add(fev.dst_ip)
+    c2_priority_ips = graph.ext_ip_bare_access | graph.ext_ip_c2_rule_ips | local_c2_rule_ips
     for ip in rare_ip_high_rule:
         for victim_h, wts in rare_ip_web_victims.get(ip, ()):
             v_idx = seed_procs_ts_by_host.get(victim_h)
@@ -1079,11 +1100,13 @@ def _bridge_shared_rare_ext_ips(
                 if not (node.has_novel_image or any(h.score >= 0.78 for h in node.rule_hits)):
                     continue
                 rare_ip_nodes[ip].append((vts[i], f"P:{pkey}"))
+        if ip not in c2_priority_ips:
+            continue
         entries = sorted(set(rare_ip_nodes.get(ip, ())), key=lambda item: (item[0], item[1]))
-        if 2 <= len({t for _, t in entries}) <= 12:
+        if 2 <= len({t for _, t in entries}) <= 4:
             prev_ts, prev_tag = entries[0]
             for cur_ts, cur_tag in entries[1:]:
-                if abs(cur_ts - prev_ts) <= 3600.0:
+                if abs(cur_ts - prev_ts) <= 1800.0:
                     dsu.union(prev_tag, cur_tag)
                 prev_ts, prev_tag = cur_ts, cur_tag
 

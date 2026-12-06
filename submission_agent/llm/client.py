@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from submission_agent.llm.budget import BudgetTracker
-from submission_agent.llm.catalog import estimate_cost_cny, safe_reasoning_effort
+from submission_agent.llm.catalog import estimate_request_cost_cny, safe_reasoning_effort
 from submission_agent.utils.logging_utils import get_logger
 
 logger = get_logger("aptagent.llm")
@@ -31,11 +31,11 @@ _EXPECTED_JSON_KEYS = frozenset(
         "action",
         "calls",
         "verdict",
-        "risk_level",
-        "suspect_benign_clusters",
         "selected_clusters",
         "confirmed_clusters",
+        "suspect_clusters",
         "tactics",
+        "draft_tactics",
         "objections",
         "confirmed_physical_ids",
         "ta_physical_ids",
@@ -128,7 +128,7 @@ class OpenAICompatClient:
         timeout_seconds: float = 120.0,
         high_effort_timeout_seconds: float = 210.0,
         max_retries: int = 2,
-        max_inflight_requests: int = 4,
+        max_inflight_requests: int = 8,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
@@ -174,7 +174,10 @@ class OpenAICompatClient:
         with self._inflight_cond:
             self._inflight_success_streak = 0
             prev = self._max_inflight
-            new_lim = max(1, min(prev, parsed_limit)) if parsed_limit >= 1 else max(2, prev // 2)
+            if parsed_limit >= 1:
+                new_lim = min(prev, max(2, parsed_limit - 1))
+            else:
+                new_lim = min(prev, max(2, int(prev * 0.7)))
             if new_lim < prev:
                 self._max_inflight = new_lim
                 logger.info("Adaptive LLM concurrency reduced: %d -> %d", prev, new_lim)
@@ -182,7 +185,7 @@ class OpenAICompatClient:
     def _record_inflight_success(self) -> None:
         with self._inflight_cond:
             self._inflight_success_streak += 1
-            if self._inflight_success_streak >= 10:
+            if self._inflight_success_streak >= 8:
                 self._inflight_success_streak = 0
                 if self._max_inflight < self._initial_max_inflight:
                     prev = self._max_inflight
@@ -275,18 +278,24 @@ class OpenAICompatClient:
             return CallOutcome(response=None, timed_out=False, error="model_unavailable")
         safe_effort = safe_reasoning_effort(model, reasoning_effort)
         role_tag = (role or "unknown").strip() or "unknown"
+        scen_tag = (scenario_name or "-").strip() or "-"
 
         utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
         approx_in_tokens = max(100, math.ceil(utf8_bytes / 3.2) + 64)
         if safe_effort in {"high", "max"}:
-            expected_out_tokens = max_tokens
+            expected_out_tokens = min(max_tokens, 4096)
         elif safe_effort == "medium":
-            expected_out_tokens = min(max_tokens, 3200)
+            expected_out_tokens = min(max_tokens, 2800)
         elif safe_effort == "none":
-            expected_out_tokens = min(max_tokens, 1000)
+            expected_out_tokens = min(max_tokens, 700)
         else:
-            expected_out_tokens = min(max_tokens, 2200)
-        est_cost = estimate_cost_cny(model, approx_in_tokens, expected_out_tokens)
+            expected_out_tokens = min(max_tokens, 1600)
+        est_cost = estimate_request_cost_cny(
+            model,
+            messages,
+            effort=safe_effort,
+            max_tokens=max_tokens,
+        )
 
         if scenario_budget_remaining_cny is not None and est_cost > scenario_budget_remaining_cny:
             logger.warning(
@@ -396,9 +405,11 @@ class OpenAICompatClient:
                     if cur_effort == "none":
                         empty_reason_cap = None
                     elif cur_effort == "low" and "glm-5.3-flash" in model_key:
-                        empty_reason_cap = max(11000, min(14000, int(max_tokens * 2.5)))
+                        empty_reason_cap = max(6500, min(8500, int(max_tokens * 2.0)))
+                    elif cur_effort == "low" and "glm-5.3" in model_key:
+                        empty_reason_cap = max(9000, min(11000, int(max_tokens * 2.2)))
                     elif cur_effort == "low":
-                        empty_reason_cap = max(20000, int(max_tokens * 4.2))
+                        empty_reason_cap = max(12000, min(16000, int(max_tokens * 3.0)))
                     elif cur_effort == "medium":
                         empty_reason_cap = max(16000, min(24000, int(max_tokens * 3.5)))
                     else:
@@ -453,7 +464,8 @@ class OpenAICompatClient:
                     self._reset_timeout_streak(model)
                     self._record_inflight_success()
                     logger.info(
-                        "LLM ok: role=%s model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
+                        "LLM ok: scen=%s role=%s model=%s effort=%s pt=%d ct=%d r_chars=%d c_chars=%d dt=%.1fs cost=%.4f",
+                        scen_tag,
                         role_tag,
                         model,
                         cur_effort,
@@ -543,15 +555,16 @@ class OpenAICompatClient:
                             cur_effort = "low"
                             compat_switches += 1
                             continue
-                    if status == 429:
-                        self._shrink_inflight_limit(raw_detail)
-                    if status >= 500 or status == 429:
-                        should_cool_provider = True
-                    if status >= 500 and (
+                    is_channel_missing = status >= 500 and (
                         "get_channel_failed" in detail_low
                         or "可用渠道不存在" in detail_low
                         or "no available channel" in detail_low
-                    ):
+                    )
+                    if status == 429 or (status == 503 and not is_channel_missing):
+                        self._shrink_inflight_limit(raw_detail)
+                    if status >= 500 or status == 429:
+                        should_cool_provider = True
+                    if is_channel_missing:
                         with self._state_lock:
                             ever_ok = model_key in self._model_succeeded
                             cnt = self._channel_fail_counts.get(model_key, 0) + 1
@@ -597,7 +610,8 @@ class OpenAICompatClient:
                     if "empty reasoning cap" not in str(err).lower():
                         self._record_timeout_for_cooling(model, sse_empty_guard=(err.content_chars == 0))
                     logger.warning(
-                        "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
+                        "LLM call timed out (scen=%s, role=%s, model=%s, charged=%.4f, err=%s)",
+                        scen_tag,
                         role_tag,
                         model,
                         charged,
@@ -616,7 +630,8 @@ class OpenAICompatClient:
                     settled = True
                     self._record_timeout_for_cooling(model)
                     logger.warning(
-                        "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
+                        "LLM call timed out (scen=%s, role=%s, model=%s, charged=%.4f, err=%s)",
+                        scen_tag,
                         role_tag,
                         model,
                         charged,
@@ -638,7 +653,8 @@ class OpenAICompatClient:
                         settled = True
                         self._record_timeout_for_cooling(model)
                         logger.warning(
-                            "LLM call timed out (role=%s, model=%s, charged=%.4f, err=%s)",
+                            "LLM call timed out (scen=%s, role=%s, model=%s, charged=%.4f, err=%s)",
+                            scen_tag,
                             role_tag,
                             model,
                             charged,

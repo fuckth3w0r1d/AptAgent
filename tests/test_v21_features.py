@@ -54,7 +54,7 @@ from submission_agent.schema import (
     CandidateHit,
     IndexedRef,
     NormalizedEvent,
-    is_tenant_cloud_domain,
+    is_benign_infra_domain,
 )
 from submission_agent.tools.basket import EvidenceBasket
 from submission_agent.tools.forensic_tools import ForensicToolbox
@@ -155,8 +155,8 @@ def _make_state(
 
 class TestV21Features(unittest.TestCase):
     def test_wave1_parsers_and_schema(self) -> None:
-        self.assertTrue(is_tenant_cloud_domain("payload.s3.amazonaws.com"))
-        self.assertFalse(is_tenant_cloud_domain("evil.example"))
+        self.assertTrue(is_benign_infra_domain("payload.s3.amazonaws.com"))
+        self.assertFalse(is_benign_infra_domain("evil.example"))
 
         ipv6_hex = "0A0020260000000020010DB8000000000000000000000001"
         self.assertEqual(_decode_saddr(ipv6_hex), ("2001:db8:0:0:0:0:0:1", "8230"))
@@ -359,9 +359,20 @@ class TestV21Features(unittest.TestCase):
             core_witness_ids=[f"ev-k{i}" for i in range(76)],
             has_novel_image=True,
         )
-        g.clusters = [cl_mix, cl_76]
-        comps_76 = find_companion_clusters(g, [cl_mix])
-        self.assertEqual([c.cluster_id for c in comps_76], ["C010"])
+        cl_55 = EntityCluster(
+            cluster_id="C011",
+            hosts=["wks-01"],
+            start_ts=1704100300.0,
+            end_ts=1704100360.0,
+            score=5.5,
+            process_keys=["wks-01:p_novel2"],
+            event_ids=[f"ev-k{i}" for i in range(55)],
+            core_witness_ids=[f"ev-k{i}" for i in range(55)],
+            has_novel_image=True,
+        )
+        g.clusters = [cl_mix, cl_76, cl_55]
+        comps = find_companion_clusters(g, [cl_mix])
+        self.assertEqual([c.cluster_id for c in comps], ["C011"])
 
         g_coh = ScenarioEntityGraph("v21-coh")
         e1 = _ev("a1", host="wks-01", ts=1704100000.0)
@@ -410,14 +421,19 @@ class TestV21Features(unittest.TestCase):
         challenge_node(st_skip)
         self.assertFalse(st_skip.challenge.ran)
 
+        st.triage.attack_votes = 2
         st.triage.benign_votes = 1
+        st.triage.total_valid = 3
+        e2_alias_pre = st.basket.register_event("e2")
         ch_resp = StructuredCallResult(
             ok=True,
             data={
-                "verdict": "prune",
-                "risk_level": "medium",
-                "suspect_benign_clusters": [],
+                "action": "challenge",
+                "verdict": "attack",
+                "confirmed_clusters": ["C001"],
+                "exclude_event_aliases": [e2_alias_pre],
                 "objections": ["E2 looks routine"],
+                "confidence": 0.88,
             },
             response=LLMResponse("{}", "glm-5.3", "low", 10, 10, 0.002),
             model="glm-5.3",
@@ -426,7 +442,9 @@ class TestV21Features(unittest.TestCase):
         with mock.patch.object(st.router, "call_structured", return_value=ch_resp):
             challenge_node(st)
         self.assertTrue(st.challenge.ran)
+        self.assertEqual(st.challenge.verdict, "attack")
         self.assertEqual(st.challenge.objections, ["E2 looks routine"])
+        self.assertIn("e2", st.challenge.exclude_pids)
 
         e1_alias = st.basket.register_event("e1")
         e2_alias = st.basket.register_event("e2")
@@ -467,16 +485,21 @@ class TestV21Features(unittest.TestCase):
         val_ch = validate_role_output(
             "challenge",
             {
-                "verdict": "prune",
-                "risk_level": "HIGH",
-                "suspect_benign_clusters": ["C001", "C999"],
+                "action": "challenge",
+                "verdict": "attack",
+                "confirmed_clusters": ["C001", "C999"],
+                "exclude_event_aliases": ["E1", "E999"],
                 "objections": ["noisy"],
+                "confidence": 0.85,
             },
             valid_clusters={"C001"},
+            valid_aliases={"E1"},
         )
         self.assertTrue(val_ch.ok)
-        self.assertEqual(val_ch.normalized["suspect_benign_clusters"], ["C001"])
-        self.assertEqual(val_ch.normalized["risk_level"], "high")
+        self.assertEqual(val_ch.normalized["verdict"], "attack")
+        self.assertEqual(val_ch.normalized["confirmed_clusters"], ["C001"])
+        self.assertEqual(val_ch.normalized["exclude_event_aliases"], ["E1"])
+        self.assertEqual(val_ch.normalized["objections"], ["noisy"])
 
         val_ta = validate_role_output(
             "ta_specialist",
@@ -490,10 +513,10 @@ class TestV21Features(unittest.TestCase):
         budget = BudgetTracker(max_budget_cny=10.0, total_time_limit_seconds=600.0)
         client = OpenAICompatClient(base_url="http://localhost:9999/v1", api_key="k", budget=budget, max_retries=0, max_inflight_requests=6)
         client._shrink_inflight_limit("limit 3")
-        self.assertEqual(client._max_inflight, 3)
-        for _ in range(10):
-            client._record_inflight_success()
         self.assertEqual(client._max_inflight, 4)
+        for _ in range(8):
+            client._record_inflight_success()
+        self.assertEqual(client._max_inflight, 5)
 
         router = ModelRouter(
             client=client,
@@ -668,8 +691,7 @@ class TestV21Features(unittest.TestCase):
             max_events=80,
         )
         body_ext = msgs_ext[1]["content"]
-        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", body_ext)
-        self.assertIn("[CLUSTER_PROCESS]", body_ext)
+        self.assertIn("=== CLUSTER C001 [PROPOSED]", body_ext)
         self.assertIn("cargo", body_ext)
         self.assertIn("C2_SELF_SIGNED_IP_CERT", body_ext)
         self.assertIn("198.51.100.77:443", body_ext)
@@ -933,7 +955,7 @@ class TestV21Features(unittest.TestCase):
             tool_turns=1,
         )
         st_challenged.challenge.ran = True
-        st_challenged.challenge.suspect_benign_clusters = ["C002"]
+        st_challenged.challenge.conflict = True
         with mock.patch.object(st_challenged.router, "call_structured", return_value=adj_keep):
             adjudicate_node(st_challenged)
         self.assertEqual([c.cluster_id for c in st_challenged.final_clusters], ["C001"])

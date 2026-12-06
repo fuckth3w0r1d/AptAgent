@@ -154,8 +154,8 @@ def _make_state(
 
 class TestV22Features(unittest.TestCase):
     def test_parsers_zeek_tsv_xml_guard_and_bash_history_preamble(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
-        self.assertNotIn(".amazonaws.com", BENIGN_INFRA_DOMAIN_SUFFIXES)
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
+        self.assertIn(".amazonaws.com", BENIGN_INFRA_DOMAIN_SUFFIXES)
 
         hdr_lines = [
             "#separator \\x09",
@@ -293,7 +293,7 @@ class TestV22Features(unittest.TestCase):
             )
         self.assertEqual(ran.finalize(ran_ids), [])
 
-        self.assertEqual(EXFIL_HTTP_POST_MIN_BYTES, 100_000)
+        self.assertEqual(EXFIL_HTTP_POST_MIN_BYTES, 500_000)
         e_exec = _ev(
             "ex-1",
             source_type="ecar",
@@ -329,21 +329,32 @@ class TestV22Features(unittest.TestCase):
         e_start = _ev("p-c", event_type="Sysmon:1", action="1", ts=100.0, image_path=r"C:\App\svc.exe")
         e_boot_dll = _ev(
             "d-0",
+            source_type="ecar",
+            event_type="eCAR:MODULE:LOAD",
+            action="LOAD",
+            ts=103.0,
+            image_path=r"C:\App\svc.exe",
+            target_path=r"C:\Windows\System32\winhttp.dll",
+        )
+        e_mid_dll = _ev(
+            "d-mid",
+            source_type="ecar",
             event_type="eCAR:MODULE:LOAD",
             action="LOAD",
             ts=130.0,
             image_path=r"C:\App\svc.exe",
-            target_path=r"C:\Windows\System32\winhttp.dll",
+            target_path=r"C:\Windows\System32\bcrypt.dll",
         )
         e_late_dll = _ev(
             "d-1",
+            source_type="ecar",
             event_type="eCAR:MODULE:LOAD",
             action="LOAD",
             ts=600.0,
             image_path=r"C:\App\svc.exe",
             target_path=r"C:\Windows\System32\advapi32.dll",
         )
-        for ev in (e_start, e_boot_dll, e_late_dll):
+        for ev in (e_start, e_boot_dll, e_mid_dll, e_late_dll):
             g.events[ev.physical_id] = ev
         pnode = ProcessNode(
             key="wks-01:p1",
@@ -351,10 +362,12 @@ class TestV22Features(unittest.TestCase):
             image=r"C:\App\svc.exe",
             create_ts=100.0,
             create_ids=["p-c"],
-            module_events=[e_boot_dll, e_late_dll],
+            module_events=[e_boot_dll, e_mid_dll, e_late_dll],
         )
         core, ambient = classify_process_events(g, pnode, is_container=False)
         self.assertIn("d-0", core)
+        self.assertNotIn("d-mid", core)
+        self.assertIn("d-mid", ambient)
         self.assertNotIn("d-1", core)
         self.assertIn("d-1", ambient)
 
@@ -430,7 +443,8 @@ class TestV22Features(unittest.TestCase):
             max_events=150,
         )
         self.assertIn("Representative malicious events shown: 150 / 160", msgs_ta[1]["content"])
-        self.assertIn("CAND:TA0002", msgs_ta[1]["content"])
+        self.assertNotIn("CAND:TA0002", msgs_ta[1]["content"])
+        self.assertIn("cand_tactics=TA0002", msgs_ta[1]["content"])
 
     def test_e2e_mock_orchestration_v22_prediction_valid(self) -> None:
         g = ScenarioEntityGraph("v22-e2e")
@@ -504,9 +518,10 @@ class TestV22Features(unittest.TestCase):
                 }
             elif role == "challenge":
                 data = {
-                    "verdict": "uphold",
-                    "risk_level": "low",
-                    "suspect_benign_clusters": [],
+                    "action": "challenge",
+                    "verdict": "attack",
+                    "confirmed_clusters": ["C001"],
+                    "exclude_event_aliases": [],
                     "objections": [],
                     "confidence": 0.9,
                 }
@@ -539,6 +554,7 @@ class TestV22Features(unittest.TestCase):
         with mock.patch.object(st.router, "call_structured", side_effect=_fake_router):
             triage_node(st)
             st.triage.benign_votes = 1
+            st.triage.total_valid = st.triage.attack_votes + 1
             investigate_node(st)
             challenge_node(st)
             adjudicate_node(st)

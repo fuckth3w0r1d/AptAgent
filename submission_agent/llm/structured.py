@@ -105,6 +105,57 @@ def _extract_valid_tactic_id(raw: Any) -> str:
     return ""
 
 
+def _clamp_confidence(raw: Any, default: float = 0.8) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if val != val:
+        return default
+    return max(0.0, min(1.0, val))
+
+
+def _normalize_draft_tactics(
+    raw: Any,
+    *,
+    valid_aliases: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    by_ta: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        ta = _extract_valid_tactic_id(item.get("ta") or item.get("tactic"))
+        if not ta:
+            continue
+        raw_ev = item.get("evidence")
+        if raw_ev is None:
+            raw_ev = item.get("evidence_aliases")
+        if raw_ev is None:
+            raw_ev = item.get("evidence_ids")
+        if raw_ev is None:
+            raw_ev = item.get("aliases")
+        ev_list = _normalize_alias_tokens(raw_ev)
+        if valid_aliases is not None:
+            ev_list = [a for a in ev_list if a in valid_aliases]
+        conf = _clamp_confidence(item.get("confidence", 0.75), default=0.75)
+        existing = by_ta.get(ta)
+        if existing is None:
+            by_ta[ta] = {"ta": ta, "evidence": ev_list, "confidence": conf}
+            order.append(ta)
+        else:
+            seen_ev = set(existing["evidence"])
+            for alias in ev_list:
+                if alias not in seen_ev:
+                    seen_ev.add(alias)
+                    existing["evidence"].append(alias)
+            if conf > existing["confidence"]:
+                existing["confidence"] = conf
+    return [by_ta[ta] for ta in order]
+
+
 @dataclass(slots=True)
 class SchemaValidationResult:
     ok: bool
@@ -145,41 +196,50 @@ def validate_role_output(
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
 
     if role_low == "challenge":
-        v = str(data.get("verdict") or "").strip().lower()
-        if v not in {"uphold", "downgrade_benign", "prune"}:
-            errors.append('Field "verdict" must be "uphold", "downgrade_benign", or "prune".')
+        action = str(data.get("action") or "").strip().lower()
+        v = normalize_verdict(data.get("verdict"))
+        if action and action not in {"challenge", "verdict", "finalize"}:
+            errors.append('Field "action" must be "challenge".')
+        else:
+            norm["action"] = "challenge"
+        if v not in {"attack", "benign"}:
+            errors.append('Field "verdict" must be "attack" or "benign".')
         else:
             norm["verdict"] = v
-        risk = str(data.get("risk_level") or ("low" if v == "uphold" else "medium")).strip().lower()
-        if risk not in {"low", "medium", "high"}:
-            risk = "medium" if v != "uphold" else "low"
-        norm["risk_level"] = risk
-        susp_c = _normalize_cluster_tokens(data.get("suspect_benign_clusters"))
+        conf_c = _normalize_cluster_tokens(data.get("confirmed_clusters") or data.get("selected_clusters"))
         if valid_clusters is not None:
-            susp_c = [c for c in susp_c if c in valid_clusters]
-        norm["suspect_benign_clusters"] = susp_c
+            conf_c = [c for c in conf_c if c in valid_clusters]
+        norm["confirmed_clusters"] = conf_c
+        excl_e = _normalize_alias_tokens(data.get("exclude_event_aliases"))
+        if valid_aliases is not None:
+            excl_e = [e for e in excl_e if e in valid_aliases]
+        norm["exclude_event_aliases"] = excl_e
         raw_obj = data.get("objections")
-        norm["objections"] = (
-            [str(x).strip() for x in raw_obj if str(x).strip()]
-            if isinstance(raw_obj, list)
-            else []
-        )
+        if isinstance(raw_obj, str):
+            objs = [raw_obj.strip()] if raw_obj.strip() else []
+        elif isinstance(raw_obj, list):
+            objs = [str(x).strip() for x in raw_obj if str(x).strip()]
+        else:
+            objs = []
+        norm["objections"] = objs[:5]
+        norm["confidence"] = _clamp_confidence(data.get("confidence", 0.8), default=0.8)
         return SchemaValidationResult(ok=not errors, errors=errors, normalized=norm)
 
     if role_low in {"investigator", "adjudicator", "blindspot_audit"}:
         action = str(data.get("action") or "").strip().lower()
         verdict = normalize_verdict(data.get("verdict"))
         calls = data.get("calls")
+        expected_action = "verdict" if role_low == "adjudicator" else "finalize"
         if not action:
             if isinstance(calls, list) and calls:
                 action = "query"
             elif verdict in {"attack", "benign"}:
-                action = "finalize"
+                action = expected_action
         norm["action"] = action
         if action == "query":
             if role_low == "adjudicator":
                 errors.append(
-                    'adjudicator cannot use action="query"; must return action="finalize" with verdict="attack" or "benign".'
+                    'adjudicator cannot use action="query"; must return action="verdict" with verdict="attack" or "benign".'
                 )
             elif not isinstance(calls, list) or not calls:
                 errors.append('action="query" requires a non-empty "calls" list.')
@@ -188,9 +248,11 @@ def validate_role_output(
                     if not isinstance(call, dict) or not str(call.get("tool") or call.get("name") or "").strip():
                         errors.append(f"calls[{idx}] must be an object containing a non-empty tool name.")
         elif action in {"finalize", "verdict"}:
-            norm["action"] = "finalize"
+            norm["action"] = expected_action
             if verdict not in {"attack", "benign"}:
-                errors.append('action="finalize" requires verdict strictly set to "attack" or "benign".')
+                errors.append(
+                    f'action="{expected_action}" requires verdict strictly set to "attack" or "benign".'
+                )
             else:
                 norm["verdict"] = verdict
                 if verdict == "attack":
@@ -215,9 +277,14 @@ def validate_role_output(
                     norm["include_event_aliases"] = eids
                 if "exclude_event_aliases" in data:
                     norm["exclude_event_aliases"] = _normalize_alias_tokens(data.get("exclude_event_aliases"))
+                if role_low == "investigator":
+                    norm["draft_tactics"] = _normalize_draft_tactics(
+                        data.get("draft_tactics"),
+                        valid_aliases=valid_aliases,
+                    )
         else:
             errors.append(
-                'Field "action" must be "finalize".'
+                'Field "action" must be "verdict".'
                 if role_low == "adjudicator"
                 else 'Field "action" must be "query" or "finalize".'
             )

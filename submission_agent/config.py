@@ -6,7 +6,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ANALYZER = "aptagent_v22"
+DEFAULT_ANALYZER = "aptagent_v23"
+DEFAULT_TAIL_RESERVE_PER_SCENARIO = 0.25
+DEFAULT_MAX_EVENTS_IN_ADJUDICATOR = 150
+DEFAULT_MAX_INFLIGHT_REQUESTS = 8
 
 
 def parse_openai_models(raw_value: str | None) -> list[str]:
@@ -72,9 +75,15 @@ class PipelineConfig:
     scenario_workers: int = 3
     detectors: dict[str, Any] = field(default_factory=dict)
     correlator: dict[str, Any] = field(default_factory=dict)
-    harness: dict[str, Any] = field(default_factory=dict)
-    budget: dict[str, Any] = field(default_factory=dict)
-    llm: dict[str, Any] = field(default_factory=dict)
+    harness: dict[str, Any] = field(
+        default_factory=lambda: {"max_events_in_adjudicator": DEFAULT_MAX_EVENTS_IN_ADJUDICATOR}
+    )
+    budget: dict[str, Any] = field(
+        default_factory=lambda: {"tail_reserve_per_scenario": DEFAULT_TAIL_RESERVE_PER_SCENARIO}
+    )
+    llm: dict[str, Any] = field(
+        default_factory=lambda: {"max_inflight_requests": DEFAULT_MAX_INFLIGHT_REQUESTS}
+    )
     output: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -135,6 +144,13 @@ class PipelineConfig:
         if env.get("AGENT_SCENARIO_WORKERS", "").strip():
             merged["scenario_workers"] = max(1, int(env["AGENT_SCENARIO_WORKERS"]))
 
+        harness_cfg = {"max_events_in_adjudicator": DEFAULT_MAX_EVENTS_IN_ADJUDICATOR}
+        harness_cfg.update(dict(merged.get("harness") or {}))
+        budget_cfg = {"tail_reserve_per_scenario": DEFAULT_TAIL_RESERVE_PER_SCENARIO}
+        budget_cfg.update(dict(merged.get("budget") or {}))
+        llm_cfg = {"max_inflight_requests": DEFAULT_MAX_INFLIGHT_REQUESTS}
+        llm_cfg.update(dict(merged.get("llm") or {}))
+
         return cls(
             profile_name=str(merged.get("profile_name", selected_profile or "default")),
             analyzer=str(merged.get("analyzer", DEFAULT_ANALYZER)),
@@ -146,12 +162,12 @@ class PipelineConfig:
             budget_safety_margin=float(merged.get("budget_safety_margin", 0.92)),
             total_time_limit_seconds=float(merged.get("total_time_limit_seconds", 3300.0)),
             scenario_workers=max(1, int(merged.get("scenario_workers", 3))),
-            detectors=dict(merged.get("detectors", {})),
-            correlator=dict(merged.get("correlator", {})),
-            harness=dict(merged.get("harness", {})),
-            budget=dict(merged.get("budget", {})),
-            llm=dict(merged.get("llm", {})),
-            output=dict(merged.get("output", {})),
+            detectors=dict(merged.get("detectors") or {}),
+            correlator=dict(merged.get("correlator") or {}),
+            harness=harness_cfg,
+            budget=budget_cfg,
+            llm=llm_cfg,
+            output=dict(merged.get("output") or {}),
         )
 
     def effective_max_budget_cny(self, num_scenarios: int) -> float:

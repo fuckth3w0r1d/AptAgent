@@ -205,6 +205,7 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "EXFIL_WEBDAV_OR_PS_UPLOAD",
         "IMPAIR_DEFENDER_CONFIG_CHANGE",
         "IMPAIR_DEFENDER_REG_EXCLUSION",
+        "IMPAIR_FIREWALL_RULE_CHANGE",
         "IMPAIR_LOGGING_SERVICE_WEAK",
         "INIT_EXT_SSH_LOGIN",
         "INIT_EXT_WIN_LOGON",
@@ -214,6 +215,7 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "LATERAL_DCOM_CHILD",
         "LATERAL_DCERPC_REMOTE_EXEC",
         "PERSIST_AD_PRIV_GROUP",
+        "PERSIST_MECHANISM",
         "PERSIST_NEW_USER_4720",
         "PERSIST_REGISTRY_RUN",
         "PERSIST_RARE_SCHTASK_4698",
@@ -223,6 +225,7 @@ BG_SUPPRESSIBLE_RULES = frozenset(
         "C2_DNS_TUNNEL_SUSPICIOUS",
         "C2_BITS_EXTERNAL_TRANSFER",
         "C2_PERIODIC_BEACONING",
+        "C2_SUSPICIOUS_PORT",
         "EXEC_LINUX_SUDO_REMOTE_FETCH",
         "RECON_WEB_SCAN_BURST",
         "RECON_NET_SCAN_BURST",
@@ -526,13 +529,21 @@ UNIVERSAL_RULES: tuple[UniversalRule, ...] = (
             r"\b(?:sc(?:\.exe)?\s+(?:stop|delete)|net(?:\.exe)?\s+stop)\b.*(?:windefend|sense|sysmon|eventlog|mpssvc|wscsvc|crowdstrike|cbdefense|defender|sentinel)\b",
             r"\bsc(?:\.exe)?\s+config\b.*(?:windefend|sense|sysmon|eventlog|mpssvc|wscsvc|crowdstrike|cbdefense|defender|sentinel)\b.*(?:start=\s*(?:disabled|demand)|binpath=)",
             r"\bnetsh(?:\.exe)?\s+advfirewall\s+set\s+.*state\s+off\b",
-            r"\bnetsh(?:\.exe)?\s+advfirewall\s+firewall\s+(?:add|delete|set)\s+rule\b",
             r"\b(?:clear-eventlog|remove-eventlog|auditctl\s+-d|fltmc(?:\.exe)?\s+unload)\b",
             r"\bauditpol(?:\.exe)?\s+(?:/clear\b|/remove\b|/set\b.*:(?:disable|none)\b)",
             r"\bsystemctl\s+(?:stop|disable|mask)\s+(?:rsyslogd?|auditd|ufw|firewalld|falcon-sensor|defender)\b",
             r"\b(?:iptables\s+-f|ufw\s+disable|nft\s+flush|setenforce\s+0)\b",
             r"\b(?:set-netfirewallprofile|disable-netfirewallrule)\b",
             r"(?:truncate\s+-s\s+0|cat\s+/dev/null\s*>|>\s+)/var/log/(?:auth|secure|syslog|messages|audit)",
+        ),
+    ),
+    UniversalRule(
+        rule_id="IMPAIR_FIREWALL_RULE_CHANGE",
+        reason="Windows Firewall rule modified via netsh advfirewall",
+        score=0.84,
+        tactics=("TA0112",),
+        patterns=_rx(
+            r"\bnetsh(?:\.exe)?\s+advfirewall\s+firewall\s+(?:add|delete|set)\s+rule\b",
         ),
     ),
     UniversalRule(
@@ -1061,7 +1072,7 @@ def _eval_file_and_module_rules(event: NormalizedEvent) -> list[CandidateHit] | 
         tgt_slash = norm_path(event.target_path)
         img_slash = norm_path(event.image_path)
         is_pf_jna = img_slash.startswith(("c:/program files/", "c:/program files (x86)/")) and bool(_JNA_TEMP_DLL_RE.search(tgt_slash))
-        is_exempt_app = any(tok in tgt_slash for tok in _USER_DLL_APP_EXEMPT) and is_same_appdata_bundle(event.image_path, event.target_path)
+        is_exempt_app = any(tok in tgt_slash for tok in _USER_DLL_APP_EXEMPT)
         if (
             _SUSPICIOUS_DLL_PATH_RE.search(tgt_slash)
             and "\\programdata\\microsoft\\windows defender\\" not in tgt_low
@@ -1125,7 +1136,8 @@ def _eval_network_and_web_rules(event: NormalizedEvent) -> list[CandidateHit] | 
                     out.append(_hit(event, "EXFIL_HIGH_RATIO_EXT_UPLOAD", 0.82, ("TA0010",), f"Asymmetric high-upload external transfer ({orig_bytes}B out / {resp_bytes}B in) to {event.dst_ip}:{event.dst_port}"))
         d_cls = ip_class(event.dst_ip)
         if event.dst_port in _SUSPICIOUS_C2_PORTS and d_cls in {"int", "ext"}:
-            out.append(_hit(event, "C2_SUSPICIOUS_PORT", 0.86, ("TA0011",), f"Connection to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}"))
+            c2_score = 0.86 if d_cls == "ext" else 0.82
+            out.append(_hit(event, "C2_SUSPICIOUS_PORT", c2_score, ("TA0011",), f"Connection to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}"))
         return out
 
     if et in {"eCAR:FLOW:CONNECT", "Sysmon:3"}:
@@ -1141,7 +1153,8 @@ def _eval_network_and_web_rules(event: NormalizedEvent) -> list[CandidateHit] | 
                 elif bytes_sent >= EXFIL_CONN_ASYM_MIN_BYTES and bytes_sent >= 5 * max(bytes_recv, 1):
                     out.append(_hit(event, "EXFIL_HIGH_RATIO_EXT_UPLOAD", 0.82, ("TA0010",), f"Asymmetric high-upload external flow ({bytes_sent}B out / {bytes_recv}B in) to {event.dst_ip}:{event.dst_port}"))
         if event.dst_port in _SUSPICIOUS_C2_PORTS and d_cls in {"int", "ext"}:
-            out.append(_hit(event, "C2_SUSPICIOUS_PORT", 0.86, ("TA0011",), f"Flow to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}"))
+            c2_score = 0.86 if d_cls == "ext" else 0.82
+            out.append(_hit(event, "C2_SUSPICIOUS_PORT", c2_score, ("TA0011",), f"Flow to high-risk C2/reverse-shell port {event.dst_ip}:{event.dst_port}"))
         return out
 
     if src == "zeek_dce_rpc":
@@ -1221,12 +1234,32 @@ def _eval_process_creation_rules(event: NormalizedEvent) -> list[CandidateHit]:
     ):
         hits.append(_hit(event, "PRIVESC_UAC_BYPASS", 0.90, ("TA0004",), f"UAC bypass execution chain ({pimg_base} -> {img_base})"))
 
+    pcmd_low = str(event.extra.get("ParentCommandLine") or event.extra.get("parent_command_line") or "").lower()
+    p_web_blob = f"{pimg_low} {pcmd_low}".replace("\\", "/")
     if any(
-        w in pimg_low
-        for w in ("\\w3wp.exe", "\\httpd.exe", "\\nginx.exe", "\\tomcat", "/httpd", "/nginx", "/apache2", "php-fpm", "/gunicorn", "/uwsgi", "/node", "/java")
+        w in p_web_blob
+        for w in (
+            "/w3wp.exe",
+            "w3wp.exe",
+            "iisexpress",
+            "/httpd",
+            "httpd.exe",
+            "/nginx",
+            "nginx.exe",
+            "/apache",
+            "tomcat",
+            "catalina",
+            "jetty",
+            "jboss",
+            "wildfly",
+            "weblogic",
+            "php-fpm",
+            "gunicorn",
+            "uwsgi",
+        )
     ) and any(
         sh in img_low
-        for sh in ("cmd.exe", "powershell.exe", "pwsh.exe", "/sh", "/bash", "/dash", "whoami", "net.exe", "/curl", "/wget", "/nc", "python")
+        for sh in ("cmd.exe", "powershell.exe", "pwsh.exe", "/sh", "/bash", "/dash", "whoami", "net.exe", "/wget", "/nc", "python")
     ):
         hits.append(_hit(event, "EXEC_WEBSHELL_CHILD", 0.93, ("TA0002", "TA0001"), f"Web/app server spawned shell/command process: {event.image_path}"))
 

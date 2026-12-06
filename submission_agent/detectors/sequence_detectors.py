@@ -548,6 +548,85 @@ _RANSOM_EXTS = (".locked", ".enc", ".encrypted", ".crypt", ".crypted", ".ransom"
 _RANSOM_SKIP_PROCS = frozenset(
     {"trustedinstaller.exe", "tiworker.exe", "msiexec.exe", "msmpeng.exe", "searchindexer.exe", "dpkg", "apt", "yum", "rpm", "tar", "unzip"}
 )
+_RANSOM_DEV_BUILD_PROCS = _RANSOM_SKIP_PROCS | frozenset(
+    {
+        "gcc",
+        "g++",
+        "cc",
+        "clang",
+        "clang++",
+        "ld",
+        "as",
+        "ar",
+        "make",
+        "cmake",
+        "ninja",
+        "rustc",
+        "cargo",
+        "go",
+        "javac",
+        "java",
+        "mvn",
+        "gradle",
+        "dotnet",
+        "msbuild.exe",
+        "cl.exe",
+        "link.exe",
+        "csc.exe",
+        "node",
+        "node.exe",
+        "npm",
+        "yarn",
+        "pnpm",
+        "webpack",
+        "esbuild",
+        "vite",
+        "tsc",
+        "python",
+        "python2",
+        "python3",
+        "python.exe",
+        "pip",
+        "pip3",
+        "uv",
+        "git",
+        "git.exe",
+        "rsync",
+        "cp",
+        "robocopy.exe",
+        "xcopy.exe",
+        "7z.exe",
+        "7za.exe",
+        "winrar.exe",
+        "zip",
+        "gzip",
+        "bzip2",
+        "xz",
+        "zstd",
+        "code.exe",
+        "devenv.exe",
+        "idea64.exe",
+        "pycharm64.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "onedrive.exe",
+    }
+)
+_RANSOM_USER_DATA_DIRS = (
+    "/users/",
+    "/home/",
+    "/documents/",
+    "/desktop/",
+    "/downloads/",
+    "/pictures/",
+    "/srv/",
+    "/var/www/",
+    "/data/",
+    "/shared/",
+    "/shares/",
+    "/finance/",
+)
 _RANSOM_SKIP_PATH_TOKENS = (
     "/appdata/",
     "/temp/",
@@ -573,22 +652,36 @@ _RANSOM_SKIP_PATH_TOKENS = (
 _ROUTINE_EXTS = frozenset(
     {
         ".txt", ".log", ".json", ".xml", ".yaml", ".yml", ".csv", ".md", ".py", ".js", ".ts",
-        ".css", ".html", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".docx", ".xlsx",
-        ".pptx", ".zip", ".tar", ".gz", ".exe", ".dll", ".so", ".o", ".pyc", ".class", ".tmp",
-        ".bak", ".sqlite", ".db",
+        ".jsx", ".tsx", ".vue", ".css", ".scss", ".less", ".html", ".htm", ".png", ".jpg",
+        ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp", ".tiff", ".pdf", ".doc", ".docx",
+        ".xls", ".xlsx", ".ppt", ".pptx", ".rtf", ".odt", ".ods", ".zip", ".tar", ".gz",
+        ".tgz", ".bz2", ".xz", ".7z", ".rar", ".exe", ".dll", ".so", ".o", ".a", ".lib",
+        ".obj", ".pdb", ".pyc", ".pyo", ".class", ".jar", ".war", ".whl", ".deb", ".rpm",
+        ".msi", ".tmp", ".temp", ".bak", ".sqlite", ".db", ".sql", ".wal", ".shm", ".journal",
+        ".c", ".h", ".cpp", ".hpp", ".cc", ".go", ".rs", ".java", ".kt", ".rb", ".php",
+        ".sh", ".bat", ".ps1", ".cmd", ".ini", ".cfg", ".conf", ".toml", ".env", ".lock",
+        ".map", ".wasm", ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".wav", ".avi",
+        ".mov", ".bin", ".dat", ".idx", ".pak", ".cache", ".part", ".crdownload", ".swp",
+        ".swo", ".orig", ".patch", ".diff", ".pem", ".crt", ".key", ".cer", ".pfx", ".p12",
+        ".lnk", ".url", ".reg", ".inf", ".sys", ".drv", ".sln", ".csproj", ".vcxproj",
+        ".props", ".targets", ".pb", ".proto", ".parquet", ".npy", ".npz", ".pt", ".pth",
+        ".onnx", ".h5", ".pkl", ".ipynb",
     }
+)
+_RANSOM_UNKNOWN_EVENT_TYPES = frozenset(
+    {"eCAR:FILE:RENAME", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "eCAR:FILE:MODIFY", "Sysmon:11"}
 )
 
 
 class RansomwareFileBurstDetector:
     def __init__(self, *, window_seconds: float = 60.0) -> None:
         self.window_seconds = window_seconds
-        self._ops_by_proc: dict[tuple[str, str], list[tuple[float, str, str, str]]] = defaultdict(list)
+        self._ops_by_proc: dict[tuple[str, str], list[tuple[float, str, str, bool, bool, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
         if ev.timestamp is None or not ev.host:
             return
-        if ev.event_type not in {"eCAR:FILE:MODIFY", "eCAR:FILE:RENAME", "eCAR:FILE:DELETE", "eCAR:FILE:CREATE", "Sysmon:11", "Sysmon:23"}:
+        if ev.event_type not in {"eCAR:FILE:MODIFY", "eCAR:FILE:RENAME", "eCAR:FILE:DELETE", "eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "Sysmon:11", "Sysmon:23"}:
             return
         img_base = (ev.image_path.replace("\\", "/").rsplit("/", 1)[-1]).lower()
         if img_base in _RANSOM_SKIP_PROCS:
@@ -601,10 +694,30 @@ class RansomwareFileBurstDetector:
         base = tgt_norm.rsplit("/", 1)[-1]
         if "." in base:
             ext = "." + base.rsplit(".", 1)[-1]
-        if not tgt_norm.endswith(_RANSOM_EXTS):
-            return
+        is_known = tgt_norm.endswith(_RANSOM_EXTS)
+        is_unknown_cand = False
+        if not is_known:
+            ext_body = ext[1:] if ext.startswith(".") else ""
+            is_valid_unknown_ext = (
+                bool(ext_body)
+                and 1 <= len(ext_body) <= 15
+                and ext not in _ROUTINE_EXTS
+                and not ext_body.isdigit()
+                and ext_body.replace("_", "").replace("-", "").isalnum()
+            )
+            if (
+                is_valid_unknown_ext
+                and ev.event_type in _RANSOM_UNKNOWN_EVENT_TYPES
+                and img_base not in _RANSOM_DEV_BUILD_PROCS
+                and any(d in tgt_norm for d in _RANSOM_USER_DATA_DIRS)
+            ):
+                is_unknown_cand = True
+            else:
+                return
         proc_k = ev.pid or img_base or "-"
-        self._ops_by_proc[(ev.host.lower(), proc_k)].append((ev.timestamp, tgt_norm, ext, ev.physical_id))
+        self._ops_by_proc[(ev.host.lower(), proc_k)].append(
+            (ev.timestamp, tgt_norm, ext, is_known, is_unknown_cand, ev.physical_id)
+        )
 
     def finalize(self, valid_pids: set[str]) -> list[CandidateHit]:
         hits: list[CandidateHit] = []
@@ -612,19 +725,42 @@ class RansomwareFileBurstDetector:
         for (host, proc_k), rows in self._ops_by_proc.items():
             if len(rows) < 6:
                 continue
-            rows.sort(key=lambda x: (x[0], x[3]))
-            best_win: list[tuple[float, str, str, str]] = []
+            rows.sort(key=lambda x: (x[0], x[5]))
+            best_known_win: list[tuple[float, str, str, bool, bool, str]] = []
+            best_unk_win: list[tuple[float, str, str, bool, bool, str]] = []
+            best_unk_ext = ""
+            best_unk_files = 0
             left = 0
             for right in range(len(rows)):
                 while rows[right][0] - rows[left][0] > self.window_seconds:
                     left += 1
                 win = rows[left : right + 1]
-                known_targets = {t for _, t, _, _ in win if t.endswith(_RANSOM_EXTS)}
-                if len(known_targets) >= 6 and len(win) > len(best_win):
-                    best_win = win
-            if not best_win:
+                known_rows = [r for r in win if r[3]]
+                if len(known_rows) >= 6:
+                    known_targets = {r[1] for r in known_rows}
+                    if len(known_targets) >= 6 and len(known_rows) > len(best_known_win):
+                        best_known_win = known_rows
+                if not best_known_win and len(win) >= 10:
+                    unk_by_ext: dict[str, set[str]] = defaultdict(set)
+                    for _, t, e, _, is_unk, _ in win:
+                        if is_unk and e:
+                            unk_by_ext[e].add(t)
+                    for ext_k, tset in unk_by_ext.items():
+                        if len(tset) >= 10 and len(tset) > best_unk_files:
+                            best_unk_files = len(tset)
+                            best_unk_ext = ext_k
+                            best_unk_win = [r for r in win if r[4] and r[2] == ext_k]
+            if best_known_win:
+                chosen = best_known_win
+                score = 0.90
+                reason = f"High-frequency ransomware file encryption/destruction burst ({len(chosen)} ops in 60s) on {host} ({proc_k})"
+            elif best_unk_win:
+                chosen = best_unk_win
+                score = 0.88
+                reason = f"High-frequency unknown-extension ({best_unk_ext}) file burst ({best_unk_files} files in 60s) on {host} ({proc_k})"
+            else:
                 continue
-            reps = [best_win[0][3], best_win[len(best_win) // 2][3], best_win[-1][3]]
+            reps = [chosen[0][5], chosen[len(chosen) // 2][5], chosen[-1][5]]
             for pid in reps:
                 if pid in valid_pids and pid not in emitted:
                     emitted.add(pid)
@@ -633,9 +769,9 @@ class RansomwareFileBurstDetector:
                             physical_id=pid,
                             detector="sequence_detectors",
                             rule_id="IMPACT_RANSOMWARE_BURST",
-                            score=0.90,
+                            score=score,
                             tactics=("TA0040",),
-                            reason=f"High-frequency ransomware file encryption/destruction burst ({len(best_win)} ops in 60s) on {host} ({proc_k})",
+                            reason=reason,
                         )
                     )
         return hits
@@ -670,7 +806,7 @@ class C2BeaconDetector:
         self._flows: dict[tuple[str, str, str], list[tuple[float, str, bool, str]]] = defaultdict(list)
 
     def observe(self, ev: NormalizedEvent) -> None:
-        if ev.timestamp is None or not ev.host or not ev.dst_ip or ip_class(ev.dst_ip) != "ext":
+        if ev.timestamp is None or not ev.dst_ip or ip_class(ev.dst_ip) != "ext":
             return
         if ev.event_type not in {"eCAR:FLOW:CONNECT", "Sysmon:3"} and ev.source_type != "zeek_conn":
             return
@@ -682,9 +818,18 @@ class C2BeaconDetector:
         orig_b = safe_int(ev.extra.get("orig_bytes")) or safe_int(ev.extra.get("orig_ip_bytes")) or safe_int(ev.extra.get("bytes_sent"))
         if orig_b > 200_000:
             return
-        actor = img_base or ev.pid or "-"
+        if ev.source_type == "zeek_conn":
+            src_key = (ev.src_ip or ev.host).strip().lower()
+            if not src_key:
+                return
+            actor = "-"
+        else:
+            src_key = ev.host.strip().lower()
+            if not src_key:
+                return
+            actor = img_base or ev.pid or "-"
         bare_ip_target = not ev.domain
-        self._flows[(ev.host.lower(), actor, ev.dst_ip)].append(
+        self._flows[(src_key, actor, ev.dst_ip)].append(
             (ev.timestamp, ev.physical_id, bare_ip_target, str(ev.dst_port or ""))
         )
 

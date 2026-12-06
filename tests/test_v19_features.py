@@ -177,9 +177,9 @@ def _make_state(
 
 class TestV19Features(unittest.TestCase):
     def test_router_flash_isolation_exclude_families_downgrade_and_repair(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v22")
+        self.assertEqual(cfg.analyzer, "aptagent_v23")
         self.assertEqual(cfg.resolve_llm_role("adjudicator").model_reasoning_effort, {"hy4": "none"})
         self.assertEqual(cfg.resolve_llm_role("ta_specialist").model_reasoning_effort, {"hy4": "none"})
         self.assertEqual(cfg.resolve_llm_role("blindspot_audit").max_tokens, 4096)
@@ -558,10 +558,11 @@ class TestV19Features(unittest.TestCase):
         )
         self.assertFalse(zero_blind)
         body_pt = msgs_pt[1]["content"]
-        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", body_pt)
-        self.assertIn("[ATTACK_CONTEXT]", body_pt)
-        self.assertIn("parent=P1", body_pt)
-        self.assertIn("[CLUSTER_PROCESS]", body_pt)
+        self.assertIn("=== CLUSTER C001 [PROPOSED]", body_pt)
+        self.assertIn("proc=implant.exe", body_pt)
+        self.assertIn("parent=implant.exe", body_pt)
+        self.assertIn("proc=ping.exe", body_pt)
+        self.assertNotIn("[RULE_OR_NOVEL_ANCHOR]", body_pt)
 
     def test_forensic_tools_baseline_path_isolation_defaults_and_protocol(self) -> None:
         graph = ScenarioEntityGraph("v19-tools")
@@ -648,7 +649,7 @@ class TestV19Features(unittest.TestCase):
     def test_adjudicate_ta_attribute_and_calibrator_v19(self) -> None:
         def _check_trivial_not_skipped(
             *,
-            triage_fast_skipped: bool = False,
+            challenge_conflict: bool = False,
             from_triage_fallback: bool = False,
             cadence_tag: str = "",
             benign_votes: int = 0,
@@ -681,7 +682,7 @@ class TestV19Features(unittest.TestCase):
                 cadence_tag=cadence_tag,
             )
             st = _make_state(graph, [c1])
-            st.triage_fast_skipped = triage_fast_skipped
+            st.challenge.conflict = challenge_conflict
             st.triage = TriageOutcome(status="attack", attack_votes=2, benign_votes=benign_votes, total_valid=2 + benign_votes)
             st.proposal = InvestigationProposal(
                 verdict="attack",
@@ -707,7 +708,7 @@ class TestV19Features(unittest.TestCase):
                 adjudicate_node(st)
             return calls
 
-        self.assertGreaterEqual(_check_trivial_not_skipped(triage_fast_skipped=True), 2)
+        self.assertGreaterEqual(_check_trivial_not_skipped(challenge_conflict=True), 2)
         self.assertGreaterEqual(_check_trivial_not_skipped(from_triage_fallback=True), 2)
         self.assertGreaterEqual(_check_trivial_not_skipped(cadence_tag="PERIODIC_BG"), 2)
         self.assertGreaterEqual(_check_trivial_not_skipped(benign_votes=1), 2)
@@ -1227,7 +1228,10 @@ class TestV19Features(unittest.TestCase):
             pid_to_clusters=tb.pid_to_clusters,
             proposal_cids={"C001"},
         )
-        self.assertIn("causal=file->", msgs[1]["content"])
+        self.assertIn("backdoor.pri", msgs[1]["content"])
+        self.assertIn("(pid=200 proc=cmd.exe parent=-)", msgs[1]["content"])
+        self.assertIn("(pid=300 proc=servicehost.exe parent=-)", msgs[1]["content"])
+        self.assertIn("E4 | eCAR:FILE:READ", msgs[1]["content"])
 
         ps_node = ProcessNode(
             key="web-01:ps1",

@@ -1,0 +1,32 @@
+{
+  "ta_physical_ids": {
+    "TA0009": [
+      "pr-16d3e98add4eb11cfa85710f",
+      "pr-9c094ed025698b320cf4503c",
+      "pr-837c7b0f9d85504da8179197"
+    ],
+    "TA0010": [
+      "pr-16d3e98add4eb11cfa85710f",
+      "pr-882c33b33940dc9d1f0ad271",
+      "pr-d30086a4f3f3a95411d2627b"
+    ],
+    "TA0011": [
+      "pr-46427b3b839f5397b8cf31c4",
+      "pr-d30086a4f3f3a95411d2627b"
+    ],
+    "TA0002": [
+      "pr-46427b3b839f5397b8cf31c4",
+      "pr-16d3e98add4eb11cfa85710f",
+      "pr-882c33b33940dc9d1f0ad271"
+    ]
+  },
+  "physical_id_set": [
+    "pr-16d3e98add4eb11cfa85710f",
+    "pr-9c094ed025698b320cf4503c",
+    "pr-837c7b0f9d85504da8179197",
+    "pr-882c33b33940dc9d1f0ad271",
+    "pr-d30086a4f3f3a95411d2627b",
+    "pr-43d27fa65a3de3b5fe949aee",
+    "pr-46427b3b839f5397b8cf31c4"
+  ]
+}

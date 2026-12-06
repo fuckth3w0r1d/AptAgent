@@ -5,7 +5,7 @@ import json
 import os
 import statistics
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,8 +23,9 @@ from submission_agent.utils.logging_utils import get_logger
 logger = get_logger("aptagent.env.baseline")
 
 DEFAULT_PRIOR_PATH = Path(__file__).resolve().parent / "a_board_bg_templates.json.gz"
-_PRIOR_SOFT_WEIGHT = 0.25
+_PRIOR_SOFT_WEIGHT = 0.35
 _PROCESS_SOURCE_FAMILIES = frozenset({"ecar", "sysmon", "win_security", "auditd"})
+_LINUX_IMAGE_SOURCE_FAMILIES = frozenset({"auditd", "syslog"})
 _HIGH_RISK_DROP_MARKERS = (
     "/tmp/",
     "/dev/shm/",
@@ -34,6 +35,10 @@ _HIGH_RISK_DROP_MARKERS = (
 _ALL_TEMP_IMAGE_MARKERS = _HIGH_RISK_DROP_MARKERS + (
     "/appdata/local/temp/",
     "/windows/temp/",
+)
+_DAEMON_EXEMPT_PATH_MARKERS = _ALL_TEMP_IMAGE_MARKERS + (
+    "/downloads/",
+    "/temp/",
 )
 
 
@@ -88,6 +93,9 @@ def _scan_scenario_templates(
     dict[str, int],
     set[str],
     set[str],
+    dict[str, set[int]],
+    dict[str, set[str]],
+    set[str],
     str,
 ]:
     name, index_str, data_str = args
@@ -96,6 +104,9 @@ def _scan_scenario_templates(
     entity_counts: Counter[str] = Counter()
     families: set[str] = set()
     temp_image_hashes: set[str] = set()
+    tpl_hours: dict[str, set[int]] = defaultdict(set)
+    tpl_hosts: dict[str, set[str]] = defaultdict(set)
+    temp_tpl_hashes: set[str] = set()
     try:
         data_dir = Path(data_str)
         host_pat = discover_scenario_host_pattern(data_dir)
@@ -104,11 +115,25 @@ def _scan_scenario_templates(
                 fam = source_family(ev.source_type)
                 if fam != "other":
                     families.add(fam)
+                hr_bucket = int(ev.timestamp // 3600) if ev.timestamp is not None else -1
+                host_tok = (ev.host or "").split(".", 1)[0].lower()
+                is_host = bool(
+                    host_tok
+                    and not ev.source_type.startswith("zeek_")
+                    and "sensor" not in host_tok
+                    and "zeek" not in host_tok
+                )
                 tpl = build_template_key(ev, host_pattern=host_pat)
                 if tpl is not None:
                     h = hash_template(tpl)
                     if counts[h] < 200:
                         counts[h] += 1
+                    if hr_bucket >= 0 and len(tpl_hours[h]) < 24:
+                        tpl_hours[h].add(hr_bucket)
+                    if is_host and len(tpl_hosts[h]) < 16:
+                        tpl_hosts[h].add(host_tok)
+                    if any(tok in tpl for tok in _DAEMON_EXEMPT_PATH_MARKERS):
+                        temp_tpl_hashes.add(h)
                 img_k = build_image_key(ev, host_pattern=host_pat)
                 if img_k is not None:
                     ih = hash_template(img_k)
@@ -124,7 +149,7 @@ def _scan_scenario_templates(
             except Exception:
                 continue
     except Exception as err:
-        return name, {}, {}, {}, set(), set(), f"{type(err).__name__}: {err}"
+        return name, {}, {}, {}, set(), set(), {}, {}, set(), f"{type(err).__name__}: {err}"
     return (
         name,
         dict(counts),
@@ -132,6 +157,9 @@ def _scan_scenario_templates(
         dict(entity_counts),
         families,
         temp_image_hashes,
+        {h: hrs for h, hrs in tpl_hours.items() if hrs},
+        {h: hsts for h, hsts in tpl_hosts.items() if hsts},
+        temp_tpl_hashes,
         "",
     )
 
@@ -153,7 +181,10 @@ class CrossScenarioBaseline:
     per_scenario_image_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     per_scenario_entities: dict[str, dict[str, int]] = field(default_factory=dict)
     per_scenario_modalities: dict[str, set[str]] = field(default_factory=dict)
+    per_scenario_tpl_hours: dict[str, dict[str, set[int]]] = field(default_factory=dict)
+    per_scenario_tpl_hosts: dict[str, dict[str, set[str]]] = field(default_factory=dict)
     temp_image_hashes: set[str] = field(default_factory=set)
+    temp_tpl_hashes: set[str] = field(default_factory=set)
 
     @classmethod
     def load_prior(
@@ -222,6 +253,9 @@ class CrossScenarioBaseline:
                 dict[str, int],
                 set[str],
                 set[str],
+                dict[str, set[int]],
+                dict[str, set[str]],
+                set[str],
                 str,
             ]
         ] = []
@@ -254,7 +288,18 @@ class CrossScenarioBaseline:
                 except Exception as err:
                     logger.warning("基线扫描场景 %s 异常，跳过该场景: %s", task[0], err)
 
-        for name, counts, image_counts, entity_counts, families, temp_imgs, err_msg in results:
+        for (
+            name,
+            counts,
+            image_counts,
+            entity_counts,
+            families,
+            temp_imgs,
+            tpl_hours,
+            tpl_hosts,
+            temp_tpls,
+            err_msg,
+        ) in results:
             if err_msg:
                 logger.warning("基线扫描场景 %s 失败，不计入文档频率: %s", name, err_msg)
                 continue
@@ -264,7 +309,10 @@ class CrossScenarioBaseline:
             baseline.per_scenario_image_counts[name] = image_counts
             baseline.per_scenario_entities[name] = entity_counts
             baseline.per_scenario_modalities[name] = families
+            baseline.per_scenario_tpl_hours[name] = tpl_hours
+            baseline.per_scenario_tpl_hosts[name] = tpl_hosts
             baseline.temp_image_hashes.update(temp_imgs)
+            baseline.temp_tpl_hashes.update(temp_tpls)
             for fam in families:
                 baseline.modality_online_df[fam] += 1
             if families & _PROCESS_SOURCE_FAMILIES:
@@ -284,7 +332,12 @@ class CrossScenarioBaseline:
         sc_img_counts = self.per_scenario_image_counts.get(scenario_name)
         sc_ents = self.per_scenario_entities.get(scenario_name)
         sc_mods = self.per_scenario_modalities.get(scenario_name)
+        sc_tpl_hours = self.per_scenario_tpl_hours.get(scenario_name)
+        sc_tpl_hosts = self.per_scenario_tpl_hosts.get(scenario_name)
         sc_temp_imgs = self.temp_image_hashes & sc_images if sc_images is not None else set(self.temp_image_hashes)
+        sc_temp_tpls = (
+            self.temp_tpl_hashes & set(sc_counts) if sc_counts is not None else set(self.temp_tpl_hashes)
+        )
         return CrossScenarioBaseline(
             num_online_scenarios=self.num_online_scenarios,
             num_prior_scenarios=self.num_prior_scenarios,
@@ -301,7 +354,10 @@ class CrossScenarioBaseline:
             per_scenario_image_counts={scenario_name: sc_img_counts} if sc_img_counts is not None else {},
             per_scenario_entities={scenario_name: sc_ents} if sc_ents is not None else {},
             per_scenario_modalities={scenario_name: sc_mods} if sc_mods is not None else {},
+            per_scenario_tpl_hours={scenario_name: sc_tpl_hours} if sc_tpl_hours is not None else {},
+            per_scenario_tpl_hosts={scenario_name: sc_tpl_hosts} if sc_tpl_hosts is not None else {},
             temp_image_hashes=sc_temp_imgs,
+            temp_tpl_hashes=sc_temp_tpls,
         )
 
     def _prior_scenarios_for_family(self, fam: str = "") -> int:
@@ -377,7 +433,71 @@ class CrossScenarioBaseline:
         return other_tot / b_other
 
     def _soft_prior_active(self, online_other: int) -> bool:
-        return online_other >= 4
+        return online_other >= 5
+
+    def _online_other_for_image_os(self, scenario_name: str, source_family: str = "") -> int:
+        proc_other = self._online_other_for_process_modalities(scenario_name, source_family)
+        if not source_family or source_family == "other" or not self.modality_online_df:
+            return proc_other
+        default_other = max(0, self.num_online_scenarios - 1)
+        fam_total = self.modality_online_df.get(source_family, 0)
+        if fam_total > 0:
+            fam_other = self._online_other_for_family(scenario_name, source_family)
+            if fam_other > 0:
+                return fam_other
+            if source_family in _LINUX_IMAGE_SOURCE_FAMILIES:
+                other_linux = sum(
+                    self._online_other_for_family(scenario_name, lf)
+                    for lf in _LINUX_IMAGE_SOURCE_FAMILIES
+                    if lf != source_family and self.modality_online_df.get(lf, 0) > 0
+                )
+                return min(default_other, other_linux)
+            return proc_other
+        if source_family in _LINUX_IMAGE_SOURCE_FAMILIES:
+            linux_sum = sum(
+                self._online_other_for_family(scenario_name, lf)
+                for lf in _LINUX_IMAGE_SOURCE_FAMILIES
+                if self.modality_online_df.get(lf, 0) > 0
+            )
+            return min(default_other, linux_sum)
+        return proc_other
+
+    def is_single_scenario_daemon(
+        self,
+        scenario_name: str,
+        tpl_hash: str,
+        *,
+        local_count: int | None = None,
+        entity_hash: str = "",
+    ) -> bool:
+        if not tpl_hash or tpl_hash in self.temp_tpl_hashes:
+            return False
+        if entity_hash and self.entity_other_df(scenario_name, entity_hash) == 0:
+            return False
+        lcnt = local_count if local_count is not None else self.scenario_local_count(scenario_name, tpl_hash)
+        if lcnt < 16:
+            return False
+        sc_hours = self.per_scenario_tpl_hours.get(scenario_name)
+        if not sc_hours:
+            return False
+        raw_hours = sc_hours.get(tpl_hash)
+        hours = (
+            len(raw_hours)
+            if isinstance(raw_hours, (set, frozenset, list, tuple))
+            else (raw_hours if isinstance(raw_hours, int) else 0)
+        )
+        if hours < 4:
+            return False
+        if lcnt >= 24 and hours >= 6:
+            return True
+        sc_hosts = self.per_scenario_tpl_hosts.get(scenario_name)
+        raw_hosts = sc_hosts.get(tpl_hash) if sc_hosts else None
+        hosts = (
+            len(raw_hosts)
+            if isinstance(raw_hosts, (set, frozenset, list, tuple))
+            else (raw_hosts if isinstance(raw_hosts, int) else 0)
+        )
+        return lcnt >= 16 and hours >= 4 and hosts >= 2
 
     def is_novel_image(
         self,
@@ -389,10 +509,16 @@ class CrossScenarioBaseline:
         image_path: str = "",
     ) -> bool:
         a_df = self.prior_image_df.get(img_hash, 0)
+        if a_df >= 1:
+            return False
         sc = self.per_scenario_images.get(scenario_name)
         in_self = 1 if (sc is not None and img_hash in sc) else 0
         b_other = max(0, self.online_image_df.get(img_hash, 0) - in_self)
-        proc_online_other = self._online_other_for_process_modalities(scenario_name, source_family)
+        denom = self._online_other_for_image_os(scenario_name, source_family)
+        prior_proc = self._prior_scenarios_for_process()
+        if prior_proc + denom <= 0:
+            return False
+
         img_lcnt = local_count
         if img_lcnt is None:
             sc_img_cnts = self.per_scenario_image_counts.get(scenario_name)
@@ -404,32 +530,19 @@ class CrossScenarioBaseline:
             norm_img and any(tok in norm_img for tok in _ALL_TEMP_IMAGE_MARKERS)
         )
 
-        if self._soft_prior_active(proc_online_other):
-            if a_df >= 3:
-                return False
-            if a_df >= 2 and (b_other >= 1 or img_lcnt > 10):
-                return False
-            if a_df >= 1 and (b_other >= 1 or img_lcnt > 12):
-                return False
-        elif a_df >= 1:
-            return False
-
-        prior_proc = self._prior_scenarios_for_process()
-        total_other = prior_proc + proc_online_other
-        if total_other <= 0:
-            return False
         if b_other >= 2 and img_lcnt >= 15:
             return False
-        if proc_online_other <= 3:
-            if is_high_risk_drop and proc_online_other >= 2:
+        if denom <= 3:
+            if is_high_risk_drop and denom >= 2:
                 return b_other <= 1
             return b_other == 0
+        if img_lcnt >= 15:
+            return b_other == 0
         if is_high_risk_drop:
-            return b_other <= min(4, max(2, int(0.22 * proc_online_other)))
+            return b_other <= min(3, max(1, int(0.18 * denom)))
         if is_temp_path:
-            return b_other <= min(3, max(1, int(0.15 * proc_online_other)))
-        allowed_b_other = min(2, max(1, int(0.10 * proc_online_other)))
-        return b_other <= allowed_b_other
+            return b_other <= min(2, max(1, int(0.12 * denom)))
+        return b_other <= min(2, max(1, int(0.10 * denom)))
 
     def should_suppress_rule(
         self,
@@ -437,19 +550,24 @@ class CrossScenarioBaseline:
         tpl_hash: str,
         *,
         source_family: str = "",
+        entity_hash: str = "",
     ) -> bool:
+        if self.is_single_scenario_daemon(scenario_name, tpl_hash, entity_hash=entity_hash):
+            return True
         a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
         online_other = self._online_other_for_family(scenario_name, source_family)
         prior_fam = self._prior_scenarios_for_family(source_family)
         if self._soft_prior_active(online_other):
-            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-            if a_df >= 2 and b_other >= max(2, int(0.20 * online_other + 0.5)) and other_avg >= 2.0:
+            if a_df >= 2 and b_other >= 1:
+                return True
+            if a_df >= 1 and b_other >= 2:
                 return True
             eff_other = b_other + _PRIOR_SOFT_WEIGHT * a_df
             eff_total = online_other + _PRIOR_SOFT_WEIGHT * prior_fam
             if eff_total > 0 and (eff_other >= 0.70 * eff_total or b_other >= int(0.75 * online_other + 0.5)):
                 return True
-            return b_other >= max(3, int(0.45 * online_other + 0.5)) and other_avg >= 4.0
+            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
+            return b_other >= max(3, int(0.55 * online_other + 0.5)) and other_avg >= 4.0
 
         if a_df >= 2:
             return True
@@ -475,24 +593,31 @@ class CrossScenarioBaseline:
         *,
         local_count: int | None = None,
         source_family: str = "",
+        entity_hash: str = "",
     ) -> bool:
-        del local_count
+        if self.is_single_scenario_daemon(
+            scenario_name,
+            tpl_hash,
+            local_count=local_count,
+            entity_hash=entity_hash,
+        ):
+            return True
         a_df, b_other = self.other_scenario_df(scenario_name, tpl_hash)
         online_other = self._online_other_for_family(scenario_name, source_family)
         prior_fam = self._prior_scenarios_for_family(source_family)
         if self._soft_prior_active(online_other):
-            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-            if a_df >= 2 and b_other >= 2:
+            if a_df >= 2 and b_other >= 1:
+                return True
+            if a_df >= 1 and b_other >= 2:
                 return True
             eff_other = b_other + _PRIOR_SOFT_WEIGHT * a_df
             eff_total = online_other + _PRIOR_SOFT_WEIGHT * prior_fam
             if eff_total > 0 and (eff_other >= 0.70 * eff_total or b_other >= int(0.75 * online_other + 0.5)):
                 return True
-            if b_other >= max(3, int(0.45 * online_other + 0.5)) and other_avg >= 3.5:
+            other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
+            if b_other >= max(3, int(0.45 * online_other + 0.5)) and other_avg >= 3.0:
                 return True
-            if eff_total > 0 and eff_other >= max(3.0, 0.42 * eff_total) and b_other >= 2 and other_avg >= 3.5:
-                return True
-            return bool(b_other >= max(2, int(0.35 * online_other + 0.5)) and other_avg >= 6.0)
+            return bool(b_other >= max(2, int(0.25 * online_other + 0.5)) and other_avg >= 5.0)
 
         if a_df >= 2:
             return True
@@ -507,11 +632,11 @@ class CrossScenarioBaseline:
         if online_other >= 3 and b_other >= int(0.75 * online_other + 0.5):
             return True
         other_avg = self._other_online_avg_count(scenario_name, tpl_hash, b_other)
-        if online_other >= 3 and b_other >= max(2, int(0.50 * online_other + 0.5)) and other_avg >= 3.5:
+        if online_other >= 3 and b_other >= max(2, int(0.45 * online_other + 0.5)) and other_avg >= 3.0:
             return True
         if other_df >= max(3, int(0.45 * total_other + 0.5)):
-            return bool(b_other <= 0 or other_avg >= 3.5)
-        return False
+            return bool(b_other <= 0 or other_avg >= 3.0)
+        return bool(other_df >= max(2, int(0.25 * total_other + 0.5)) and other_avg >= 5.0)
 
     def novelty_score(
         self,
@@ -542,7 +667,16 @@ class CrossScenarioBaseline:
         if not tpl_hash:
             return ent_bonus
 
-        is_bg = self.is_strong_background(scenario_name, tpl_hash, local_count=lcnt, source_family=source_family)
+        if self.is_single_scenario_daemon(scenario_name, tpl_hash, local_count=lcnt, entity_hash=entity_hash):
+            return ent_bonus
+
+        is_bg = self.is_strong_background(
+            scenario_name,
+            tpl_hash,
+            local_count=lcnt,
+            source_family=source_family,
+            entity_hash=entity_hash,
+        )
         if not soft_prior and a_df >= 2:
             return ent_bonus
         if not soft_prior and prior_fam >= 2 and self.num_online_scenarios <= 1 and a_df >= 1:

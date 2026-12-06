@@ -42,7 +42,6 @@ from submission_agent.env.models import (
     DisjointSet,
     EntityCluster,
     ProcessNode,
-    is_benign_infra_domain,
     norm_ext_domain,
     normalize_logon_id,
 )
@@ -61,6 +60,7 @@ from submission_agent.schema import (
     CandidateHit,
     NormalizedEvent,
     ip_class,
+    is_benign_infra_domain,
     norm_path,
     path_basename,
     short_user,
@@ -444,14 +444,15 @@ class ScenarioEntityGraph:
         self.ext_dom_c2_rule_domains.clear()
         self.known_infra_ext_ips.clear()
         bare_ips = set(self.ext_ip_bare_access)
+        beacon_cand_ips: set[str] = set()
         for ev in self.events.values():
             self._observe_ext_ip_bare_access(ev, bare_ips, expand_zeek=True)
             ev_hits = self.rule_hits_by_id.get(ev.physical_id, ())
-            has_c2_rule = any(
-                (h.rule_id.startswith("C2_") and h.score >= 0.80) or h.rule_id == "C2_SELF_SIGNED_IP_CERT"
+            has_high_c2 = any(
+                (h.rule_id.startswith("C2_") and h.score >= 0.85) or h.rule_id == "C2_SELF_SIGNED_IP_CERT"
                 for h in ev_hits
             )
-            if has_c2_rule:
+            if has_high_c2:
                 for cand_ip in (ev.dst_ip, ev.src_ip):
                     if cand_ip and ip_class(cand_ip) == "ext":
                         self.ext_ip_c2_rule_ips.add(cand_ip)
@@ -461,6 +462,10 @@ class ScenarioEntityGraph:
                     c2_dom = norm_ext_domain(ev.domain)
                     if c2_dom:
                         self.ext_dom_c2_rule_domains.add(c2_dom)
+            elif not ev.domain and any(h.rule_id == "C2_PERIODIC_BEACONING" for h in ev_hits):
+                for cand_ip in (ev.dst_ip, ev.src_ip):
+                    if cand_ip and ip_class(cand_ip) == "ext":
+                        beacon_cand_ips.add(cand_ip)
             ep_hosts: set[str] = set()
             if ev.host and not self.is_sensor_host(ev.host):
                 ep_hosts.add(ev.host.lower())
@@ -490,17 +495,25 @@ class ScenarioEntityGraph:
                 continue
             if doms and all(is_benign_infra_domain(d) for d in doms):
                 self.known_infra_ext_ips.add(ip)
+        for ip in beacon_cand_ips:
+            if ip not in self.known_infra_ext_ips and (
+                ip in self.ext_ip_bare_access or not self.ext_ip_domains.get(ip)
+            ):
+                self.ext_ip_c2_rule_ips.add(ip)
         self._prune_known_infra_exfil_hits()
 
     def _prune_known_infra_exfil_hits(self) -> None:
-        if not self.known_infra_ext_ips:
-            return
         to_pop: list[str] = []
         for pid, hits in list(self.rule_hits_by_id.items()):
             if not any(h.rule_id in _INFRA_PRUNABLE_EXFIL_RULES for h in hits):
                 continue
             ev = self.events.get(pid)
-            if ev is None or ev.dst_ip not in self.known_infra_ext_ips:
+            if ev is None:
+                continue
+            is_infra_dst = ev.dst_ip in self.known_infra_ext_ips or bool(
+                ev.domain and is_benign_infra_domain(ev.domain)
+            )
+            if not is_infra_dst:
                 continue
             kept = [h for h in hits if h.rule_id not in _INFRA_PRUNABLE_EXFIL_RULES]
             if kept:
@@ -688,6 +701,7 @@ class ScenarioEntityGraph:
         retained_ecar_ops: list[NormalizedEvent] = []
         retained_ecar_terms: list[NormalizedEvent] = []
         retained_auditd: list[NormalizedEvent] = []
+        bg_suppressed_pids: set[str] = set()
         zeek_hosts: set[str] = set()
         endpoint_hosts: set[str] = set()
         host_pat = discover_scenario_host_pattern(data_dir)
@@ -894,6 +908,8 @@ class ScenarioEntityGraph:
                         continue
 
                 graph.events[ev.physical_id] = ev
+                if should_suppress_bg_rule:
+                    bg_suppressed_pids.add(ev.physical_id)
                 if ev.event_type in {"eCAR:FILE:CREATE", "eCAR:FILE:WRITE", "Sysmon:11"} and ev.host and ev.target_path:
                     npath = norm_path(ev.target_path)
                     if npath and not any(npath.endswith(ext) for ext in GENERIC_CACHE_EXTS):
@@ -993,6 +1009,17 @@ class ScenarioEntityGraph:
             kerb_spn_total=kerb_spn_total,
         )
         valid_pids = set(graph.events)
+
+        def _should_keep_seq_hit(hit: CandidateHit) -> bool:
+            if (
+                hit.physical_id in bg_suppressed_pids
+                and hit.score < 0.86
+                and hit.rule_id in BG_SUPPRESSIBLE_RULES
+            ):
+                return False
+            existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
+            return hit.rule_id not in existing_rids
+
         rare_ext_ips = {ip for ip in graph.ext_ip_total_hits if graph.is_rare_ext_ip(ip)}
         beacon_hits = beacon_det.finalize(
             valid_pids,
@@ -1002,10 +1029,10 @@ class ScenarioEntityGraph:
         )
         for det in (auth_det, web_det, persist_det, ransom_det):
             for hit in det.finalize(valid_pids):
-                existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
-                if hit.rule_id not in existing_rids:
-                    graph.rule_hits_by_id[hit.physical_id].append(hit)
-                if hit.rule_id.startswith("C2_") and hit.score >= 0.80:
+                if not _should_keep_seq_hit(hit):
+                    continue
+                graph.rule_hits_by_id[hit.physical_id].append(hit)
+                if hit.rule_id.startswith("C2_") and hit.score >= 0.85:
                     hev = graph.events.get(hit.physical_id)
                     if hev is not None:
                         for cand_ip in (hev.dst_ip, hev.src_ip):
@@ -1014,9 +1041,19 @@ class ScenarioEntityGraph:
                         if hev.domain and (cdom := norm_ext_domain(hev.domain)):
                             graph.ext_dom_c2_rule_domains.add(cdom)
         for hit in beacon_hits:
-            existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
-            if hit.rule_id not in existing_rids:
-                graph.rule_hits_by_id[hit.physical_id].append(hit)
+            if not _should_keep_seq_hit(hit):
+                continue
+            graph.rule_hits_by_id[hit.physical_id].append(hit)
+            hev = graph.events.get(hit.physical_id)
+            if hev is not None and not hev.domain:
+                for cand_ip in (hev.dst_ip, hev.src_ip):
+                    if (
+                        cand_ip
+                        and ip_class(cand_ip) == "ext"
+                        and cand_ip not in graph.known_infra_ext_ips
+                        and (cand_ip in graph.ext_ip_bare_access or not graph.ext_ip_domains.get(cand_ip))
+                    ):
+                        graph.ext_ip_c2_rule_ips.add(cand_ip)
 
         anchor_ips_ts: dict[str, list[float]] = defaultdict(list)
         unmapped_anchor_ts: list[float] = []
@@ -1044,8 +1081,7 @@ class ScenarioEntityGraph:
                 unmapped_anchor_ts.append(ev.timestamp)
         novel_pids = set(graph.novelty_scores)
         for hit in lotl_disc_det.finalize(valid_pids, novel_pids=novel_pids):
-            existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
-            if hit.rule_id not in existing_rids:
+            if _should_keep_seq_hit(hit):
                 graph.rule_hits_by_id[hit.physical_id].append(hit)
         for hit in zeek_recon_det.finalize(
             valid_pids,
@@ -1053,8 +1089,7 @@ class ScenarioEntityGraph:
             novel_pids=novel_pids,
             unmapped_anchor_ts=unmapped_anchor_ts or None,
         ):
-            existing_rids = {h.rule_id for h in graph.rule_hits_by_id.get(hit.physical_id, ())}
-            if hit.rule_id not in existing_rids:
+            if _should_keep_seq_hit(hit):
                 graph.rule_hits_by_id[hit.physical_id].append(hit)
 
         graph._attach_ecar_events(retained_ecar_terms, retained_ecar_ops)

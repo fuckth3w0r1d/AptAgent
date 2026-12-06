@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -102,6 +103,27 @@ def estimate_cost_cny(model_name: str, prompt_tokens: int, completion_tokens: in
     in_cost = (max(0, prompt_tokens) / 1_000_000.0) * spec.input_cny_per_million
     out_cost = (max(0, completion_tokens) / 1_000_000.0) * spec.output_cny_per_million
     return in_cost + out_cost
+
+
+def estimate_request_cost_cny(
+    model: str,
+    messages: Sequence[dict[str, str]],
+    *,
+    effort: str = "low",
+    max_tokens: int = 2400,
+) -> float:
+    utf8_bytes = sum(len(str(m.get("content", "")).encode("utf-8")) for m in messages)
+    approx_in = max(100, math.ceil(utf8_bytes / 3.2) + 64)
+    eff = safe_reasoning_effort(model, effort)
+    if eff in {"high", "max"}:
+        exp_out = min(max_tokens, 4096)
+    elif eff == "medium":
+        exp_out = min(max_tokens, 2800)
+    elif eff == "none":
+        exp_out = min(max_tokens, 700)
+    else:
+        exp_out = min(max_tokens, 1600)
+    return estimate_cost_cny(model, approx_in, exp_out)
 
 
 def select_available_model(

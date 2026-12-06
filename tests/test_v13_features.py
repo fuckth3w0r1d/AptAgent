@@ -40,9 +40,9 @@ def _b64_utf16le(script: str) -> str:
 
 class TestV13Features(unittest.TestCase):
     def test_v13_version_contract(self) -> None:
-        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v22")
+        self.assertEqual(DEFAULT_ANALYZER, "aptagent_v23")
         cfg = PipelineConfig.load()
-        self.assertEqual(cfg.analyzer, "aptagent_v22")
+        self.assertEqual(cfg.analyzer, "aptagent_v23")
 
     def test_v13_core_witness_recall_and_container_isolation(self) -> None:
         graph = ScenarioEntityGraph("v13-witness")
@@ -469,7 +469,9 @@ class TestV13Features(unittest.TestCase):
             pid_to_clusters={},
         )
         bundle_txt = msgs_pt[1]["content"]
-        self.assertIn("[RULE_OR_NOVEL_ANCHOR]", bundle_txt)
+        self.assertIn("=== CLUSTER C001 [PROPOSED]", bundle_txt)
+        self.assertIn("EXEC_TEMP_SHM_BINARY", bundle_txt)
+        self.assertIn("(pid=- proc=implant parent=-)", bundle_txt)
         self.assertIn("sensor-net", bundle_txt)
 
         val = validate_role_output(

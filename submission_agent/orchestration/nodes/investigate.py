@@ -83,6 +83,36 @@ def _record_baseline_outputs(state: InvestigationState, rendered_text: str) -> N
                 state.ledger.record_entity_baseline(key[:120], " | ".join(block_parts)[:420])
 
 
+def _extract_draft_tactics(data: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = data.get("draft_tactics")
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        ta = str(item.get("ta") or item.get("tactic") or "").strip().upper()
+        if not ta:
+            continue
+        raw_ev = (
+            item.get("evidence_aliases")
+            if item.get("evidence_aliases") is not None
+            else (item.get("evidence") if item.get("evidence") is not None else item.get("evidence_ids"))
+        )
+        if isinstance(raw_ev, str):
+            evs = [raw_ev.strip()] if raw_ev.strip() else []
+        elif isinstance(raw_ev, list):
+            evs = [str(x).strip() for x in raw_ev if str(x).strip()]
+        else:
+            evs = []
+        try:
+            conf = float(item.get("confidence", 0.85))
+        except (TypeError, ValueError):
+            conf = 0.85
+        cleaned.append({"ta": ta, "evidence_aliases": evs[:3], "confidence": conf})
+    return cleaned[:10]
+
+
 def _serialize_turn(data: dict[str, Any]) -> str:
     dumped = json.dumps(data, ensure_ascii=False)
     if len(dumped) <= 4000:
@@ -146,21 +176,6 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
                 confidence=0.75,
                 from_triage_fallback=True,
             )
-        require_tool_before_benign = True
-    elif state.triage_fast_skipped and state.strong_signal_clusters:
-        strong_ids = [c.cluster_id for c in state.strong_signal_clusters[:5]]
-        vote_guidance = (
-            f"High-confidence behavioral anchor(s) detected in {strong_ids}; first-pass card triage was fast-skipped. "
-            "Verify each lead objectively, check entity baselines if ambiguous, expand linked lateral/secondary attack stages "
-            "on compromised hosts, and exclude unrelated routine/bystander clusters."
-        )
-        initial_best_attack = InvestigationProposal(
-            verdict="attack",
-            confirmed_clusters=list(state.strong_signal_clusters[:3]),
-            attack_summary=f"High-confidence anchor clusters: {', '.join(strong_ids[:3])}",
-            confidence=0.75,
-            from_triage_fallback=True,
-        )
         require_tool_before_benign = True
     elif state.triage.status == "attack":
         consensus_ids = [c.cluster_id for c in state.triage.consensus_clusters]
@@ -266,8 +281,9 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         rem_s = state.remaining_seconds()
         if rem_s <= 16.0 or state.remaining_budget() < 0.01:
             break
-        effort = "none" if (tool_turns == 0 and did_turn0_retry) else "low"
-        max_toks = 6144 if is_finalizing_turn else 4096
+        is_ds_turn0 = tool_turns == 0 and "deepseek" in (primary_model or "").lower()
+        effort = "none" if (is_ds_turn0 or (tool_turns == 0 and did_turn0_retry)) else "low"
+        max_toks = 3072 if effort == "none" else (6144 if is_finalizing_turn else 4096)
         timeout_s = 80.0 if is_finalizing_turn else 65.0
 
         res = router.call_structured(
@@ -290,6 +306,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
             if (
                 tool_turns == 0
                 and not did_turn0_retry
+                and effort != "none"
                 and state.remaining_seconds() >= 40.0
                 and state.remaining_budget() >= 0.05
             ):
@@ -304,7 +321,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         calls = data.get("calls")
 
         if action == "query" and isinstance(calls, list) and calls:
-            tool_min_rem = min(115.0, max(75.0, (state.ctx.scenario_time_limit_seconds or 300.0) * 0.30))
+            tool_min_rem = min(70.0, max(35.0, (state.ctx.scenario_time_limit_seconds or 300.0) * 0.22))
             if (
                 tool_turns >= max_tool_turns
                 or state.remaining_seconds() < tool_min_rem
@@ -424,6 +441,7 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
             attack_summary=summary,
             confidence=conf,
             tool_turns=tool_turns,
+            draft_tactics=_extract_draft_tactics(data),
         )
 
         if (
@@ -491,14 +509,16 @@ def investigate_node(state: InvestigationState) -> InvestigationState:
         if (
             not did_companion_expand
             and tool_turns < max_tool_turns
-            and state.remaining_seconds() >= 55.0
-            and state.remaining_budget() >= 0.14
+            and state.remaining_seconds() >= 50.0
+            and state.remaining_budget() >= 0.12
         ):
             conf_set = {c.cluster_id for c in confirmed_clusters}
             uninspected_comps = [
                 c
                 for c in find_companion_clusters(graph, confirmed_clusters)
-                if c.cluster_id not in conf_set and c.cluster_id not in basket.inspected_cluster_ids
+                if c.cluster_id not in conf_set
+                and c.cluster_id not in basket.inspected_cluster_ids
+                and len(cluster_core_ids(c)) <= 60
             ][:2]
             if uninspected_comps:
                 did_companion_expand = True

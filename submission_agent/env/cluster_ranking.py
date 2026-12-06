@@ -908,6 +908,59 @@ def build_pattern_dedup_pool(graph: ScenarioEntityGraph) -> list[EntityCluster]:
 
 _STRATIFIED_BUCKET_WEIGHTS = (30, 6, 15, 10, 4, 10)
 _STRATIFIED_WEIGHT_TOTAL = sum(_STRATIFIED_BUCKET_WEIGHTS)
+_ENDPOINT_SIGNAL_MODALITIES = frozenset({"ecar", "sysmon", "win_security", "win_xml", "auditd"})
+_RICH_EXT_MODALITIES = frozenset(
+    {
+        "zeek_conn",
+        "zeek_ssl",
+        "zeek_http",
+        "zeek_x509",
+        "zeek_files",
+        "zeek_pe",
+        "zeek_smtp",
+        "web_access",
+        "web_error",
+        "ids_alert",
+    }
+)
+_REAL_EXT_OR_PROC_EVENT_TYPES = frozenset(
+    {
+        "eCAR:FLOW:CONNECT",
+        "eCAR:FLOW:MESSAGE",
+        "eCAR:FLOW:START",
+        "Sysmon:3",
+        "eCAR:PROCESS:CREATE",
+        "Sysmon:1",
+        "WinSec:4688",
+        "auditd:EXECVE",
+    }
+)
+
+
+def _rare_ext_activity_tier(graph: ScenarioEntityGraph, cluster: EntityCluster) -> int:
+    core_ids = cluster_core_ids(cluster)
+    ev_ids = core_ids if core_ids else cluster.event_ids
+    evs = [graph.events[pid] for pid in ev_ids if pid in graph.events]
+    is_dns_only = False
+    if evs:
+        is_dns_only = all(
+            ev.source_type == "zeek_dns" or ev.event_type in {"zeek:dns", "Sysmon:22"}
+            for ev in evs
+        )
+    elif cluster.modalities:
+        is_dns_only = all(m == "zeek_dns" for m in cluster.modalities)
+    if is_dns_only and len(ev_ids) <= 2:
+        return 0
+    has_rich_mod = any(m in _RICH_EXT_MODALITIES for m in cluster.modalities)
+    has_proc_or_flow = bool(cluster.process_keys) and not is_dns_only
+    if not has_proc_or_flow and evs:
+        has_proc_or_flow = any(
+            ev.source_type in _RICH_EXT_MODALITIES or ev.event_type in _REAL_EXT_OR_PROC_EVENT_TYPES
+            for ev in evs
+        )
+    if has_rich_mod or has_proc_or_flow:
+        return 2
+    return 1
 
 
 def _compute_stratified_quotas(limit: int) -> tuple[int, int, int, int, int, int]:
@@ -993,18 +1046,22 @@ def select_stratified_clusters(
                 break
             if c.cluster_id in seen:
                 continue
-            if (c.has_novel_image or len(c.hosts) >= 2 or len(c.modalities) >= 2) and _take(c):
+            signal_domains = {
+                "endpoint" if m in _ENDPOINT_SIGNAL_MODALITIES else m
+                for m in c.modalities
+            }
+            if (c.has_novel_image or len(c.hosts) >= 2 or len(signal_domains) >= 2) and _take(c):
                 added_ent += 1
 
     rare_ext_quota = min(rare_ext_cap, max(0, limit - len(selected)))
     if rare_ext_quota > 0:
-        rare_cands: list[tuple[tuple[float, int, int, int, int, int, int, float], EntityCluster]] = []
+        rare_cands: list[tuple[tuple[int, tuple[float, int, int, int, int, int, int, float]], EntityCluster]] = []
         for c in pool:
             if c.cluster_id in seen:
                 continue
             rank_t, _ = cluster_anomaly_info(graph, c)
             if rank_t[1] == 1 or rank_t[2] == 1 or rank_t[3] == 1:
-                rare_cands.append((rank_t, c))
+                rare_cands.append(((_rare_ext_activity_tier(graph, c), rank_t), c))
         rare_cands.sort(key=lambda item: item[0], reverse=True)
         added_rare = 0
         for _, c in rare_cands:
